@@ -86,6 +86,7 @@ void ExpertPool::idle_stop() {
                                                   std::memory_order_acquire))
             break;
     }
+    njobs_ = (int) claimed;
     wait_done((int) claimed);
     idle_live_ = false;
     mode_ = 0;
