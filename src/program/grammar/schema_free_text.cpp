@@ -105,7 +105,8 @@ std::string add_free_text(SchemaConverter& c, const std::string& tag, bool reser
 // `no_end`. For the Qwen form the tags are the sequences that really end a value, so a value may hold a literal
 // closing tag (an XML file, code that prints the tag), the way the output parser reads it.
 std::string add_free_text_any(SchemaConverter& c, const std::vector<std::string>& tags, const std::string& prefix,
-                              const std::vector<std::string>& no_end, bool reserve_object, const std::string& close) {
+                              const std::vector<std::string>& no_end, bool reserve_object, const std::string& close,
+                              const std::string& quoted) {
     std::vector<std::map<std::string, int>> go(1);
     std::vector<bool> term(1, false);
     std::set<std::string> alpha;
@@ -187,6 +188,7 @@ std::string add_free_text_any(SchemaConverter& c, const std::vector<std::string>
             if (reserve_object) add_leading_step(lead, brace, prefix, a, (size_t) t);
         }
         alts.push_back("[^" + excluded + "] " + prefix + "0");
+        if (!quoted.empty()) alts.push_back(quoted + " " + prefix + "0");
         if (!nonfinal[s]) alts.push_back("\"\"");
         c.add_rule(prefix + std::to_string(s), join_alts(alts, " | "));
         if (reserve_object) add_leading_rule(c, lead, brace, prefix, alpha, excluded, s, !nonfinal[s]);
@@ -194,25 +196,176 @@ std::string add_free_text_any(SchemaConverter& c, const std::vector<std::string>
     return prefix + (reserve_object ? "lead-0" : "0");
 }
 
+// The ends of `t`: a tag the structure follows may stand behind any run of white space.
+std::string trimmed(const std::string& t) {
+    size_t b = 0, e = t.size();
+    while (b < e && kWhitespace.find(t[b]) != std::string::npos) ++b;
+    while (e > b && kWhitespace.find(t[e - 1]) != std::string::npos) --e;
+    return t.substr(b, e - b);
+}
+
+// A call quoted inside a value, counted the way the parser counts one (`<function=NAME>` then a parameter or the
+// function's end): up to its own function end the structure may follow a closing tag, since the tag belongs to the
+// quoted call. Empty when the form's parser does not read values that way.
+std::string add_quoted_call(SchemaConverter& c, const ToolForm& form) {
+    const std::string mid = trimmed(form.fn_mid);
+    if (!form.text_holds_end || form.fn_open.empty() || form.fn_close.empty() || form.param_open.empty() || mid.empty())
+        return "";
+    const std::vector<std::string> chars = utf8_chars(form.fn_close);
+    const size_t n = chars.size();
+    const std::set<std::string> alpha(chars.begin(), chars.end());
+    std::string excluded;
+    for (const std::string& a : alpha) excluded += a.size() == 1 ? hex_escape((unsigned char) a[0]) : a;
+    for (size_t i = 0; i < n; ++i) {   // the text up to and with the function's end: its KMP automaton, ended by the match
+        std::vector<std::string> alts;
+        for (const std::string& a : alpha) {
+            std::vector<std::string> seen(chars.begin(), chars.begin() + (std::ptrdiff_t) i);
+            seen.push_back(a);
+            size_t k = (std::min)(seen.size(), n);
+            while (k > 0 && !std::equal(chars.begin(), chars.begin() + (std::ptrdiff_t) k, seen.end() - (std::ptrdiff_t) k)) --k;
+            alts.push_back(k == n ? gbnf_format_literal(a) : gbnf_format_literal(a) + " quoted-text-" + std::to_string(k));
+        }
+        alts.push_back("[^" + excluded + "] quoted-text-0");
+        c.add_rule("quoted-text-" + std::to_string(i), join_alts(alts, " | "));
+    }
+    c.add_rule("quoted-name", "[^\\x3c\\x3e\\x20\\x09\\x0d\\x0a]+");
+    c.add_rule("quoted-space", "[\\x20\\x09\\x0d\\x0a]*");
+    return c.add_rule("quoted-call", gbnf_format_literal(form.fn_open) + " quoted-name " + gbnf_format_literal(mid) +
+                                         " quoted-space (" + gbnf_format_literal(form.param_open) + " quoted-text-0 | " +
+                                         gbnf_format_literal(form.fn_close) + ")");
+}
+
+// Text that never contains one of the form's excluded strings, with quoted calls passed whole: the automaton that
+// reads every string at once, one rule per state.  A state is the set of places reached in the strings; a move that
+// would complete one of them is the move the automaton refuses, and the text may stop in any state that `no_end`
+// does not rule out.  Where a tag the structure follows may stand behind a run of white space, the gap at the tag's
+// end is kept open across that white space, the way the server's parser reads it; a partial match that diverges
+// then drops out of the state set, so a value may hold a closing tag followed by another one.  With the closing tag
+// as the one string this is its KMP automaton, state i the matched length.
+std::string add_free_text_subset(SchemaConverter& c, const ToolForm& form, const std::vector<std::string>& no_end,
+                                 const std::string& quoted) {
+    const std::vector<std::string> tag = utf8_chars(form.text_end);
+    struct TextEnd {
+        std::vector<std::string> chars;
+        int gap = -1;   ///< when not negative, the element before which any run of white space may stand
+    };
+    std::vector<TextEnd> ends;
+    std::set<std::string> seen;
+    for (const std::string& next : {form.param_open, form.fn_close, trimmed(form.call_close), trimmed(form.call_open)}) {
+        if (next.empty() || !seen.insert(next).second) continue;
+        TextEnd e;
+        e.chars = tag;
+        e.gap = (int) tag.size();
+        for (const std::string& ch : utf8_chars(next)) e.chars.push_back(ch);
+        ends.push_back(e);
+    }
+    if (ends.empty()) ends.push_back(TextEnd{tag, -1});
+    using State = std::set<std::pair<int, int>>;   // (string, characters matched)
+    std::set<std::string> alpha;
+    bool gaps = false;
+    for (const TextEnd& e : ends) {
+        alpha.insert(e.chars.begin(), e.chars.end());
+        gaps = gaps || e.gap >= 0;
+    }
+    if (gaps)
+        for (const char* ws : {" ", "\t", "\r", "\n"}) alpha.insert(ws);
+    const auto start = [&] {
+        State s;
+        for (int i = 0; i < (int) ends.size(); ++i) s.insert({i, 0});
+        return s;
+    };
+    const auto move = [&](const State& from, const std::string& ch) {
+        State to = start();
+        for (const auto& [i, j] : from) {
+            const TextEnd& e = ends[(size_t) i];
+            if (j < (int) e.chars.size() && e.chars[(size_t) j] == ch) to.insert({i, j + 1});
+            if (j == e.gap && kWhitespace.find(ch) != std::string::npos) to.insert({i, j});
+        }
+        return to;
+    };
+    const auto complete = [&](const State& s) {
+        for (const auto& [i, j] : s)
+            if (j == (int) ends[(size_t) i].chars.size()) return true;
+        return false;
+    };
+    std::string excluded;
+    for (const std::string& a : alpha) excluded += a.size() == 1 ? hex_escape((unsigned char) a[0]) : a;
+    std::map<State, int> ids;
+    std::vector<State> states;
+    const auto id_of = [&](const State& s) {
+        const auto it = ids.find(s);
+        if (it != ids.end()) return it->second;
+        const int id = (int) states.size();
+        ids.emplace(s, id);
+        states.push_back(s);
+        return id;
+    };
+    id_of(start());
+    std::set<int> nonfinal;
+    for (const std::string& t : no_end) {   // the value is always followed by its close, so a text ending in one of these reads the close twice
+        State s = start();
+        for (const std::string& ch : utf8_chars(t)) s = move(s, ch);
+        nonfinal.insert(id_of(s));
+    }
+    for (size_t at = 0; at < states.size(); ++at) {   // the states are found as their rules are written
+        const State from = states[at];
+        std::vector<std::string> alts;
+        for (const std::string& a : alpha) {
+            const State to = move(from, a);
+            if (complete(to)) continue;
+            alts.push_back(gbnf_format_literal(a) + " free-text-" + std::to_string(id_of(to)));
+        }
+        alts.push_back("[^" + excluded + "] free-text-0");
+        if (!quoted.empty()) alts.push_back(quoted + " free-text-0");
+        if (!nonfinal.count((int) at)) alts.push_back("\"\"");
+        c.add_rule("free-text-" + std::to_string(at), join_alts(alts, " | "));
+    }
+    return "free-text-0";
+}
+
 }  // namespace
 
-std::string free_text_rule(SchemaConverter& c, const std::string& text_end, const std::string& param_close,
-                           const std::string& param_open, const std::string& fn_close, bool strict, bool reserve_object) {
-    const std::string nl_close = "\n" + text_end + "\n";
-    if (text_end.empty() || param_close != nl_close || param_open.empty() || fn_close.empty())
-        return strict ? std::string() : add_free_text(c, text_end, reserve_object);
+std::string free_text_rule(SchemaConverter& c, const ToolForm& form, bool strict, bool reserve_object) {
+    const std::string nl_close = "\n" + form.text_end + "\n";
+    if (form.text_end.empty() || !form.text_holds_end || form.param_close != nl_close || form.param_open.empty() ||
+        form.fn_close.empty())
+        return strict ? std::string() : add_free_text(c, form.text_end, reserve_object);
     // A real value close can be inline as well as on its own line. The output parser ignores intervening whitespace.
     // When required parameters remain, also rule out any closing tag after a parameter's close on its own line,
-    // and a value ending in a close on its own line, so the model must write the remaining parameters.
-    const std::string fn_end = strict ? fn_close.substr(0, 2) : fn_close;
+    // and a value ending in a close on its own line, so the model must write the remaining parameters. The function's
+    // end is cut to its opening "</" where the structure follows the line close: the parser's param_end refuses a
+    // value that ends in a tag the structure follows, and the truncated tag completes on "</" exactly there.
+    const std::string fn_end = strict ? form.fn_close.substr(0, 2) : form.fn_close;
     std::vector<std::string> tags;
-    for (const std::string& close : {text_end, text_end + "\n", nl_close}) {
-        tags.push_back(close + param_open);
-        tags.push_back(close + (close == nl_close ? fn_end : fn_close));
+    for (const std::string& close : {form.text_end, form.text_end + "\n", nl_close}) {
+        tags.push_back(close + form.param_open);
+        tags.push_back(close + (close == nl_close ? fn_end : form.fn_close));
     }
-    const std::vector<std::string> no_end = strict ? std::vector<std::string>{nl_close.substr(0, nl_close.size() - 1)} :
-                                                    std::vector<std::string>{};
-    return add_free_text_any(c, tags, strict ? "free-text-s-" : "free-text-x-", no_end, reserve_object, text_end);
+    // The call's own ends and a new call end a value too, where the structure follows the close (the parser reads
+    // them as text): a call that skips the function's end is refused instead of swallowed by the value.
+    for (const std::string& close : {form.text_end, form.text_end + "\n", nl_close})
+        for (const std::string& next : {trimmed(form.call_close), trimmed(form.call_open)})
+            if (!next.empty()) {
+                tags.push_back(close + next);
+                tags.push_back(close + "\n" + next);
+            }
+    // The value is always followed by its close, so a text ending in a close on its own line, or in the truncated
+    // function end, would read the close twice: the structure must follow instead. The subset automaton marks the
+    // state of each; the trie automaton's truncated end is a terminal node already.
+    const std::vector<std::string> no_end = strict
+        ? std::vector<std::string>{nl_close.substr(0, nl_close.size() - 1), nl_close + form.fn_close.substr(0, 2)}
+        : std::vector<std::string>{};
+    const std::string quoted = add_quoted_call(c, form);
+    const std::string trie = add_free_text_any(c, tags, strict ? "free-text-s-" : "free-text-x-", no_end, reserve_object,
+                                               form.text_end, quoted);
+    // The two read the same strings, but differently where they overlap: the trie refuses a value that ends in a tag
+    // the structure follows (and one ending in a truncated close), the subset construction lets a value hold a
+    // closing tag once the structure has diverged from it. Where either reads the value as text, the value is text.
+    // A text-or-object union keeps the trie alone: its leading '{' belongs to the JSON branch, and the subset
+    // construction would read such a value as text.
+    if (reserve_object) return trie;
+    const std::string subset = add_free_text_subset(c, form, no_end, quoted);
+    return c.add_rule("free-text-any", trie + " | " + subset);
 }
 
 }  // namespace basalt::program::grammar
