@@ -218,6 +218,7 @@ Engine::~Engine() {
     df_tap_hosts.clear();
     df_pf_tap_dev.clear();
     df_tap_dev[0] = df_tap_dev[1] = nullptr;
+    if (hist_pin != nullptr) { cudaFreeHost(hist_pin); hist_pin = nullptr; }
     if (d_hist != nullptr) {
         const basalt::core::OnDevice on_h(hist_dev >= 0 ? hist_dev : 0);
         cudaFree(d_hist);

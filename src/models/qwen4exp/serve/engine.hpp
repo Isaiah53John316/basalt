@@ -262,6 +262,7 @@ private:
     static constexpr int kPenaltyWindowCap = basalt::program::serve::Runtime::kPenaltyWindowCap;
     int32_t* d_hist{};
     int32_t* d_hist_b{};   ///< chain B's penalty histories (pipe_batch_on): chain B's sampler reads them while chain A's next window stages its own
+    int32_t* hist_pin{};
     std::vector<int32_t> hist_stage{};
     int hist_dev{};
     basalt::core::Verifier ver{};

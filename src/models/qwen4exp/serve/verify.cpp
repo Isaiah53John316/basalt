@@ -39,6 +39,11 @@ basalt::core::Verifier & Engine::stage_verb(int st) { return st == 0 ? ver_b : s
 int Engine::init_verify() {
 
     d_hist = nullptr;
+    hist_pin = nullptr;
+    if (cudaHostAlloc((void**) &hist_pin, kHistSlots * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+        (void) cudaGetLastError();
+        hist_pin = nullptr;
+    }
     hist_stage = std::vector<int32_t>(kHistSlots, -1);
     hist_dev = last_st ? last_st->dev : -1;   // with the head: the last stage's device
     if (const basalt::core::OnDevice on_h(hist_dev); cudaMalloc(&d_hist, kHistSlots * sizeof(int32_t)) != cudaSuccess) {

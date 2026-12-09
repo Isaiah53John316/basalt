@@ -164,12 +164,17 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     const int hn = r.history != nullptr ? r.history_len : 0;
     if (hn > 0) {
         const int rows = r.n_tokens;
+        const bool async_ok = hist_pin != nullptr && last_st == nullptr;
+        int32_t* dst_h = async_ok ? hist_pin : hist_stage.data();
         for (int j = 0; j < rows; ++j) {
-            int32_t* row = hist_stage.data() + (size_t) j * (size_t) hn;
+            int32_t* row = dst_h + (size_t) j * (size_t) hn;
             std::copy(r.history + (size_t) j * hn, r.history + (size_t) (j + 1) * hn, row);
         }
+        const size_t bytes = (size_t) rows * (size_t) hn * sizeof(int32_t);
         const basalt::core::OnDevice on_h(hist_dev);
-        if (basalt::core::device_copy(d_hist, hist_stage.data(), (size_t) rows * (size_t) hn * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess)
+        const cudaError_t ce = async_ok ? cudaMemcpyAsync(d_hist, hist_pin, bytes, cudaMemcpyHostToDevice, ver.stream())
+                                        : basalt::core::device_copy(d_hist, hist_stage.data(), bytes, cudaMemcpyHostToDevice);
+        if (ce != cudaSuccess)
             return {Status::Error, "the penalty histories could not be staged"};
     }
     ver.set_history(hn > 0 ? d_hist : nullptr, hn);
