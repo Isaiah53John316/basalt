@@ -185,7 +185,11 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         // projection weights into L2 while this layer's combine waits; forked after the routed experts and side
         // streams finish so its blocks do not hold SMs against the high-SMEM tile kernels, capped to half the
         // device so the next layer's fused read can still start via PDL
-        const bool lz_next = lazy && l + 1 < v_.le_ && (lazy_layer(l + 1) || is_qsa_layer(g, l + 1));
+        // On cards with fewer than 64 SMs (e.g. the 36-SM RTX 5060 Ti), kLazyPfBlocks and the cseen loop occupy
+        // nearly every SM beside dec_moe_glue and the shared expert, starving them; keep only the required
+        // next-layer commit there (no cseen spin or L2 read-ahead).
+        const bool lz_pf_ok = v_.fin_blocks_ >= 64 && v_.dm_->tags;
+        const bool lz_next = lazy && l + 1 < v_.le_ && (lazy_layer(l + 1) || (lz_pf_ok && is_qsa_layer(g, l + 1)));
         if (lz_next) {
             GdnLazyPf pf;
             {
@@ -227,7 +231,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             const int lz_blocks = std::max(1, v_.fin_blocks_ / 2);
             gdn_commit_lazy(lazy_args, v_.commit_ctl_,
                             lazy_layer(l + 1) ? (int) (gdn_idx[(size_t) (l + 1)] - gdn_first) : 0,
-                            v_.dm_->tags ? v_.dm_->cseen : nullptr, ring, v_.lz_s_, lz_blocks, &pf);
+                            lz_pf_ok ? v_.dm_->cseen : nullptr, ring, v_.lz_s_, lz_blocks, lz_pf_ok ? &pf : nullptr);
             cudaEventRecord(v_.lz_join_, v_.lz_s_);
             lz_open = true;
         }
