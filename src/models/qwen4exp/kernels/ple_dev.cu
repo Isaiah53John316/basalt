@@ -71,6 +71,10 @@ __global__ void __launch_bounds__(PLE_HEAD_DIM) ple_dev_gather_kernel(PleDev d, 
         o[i] = __fmul_rn((float) (int8_t) blk[2 + i % 32], sc);
         return;
     }
+    if (d.fmt == 3) {   // BF16: 2 bytes per value, upper 16 bits of IEEE 754 float32
+        o[i] = __uint_as_float((uint32_t) s_w[i] << 16);
+        return;
+    }
     // EXL3 tail-biting ring: step i's 16-bit state is its own K bits lowest, the earlier steps' above
     const int k = d.exl3_k, words = hd * k / 16;
     const uint32_t mask = (1u << k) - 1;

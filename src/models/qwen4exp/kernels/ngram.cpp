@@ -470,14 +470,18 @@ PleIo PleTable::mode() const { return impl_->mode; }
 
 bool PleTable::host_view(PleHostView& v) const {
     if (impl_->mode != PleIo::Mmap || impl_->data == nullptr) return false;
-    if (impl_->fmt != PleFormat::IQ4_NL && impl_->fmt != PleFormat::EXL3 && impl_->fmt != PleFormat::Q8_0) return false;
+    if (impl_->fmt != PleFormat::IQ4_NL && impl_->fmt != PleFormat::EXL3 && impl_->fmt != PleFormat::Q8_0 &&
+        impl_->fmt != PleFormat::BF16)
+        return false;
     static const Mul1BySum cb;
     v.data = impl_->data;
     v.device = impl_->ram.device();
     v.n_rows = impl_->n_rows;
     v.row_bytes = impl_->rb;
     v.hd = impl_->hd;
-    v.fmt = impl_->fmt == PleFormat::IQ4_NL ? 0 : impl_->fmt == PleFormat::EXL3 ? 1 : 2;
+    v.fmt = impl_->fmt == PleFormat::IQ4_NL ? 0
+          : impl_->fmt == PleFormat::EXL3   ? 1
+          : impl_->fmt == PleFormat::Q8_0   ? 2 : 3;
     v.exl3_k = impl_->exl3_k;
     v.head_bias = impl_->fmt == PleFormat::EXL3 ? impl_->head_bias.data() : nullptr;
     v.mul1_by_sum = cb.v;
