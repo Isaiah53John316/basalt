@@ -545,7 +545,12 @@ float* Prefill::Impl::mixed32(int64_t T, void* stream) {
 
 void Prefill::set_stream_all_min(int64_t tokens) { g_stream_all_min = tokens; }
 void Prefill::set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
-void Prefill::set_cpu_share(double share) { impl_->cpu_share_now = std::max(0.0, std::min(share, 1.0)); }
+void Prefill::set_cpu_share(double share, bool adaptive) {
+    impl_->cpu_share_now = std::max(0.0, std::min(share, 1.0));
+    impl_->cpu_share_initial = impl_->cpu_share_now;
+    impl_->cpu_adaptive = adaptive;
+    if (!adaptive) impl_->balance.pending = false;
+}
 void Prefill::set_ring_depth(int slots) { g_ring_depth = std::max(STAGE + 1, std::min(slots, kPrefillRingDeep)); }
 int Prefill::ring_depth() const { return impl_->ring; }
 double Prefill::pinned_share() { return g_pinned_share; }

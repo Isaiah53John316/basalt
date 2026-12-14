@@ -609,7 +609,12 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
 bool PromptRead::read_part(int64_t a0, int64_t b0, std::string& e) {
     // no window runs meanwhile, so the CPU pool is free: it takes its share of the streamed experts
     const bool lend_pool = !rt_.multi_gpu && !rt_.o.no_pool;
-    if (lend_pool) { rt_.sp.set_cpu_pool(&rt_.pool); rt_.sp.set_cpu_share(rt_.o.prefill_cpu_share); }
+    if (lend_pool) {
+        rt_.tune_boundary(false);
+        rt_.sp.set_cpu_pool(&rt_.pool);
+        const double share = rt_.live.enabled ? rt_.live.settings.share : rt_.o.prefill_cpu_share;
+        rt_.sp.set_cpu_share(share >= 0 ? share : rt_.o.prefill_cpu_share, share < 0);
+    }
     const bool ok = rt_.sp.run(ids + a0, b0 - a0, a0, e);
     if (lend_pool) rt_.sp.set_cpu_pool(nullptr);
     return ok;

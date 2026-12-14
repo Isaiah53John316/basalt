@@ -26,6 +26,7 @@ void sort_small(int* v, int n, Less less) {
 
 void Session::reset() {
     cum_ = basalt::core::DraftCumAdapt(e_.draft_table());
+    auto_spec_ = {};
     acc_ = 0.6;
     since_draft_ = 0;
     n_dr_ = 0;
@@ -194,7 +195,14 @@ Result Session::decode_window(const basalt::model::DecodeRequest& r) {
 // The rows each segment of the last window keeps: the drafter's length rule and draft share learn from them, then the
 // commit, beside the drafts when they follow (draft_batch waits for it), else at once.
 Result Session::decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) {
-    if (static_cast<Session*>(sessions[0])->solo_now()) return e_.solo_kept(kept[0]);
+    auto& first = *static_cast<Session*>(sessions[0]);
+    if (first.solo_now()) {
+        if (e_.live.enabled) {
+            if (e_.live.settings.spec) first.auto_spec_ = {};
+            else if (e_.solo_own_) first.auto_spec_.observe(e_.S, e_.solo_T_, kept[0]);
+        }
+        return e_.solo_kept(kept[0]);
+    }
     Engine& rt = e_;
     const int kc = static_cast<Session*>(sessions[0])->chain_;   // the window's chain: every session of a call ran on one
     Engine::Chain& ch = rt.chain(kc);
@@ -208,6 +216,10 @@ Result Session::decode_kept(basalt::model::ModelSession* const* sessions, const 
         const int a = kept[i] - 1, Tw = s.rows_;
         if (Tw > 1 && s.own_) s.cum_.observe(s.dp_, Tw - 1, a);
         if (Tw > 1 && !s.reading_win_) s.acc_ = 0.8 * s.acc_ + 0.2 * ((double) a / (double) (Tw - 1));
+        if (rt.live.enabled && !s.reading_win_) {
+            if (rt.live.settings.spec == 0) s.auto_spec_.observe(rt.S, Tw, kept[i]);
+            else s.auto_spec_ = {};
+        }
         rt.bt_slotwin += 1;
         rt.bt_tokens += kept[i];
         if (!s.reading_win_) {
@@ -442,7 +454,13 @@ Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const Dr
     return {};
 }
 
-// the drafts the draft-length rule keeps, as the chain applied it, within the drafter's windows
+// Cap only verification. Changing max_window would also resize prompt, draft and KV buffers.
+int Session::window_limit(int64_t) const {
+    if (!e_.live.enabled) return 0;
+    const int fixed = e_.live.settings.spec;
+    return fixed ? fixed : auto_spec_.cap ? auto_spec_.cap : e_.S;
+}
+
 int Session::own_window(const float* chance, int n) const {
     const int cap = (e_.df_on || e_.dm_on) ? e_.S : e_.S_mtp;
     if (solo_now() && e_.solo_rule_on_ && !e_.df_on && !e_.dm_on) return basalt::core::DraftRuleAdapt::window(e_.solo_rule_now_, chance, n, cap);

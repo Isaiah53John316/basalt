@@ -1,0 +1,58 @@
+"""Live tuning must throttle admission without displacing a cached conversation."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from serve.engine.process import LiveLimits, ProcessEngine
+
+
+class LiveAdmissionTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "live.json"
+        self.data = {"spec": "auto", "pool-workers": "auto", "prefill-cpu-share": "auto",
+                     "max-running": 1, "max-context": 131072}
+        e = self.engine = ProcessEngine.__new__(ProcessEngine)
+        e.max_context = 262144
+        e.batch = 6
+        e.live_limits = LiveLimits(self.path, 6, 262144, 8, 12)
+        e.slot_busy = [True] + [False] * 5
+        e.slot_order = list(range(6))
+        e.slot_held = [200000] + [0] * 5
+        e.slot_used = [0.] * 6
+        e.slot_owner = {}
+        e.slot_cancelled = [False] * 6
+        self.put(self.data)
+
+    def put(self, data):
+        self.path.write_text(json.dumps(data), encoding='utf-8')
+        self.engine.live_limits.after = 0
+
+    def test_drain_and_reopen(self):
+        e = self.engine
+        self.assertIsNone(e.pick_slot([0]*6, 20))
+        self.assertEqual(e.max_context, 131072)
+        self.assertEqual(e._max_context, 262144)
+        self.put(dict(self.data, **{"max-running": 2, "max-context": 262144,
+                                    "spec": 3, "pool-workers": 8, "prefill-cpu-share": .25}))
+        self.assertIn(e.pick_slot([0]*6, 20), range(1, 6))
+        self.assertEqual(e.max_context, 262144)
+        self.assertTrue(e.slot_busy[0])
+        self.assertEqual(e.slot_held[0], 200000)
+
+    def test_retain_last_valid_document(self):
+        live = self.engine.live_limits
+        self.assertEqual(live.read(), (1, 131072))
+        for key, value in (("spec", 9), ("max-running", True), ("max-context", 262145),
+                           ("pool-workers", 13), ("prefill-cpu-share", -1)):
+            self.put({**self.data, "max-running": 6, key: value})
+            self.assertEqual(live.read(), (1, 131072))
+            self.assertTrue(live.invalid)
+        self.path.write_text('{"spec":')
+        live.after = 0
+        self.assertEqual(live.read(), (1, 131072))
+        self.put(self.data)
+        self.assertEqual(live.read(), (1, 131072))
+        self.assertFalse(live.invalid)

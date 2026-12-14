@@ -176,7 +176,7 @@ public:
     void set_cpu_pool(kernels::cpu::ExpertPool* pool);
     /// The share, 0 to 1 (default 0.6), of the streamed experts the CPU computes; 0 leaves them all to the GPU. Fixed
     /// for the run, so the output does not depend on timing.
-    void set_cpu_share(double share);
+    void set_cpu_share(double share, bool adaptive = false);
 
     /// Called after every chunk with the chunk's final multi-stream residual rows (device,
     /// T x hc*n_embd, valid until the next chunk) and the chunk's first position; the MTP draft layer builds its

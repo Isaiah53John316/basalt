@@ -18,6 +18,59 @@ uint64_t Engine::row_hash(int c, int t) {
     return h;
 }
 
+// Poll at most twice a second and only between windows or before an exclusive prompt read.
+// Spec and pool-workers in the startup file are the hard allocation ceilings.
+void Engine::tune_boundary(bool decode) {
+    if (o.live_tuning_file.empty() || !df_on || !batch_spec || o.reproducible || multi_gpu || o.no_pool || turns) return;
+    const auto now = std::chrono::steady_clock::now();
+    const int total = pool.workers();
+    int want = pool.active_workers();
+    bool reset = false;
+    if (now >= live.poll_after) {
+        live.poll_after = now + std::chrono::milliseconds(500);
+        char buf[1025];
+        std::string text;
+        if (auto* f = basalt::platform::open_file_utf8(o.live_tuning_file, "rb")) {
+            const size_t n = std::fread(buf, 1, sizeof buf, f);
+            if (n < sizeof buf && !std::ferror(f)) text.assign(buf, n);
+            std::fclose(f);
+        }
+        if (text != live.previous || live.bad || !live.enabled) {
+            LiveSettings next;
+            if (!LiveSettings::parse(text, S, total, o.batch, o.max_context, next)) {
+                if (!live.bad) basalt::log::warn("basalt live", "unreadable or invalid tuning JSON; keeping prior settings. Ceilings: spec=%d workers=%d slots=%d context=%lld", S, total, o.batch, (long long) o.max_context);
+                live.bad = true;
+            } else {
+                if (!live.enabled || next.workers != live.settings.workers) {
+                    live.learner = {};
+                    reset = true;
+                    want = next.workers ? next.workers : total;
+                }
+                live.settings = next;
+                live.enabled = true;
+                live.bad = false;
+                live.previous = text;
+                basalt::log::info("basalt live", "spec=%s (ceiling %d) pool-workers=%s (ceiling %d) prefill-cpu-share=%s",
+                    next.spec ? std::to_string(next.spec).c_str() : "auto", S,
+                    next.workers ? std::to_string(next.workers).c_str() : "auto", total,
+                    next.share >= 0 ? std::to_string(next.share).c_str() : "auto");
+            }
+        }
+    }
+    if (!live.enabled) return;
+    const auto& d = drive.d;
+    if (live.settings.workers) want = live.settings.workers;
+    else if (decode && !reset) {
+        want = live.learner.next(total, want, d.ms_run - live.last_ms, (double) d.multi_misses - (double) live.last_misses,
+                                 (double) d.multi_entries - (double) live.last_rows);
+    }
+    live.last_ms = d.ms_run;
+    live.last_misses = d.multi_misses;
+    live.last_rows = d.multi_entries;
+    if (want != pool.active_workers())
+        basalt::log::info("basalt live", "active workers=%d", pool.set_active_workers(want));
+}
+
 // Before each round of the shared engine: the adaptive tier follows what all the slots' rows route (a round every
 // --adapt-every windows).  Its steps are taken once their copies are done; the copies out of the RAM tier (which may read the
 // experts file) are queued from a worker thread beside the windows, so no window waits for one.
@@ -29,6 +82,7 @@ bool Engine::round_begin(int running, std::string& e) {
     }
     pipe_since_upkeep_ = 0;   // (nothing is in flight here: the pipeline's upkeep is this call)
     pipe_ok_ = false;
+    tune_boundary(true);
     if (!keep_own_) {   // the buffers a read kept for the admission that followed it: reclaimed only while no read is open
         release_kept_own();
     }

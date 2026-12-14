@@ -479,7 +479,7 @@ void ExpertPool::drain(int id, uint32_t epoch) {
             // a native layer in one batch: gate/up parts, then down parts, each down part after its expert's quantize
             const int n = fused_n_, pg = fused_gu_parts_, pd = fused_d_parts_;
             if ((int) i < n * pg) {
-                const int e = (int) i / pg, part = (int) i % pg;
+                const int e = task_order_[(int) i / pg], part = (int) i % pg;
                 native_gu_range(e, part_row_gran(part, pg, (int) nfmt_->n_ff, fused_gu_gran_),
                                 part_row_gran(part + 1, pg, (int) nfmt_->n_ff, fused_gu_gran_));
                 FusedExpert& fe = fused_[(size_t) e];
@@ -488,7 +488,7 @@ void ExpertPool::drain(int id, uint32_t epoch) {
                     fe.ready.store(1, std::memory_order_release);
                 }
             } else {
-                const int k = (int) i - n * pg, e = k / pd, part = k % pd;
+                const int k = (int) i - n * pg, e = task_order_[k / pd], part = k % pd;
                 const int r0 = part_row_gran(part, pd, (int) nfmt_->n_embd, fused_d_gran_);
                 const int r1 = part_row_gran(part + 1, pd, (int) nfmt_->n_embd, fused_d_gran_);
                 // every gate/up task is claimed before any down task, so this waits only for tasks already running;
@@ -758,6 +758,22 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     // so there is no barrier between the three steps and the cores' speed differences cost one tail, not two.
     // The share of tasks follows the share of bytes of the two projections.
     gu_share = (double) f.down_off / (double) (f.down_off + f.d_row * (size_t) f.n_embd);
+    // A few popular experts may own most of the rows. Start them first in BOTH phases,
+    // so the last workers can drain the tiny jobs instead of waiting on a large projection.
+    // Stable counting sort avoids moving ExpertJobMulti and never allocates on the hot path.
+    if (!any_exl3 && !cpu_avx512_ok() && nb >= 4 && n_groups_ == 0) {
+        int offsets[MAXT + 1] = {};
+        for (int e = 0; e < nb; ++e) ++offsets[std::clamp(jobs[e].nt, 0, (int) MAXT)];
+        int start = 0;
+        for (int r = MAXT; r >= 0; --r) {
+            const int count = offsets[r];
+            offsets[r] = start;
+            start += count;
+        }
+        for (int e = 0; e < nb; ++e) task_order_[offsets[std::clamp(jobs[e].nt, 0, (int) MAXT)]++] = e;
+    } else {
+        for (int e = 0; e < nb; ++e) task_order_[e] = e;
+    }
     fused_n_ = nb;
     fused_tail_ = threads;
     fused_gu_parts_ = (std::min)((int) f.n_ff, (std::max)(1, (int) std::lround(tpt * threads * gu_share / nb)));

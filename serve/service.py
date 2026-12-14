@@ -1214,6 +1214,10 @@ class Service:
         # a start under way reads 0; the last READY's context stands in until the new one arrives
         engine = {"model": self.model, "max_context": self.engine.max_context or getattr(self.engine, "known_ctx", 0), **info,
                   "spill": spill, "expert_total": experts_total if isinstance(experts_total, int) else None}
+        if getattr(self.engine, "live_limits", None):
+            engine["max_running_live"], engine["max_context_live"] = self.engine.live_limits.read()
+            engine["max_context_allocated"] = self.engine.live_limits.ctx
+            engine["live_file_valid"] = not self.engine.live_limits.invalid
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else \
             {"now": {"gpus": []}, "history": {}, "static": {"gpus": []}}
         with self.status_lock:

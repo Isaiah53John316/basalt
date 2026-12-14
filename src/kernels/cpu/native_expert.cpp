@@ -84,7 +84,13 @@ bool kq256_kquant(int type) noexcept {
 }
 
 bool kq256_use_type(int type, int nt, bool avx2, bool avx512) noexcept {
-    if (!avx2 || nt < 2) return false;
+    // On AVX2 without VNNI (Comet Lake), use the inlined one-row specialization for
+    // the Q4_K/Q5_K/Q6_K projections too. It shares the GGML integer and FMA order,
+    // avoiding the per-output-row indirect vec_dot call on the frequent singletons.
+    if (!avx2) return false;
+    if (nt == 1 && !avx512 && !cpu_avxvnni_ok())
+        return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
+    if (nt < 2) return false;
     if (kq256_kquant(type)) return true;
     if (type == GGML_TYPE_Q5_1) return !avx512 || nt >= 3;
     if (type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q8_0) return !avx512;

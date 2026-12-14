@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "../../../program/serve/state.hpp"
 #include "runtime_figures.hpp"
+#include "live_tuning.hpp"
 #include "basalt/model/adapter.hpp"
 #include "../../../program/cli/tokens.hpp"
 #include "loans.hpp"
@@ -435,6 +436,8 @@ private:
     bool peer_defer{};
     std::vector<std::array<int32_t, 3>> peer_due{};
     int64_t peer_due_off{}, peer_due_lent_n{};
+    LiveTuning live;
+    void tune_boundary(bool decode);
     bool batch_spec{};
     /// the solo conversation's draft K/V waits in slot 0's store while a request in another slot holds the main one
     bool solo_draft_in0{};

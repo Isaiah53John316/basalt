@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.hpp"
+#include "balance.hpp"
 #include "staging.hpp"
 #include "peer.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
@@ -102,12 +103,15 @@ struct Prefill::Impl {
     std::vector<uint8_t> cpu_nact;
     std::vector<kernels::cpu::ActQ> cpu_actq;
     std::vector<kernels::cpu::ExpertJobMulti> cpu_jobs;
-    std::vector<char> cpu_need;
+    float* cpu_x_device = nullptr;   // GPU alias of the mapped, pinned activation buffer when available
+    std::vector<int32_t> cpu_need;   // 1-based activation row, 0 for unused tokens
     cudaStream_t cpu_s = nullptr;
     cudaEvent_t cpu_ev_in = nullptr, cpu_ev_x = nullptr, cpu_gev[2] = {};
     // The share of the streamed experts the CPU computes. Fixed, not timing-driven: the CPU and the GPU round
     // differently, so a share that moved with timing would change the output from run to run.
-    double cpu_share_now = 0.6;
+    double cpu_share_now = 0.6, cpu_share_initial = 0.6;
+    bool cpu_adaptive = false;
+    ShareBalance balance;
     // The grouping tables in mapped pinned memory, [ids | slot | src] of T_max * K each, then the MMQ bounds: kernels
     // read and write them in place.  A cudaMemcpyAsync of them queues behind the expert blobs the copy stream already
     // holds (up to `ring` of them), and the GPU idles meanwhile.

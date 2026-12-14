@@ -36,6 +36,14 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_download() {
                 return false;
             }
             m.cpu_x_n = want;
+            m.cpu_x_device = nullptr;
+            int maps = 0;
+            if (cudaDeviceGetAttribute(&maps, cudaDevAttrCanMapHostMemory, m.device) == cudaSuccess && maps) {
+                if (cudaHostGetDevicePointer((void**) &m.cpu_x_device, m.cpu_x, 0) != cudaSuccess) {
+                    m.cpu_x_device = nullptr;
+                    (void) cudaGetLastError();   // plain pinned copy remains available
+                }
+            }
         }
         if (m.cpu_s == nullptr) {
             if (cudaStreamCreateWithFlags(&m.cpu_s, cudaStreamNonBlocking) != cudaSuccess ||
@@ -50,7 +58,15 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_download() {
         m.mixed32(T, m.cs);
         cudaEventRecord(m.cpu_ev_in, m.cs);
         cudaStreamWaitEvent(m.cpu_s, m.cpu_ev_in, 0);
-        cudaMemcpyAsync(m.cpu_x, m.mixed, want * sizeof(float), cudaMemcpyDeviceToHost, m.cpu_s);
+        packed_cpu = m.cpu_x_device && N % 4 == 0 && rows_cpu > 0 && 2 * rows_cpu <= T;
+        if (packed_cpu) {
+            // gather_rows16 copies raw uint4 vectors. Two 16-bit lanes per FP32 value;
+            // no conversion. Each entry gets its own destination, even for repeated tokens.
+            gather_rows16(reinterpret_cast<const uint16_t*>(m.mixed), m.src_dev + (T * K - rows_cpu),
+                          reinterpret_cast<uint16_t*>(m.cpu_x_device), rows_cpu, 2 * N, m.cpu_s);
+        } else {
+            cudaMemcpyAsync(m.cpu_x, m.mixed, want * sizeof(float), cudaMemcpyDeviceToHost, m.cpu_s);
+        }
         cudaEventRecord(m.cpu_ev_x, m.cpu_s);
         core::progress_at("reading the prompt (batched): layer", l, p0);
     }
@@ -59,6 +75,20 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_download() {
 
 void Prefill::Run::Chunk::Experts::Group::cpu_select() {
     if (cpu_maybe) {
+        if (m.cpu_adaptive) {
+            auto& b = m.balance;
+            // Routing already made the previous layer visible. Never wait for a timing sample.
+            if (b.pending) {
+                float gpu = 0;
+                if (cudaEventQuery(m.cpu_gev[1]) == cudaSuccess &&
+                    cudaEventElapsedTime(&gpu, m.cpu_gev[0], m.cpu_gev[1]) == cudaSuccess &&
+                    b.observe(gpu) && b.updates++ % 32 == 0)
+                    basalt::log::info("basalt live", "prefill bin=%d CPU share=%.3f (CPU %.2f ms, GPU %.2f ms)",
+                                      b.last, b.bins[b.last].share, b.cpu, (double) gpu);
+                b.pending = false;
+            }
+            m.cpu_share_now = b.choose(T, m.cpu_share_initial);
+        }
         // Experts outside the VRAM cache with a host copy and few rows go to the CPU, fewest rows first, up to the
         // share at which the CPU and the GPU's streaming end together.  "Outside" is the cache's own table, not
         // the residency of this read: the slots a read lends, and which lent experts keep a RAM copy, follow its
@@ -119,8 +149,11 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
         m.cpu_need.assign((size_t) T, 0);   // the tokens the CPU's experts read
         m.cpu_jobs.clear();
         const bool per_exp = lay.has_per_expert(l);
-        auto per_fmts = std::make_shared<std::vector<kc::NativeFmt>>();
-        if (per_exp) per_fmts->reserve((size_t) m.g->n_expert);
+        std::shared_ptr<std::vector<kc::NativeFmt>> per_fmts;
+        if (per_exp) {
+            per_fmts = std::make_shared<std::vector<kc::NativeFmt>>();
+            per_fmts->reserve((size_t) m.g->n_expert);
+        }
         for (int32_t e = 0; e < m.g->n_expert; ++e) {
             if (!on_cpu[(size_t) e]) continue;
             kc::ExpertJobMulti j;
@@ -141,7 +174,7 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
             for (int r = 0; r < j.nt; ++r) {
                 const int64_t pr = (int64_t) m.off[(size_t) e] + r;
                 const int32_t tk = src_h[(size_t) pr];
-                m.cpu_need[(size_t) tk] = 1;
+                m.cpu_need[(size_t) tk] = 1 + (packed_cpu ? (int32_t) (pr - r0c) : tk);
                 if (q2) j.act[r] = &m.cpu_actq[(size_t) tk];
                 else j.nact[r] = m.cpu_nact.data() + (size_t) tk * act_stride;
                 j.out[r] = m.cpu_rows + (size_t) (pr - r0c) * N;
@@ -151,11 +184,12 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
         cpu_fut = std::async(std::launch::async, [&m = m, &cf, &cpu_ms = cpu_ms, q2, T = T, &owner = owner, act_stride, per_fmts]() -> bool {
             const core::OnDevice od(m.device);
             const auto t0 = Clock::now();
-            cudaEventSynchronize(m.cpu_ev_x);   // the activations are on the host
+            if (cudaEventSynchronize(m.cpu_ev_x) != cudaSuccess) return false;   // mapped writes must be visible
             for (int64_t t = 0; t < T; ++t) {
-                if (!m.cpu_need[(size_t) t]) continue;
-                if (q2) kc::act_quant_any(m.cpu_x + (size_t) t * N, (int) N, m.cpu_actq[(size_t) t]);
-                else kc::native_quant_act(cf, m.cpu_x + (size_t) t * N, m.cpu_nact.data() + (size_t) t * act_stride);
+                const int32_t row = m.cpu_need[(size_t) t] - 1;
+                if (row < 0) continue;
+                if (q2) kc::act_quant_any(m.cpu_x + (size_t) row * N, (int) N, m.cpu_actq[(size_t) t]);
+                else kc::native_quant_act(cf, m.cpu_x + (size_t) row * N, m.cpu_nact.data() + (size_t) t * act_stride);
             }
             owner.cpu_pool_->run_split_multi_native(cf, m.cpu_jobs.data(), (int) m.cpu_jobs.size());
             cpu_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();

@@ -399,6 +399,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         for (const DecMoe::XPeer& x : v_.dm_->xp) held.add(x.res + l * g.n_expert);
         PdlScope pt(false);
         try {
+            if (v_.route_prior_ > 0.0f && NE == 256 && K == 8)
+                route_prior_top8(v_.logits_, held, v_.route_prior_, v_.ids_, v_.w_, n, v_.dm_->route_counts, cs, g.norm_topk);
             if (v_.route_prior_ > 0.0f && NE == 512 && K == 10)   // the selection again, biased toward the held experts
                 route_prior_top10(v_.logits_, held, v_.route_prior_, v_.ids_, v_.w_, n, v_.dm_->route_counts, cs);
         } catch (const std::exception& e) { err = "verify route-prior: " + std::string(e.what()); return false; }

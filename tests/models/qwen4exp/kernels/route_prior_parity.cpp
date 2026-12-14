@@ -35,7 +35,9 @@ int main(int argc, char** argv) {
         std::printf("route_prior_parity: no CUDA device, skipped\n");
         return 77;
     }
-    constexpr int NE = 512, K = 10, MAXT = kVerifyMaxT;
+    const bool small = argc > 1 && std::string(argv[1]) == "--top8";
+    const int NE = small ? 256 : 512, K = small ? 8 : 10;
+    constexpr int MAXT = kVerifyMaxT;
     std::mt19937 rng(20261030);
     cudaStream_t s;
     cudaStreamCreate(&s);
@@ -66,8 +68,9 @@ int main(int argc, char** argv) {
         }
         cudaMemcpy(d_l, lg.data(), lg.size() * 4, cudaMemcpyHostToDevice);
         cudaMemset(d_cnt, 0, 8 * 8);
-        route_prior_top10(d_l, held, lambda, d_ids, d_w, nt, d_cnt, s);
-        native_router_multi(d_l, d_ids0, d_w0, nt, 512, 10, s);
+        if (small) route_prior_top8(d_l, held, lambda, d_ids, d_w, nt, d_cnt, s, true);
+        else route_prior_top10(d_l, held, lambda, d_ids, d_w, nt, d_cnt, s);
+        native_router_multi(d_l, d_ids0, d_w0, nt, NE, K, s);
         cudaStreamSynchronize(s);
         std::vector<int32_t> gi(nt * K), gi0(nt * K);
         std::vector<float> gw(nt * K), gw0(nt * K);

@@ -123,6 +123,10 @@ struct Prefill::Run::Chunk::Experts::Group {
     Group(Experts& experts) : experts(experts) {}
     bool execute();
     bool group();
+    // Long reads can have very few CPU rows. Wait for routing before spending PCIe
+    // bandwidth on those activations; keep the early copy for small, dense reads.
+    bool late_download() const { return T >= 512 || (!m.cpu_adaptive && m.cpu_share_now == 0); }
+    bool packed_cpu = false;
     bool cpu_download();
     void cpu_select();
     bool cpu_start();

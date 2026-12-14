@@ -1,0 +1,41 @@
+#include "models/qwen4exp/serve/live_tuning.hpp"
+#include "models/qwen4exp/prefill/balance.hpp"
+#include <cstdio>
+
+using namespace basalt::models::qwen4exp::serve;
+#define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #x); return 1; } } while (0)
+int main() {
+    LiveSettings s;
+    auto parse = [&](const std::string& v) { return LiveSettings::parse(v, 16, 12, 6, 262144, s); };
+    CHECK(parse(R"({"spec":"auto","pool-workers":"auto","prefill-cpu-share":"auto","max-running":6,"max-context":262144})"));
+    CHECK(!s.spec && !s.workers && s.share < 0);
+    CHECK(parse(R"({"spec":1,"pool-workers":8,"prefill-cpu-share":0.25,"max-running":1,"max-context":8192})"));
+    CHECK(!parse(R"({"spec":17,"pool-workers":12,"prefill-cpu-share":0,"max-running":6,"max-context":262144})"));
+    CHECK(!parse(R"({"spec":8,"pool-workers":13,"prefill-cpu-share":0,"max-running":6,"max-context":262144})"));
+    CHECK(!parse(R"({"spec":8,"pool-workers":12,"prefill-cpu-share":0,"max-running":7,"max-context":262144})"));
+    CHECK(!parse(R"({"spec":8,"pool-workers":12,"prefill-cpu-share":0,"max-running":6,"max-context":262145})"));
+    CHECK(!parse(R"({"spec":8,"pool-workers":12,"prefill-cpu-share":0,"max-running":6,"max-context":128,})"));
+    CHECK(!parse(R"({"spec":8,"pool-workers":12,"prefill-cpu-share":0,"max-running":6,"max-context":128,"spec":9})"));
+    CHECK(!parse(R"({"spec":8,"pool-workers":12,"prefill-cpu-share":1.1,"max-running":6,"max-context":128})"));
+    CHECK(!parse("{"));
+    CHECK(s.spec == 1 && s.workers == 8 && s.share == .25);
+    LiveDraft draft;
+    for (int i=0; i<64; ++i) draft.observe(16, 3, 1);
+    CHECK(draft.cap == 3);
+    for (int i=0; i<64; ++i) draft.observe(16, 3, 3);
+    CHECK(draft.cap == 16);
+    LivePool pool;
+    int active = 12;
+    for (int i=0; i<36; ++i) active = pool.next(12, active, active == 10 ? 7 : 9, 80, 100);
+    CHECK(active == 10 && pool.hold == 384);
+    basalt::prefill::ShareBalance b;
+    b.last = b.bin(256);
+    b.fraction = .5;
+    b.cpu = 20;
+    CHECK(b.choose(256, .5) == .5);
+    for (int i=0; i<5; ++i) b.observe(10);
+    CHECK(b.choose(256, .5) < .5 && b.choose(8192, .5) == .5);
+    for (int i=0; i<5; ++i) b.observe(60);
+    CHECK(b.choose(256, .5) >= .49);
+    std::puts("live_tuning_test OK");
+}

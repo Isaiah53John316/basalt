@@ -74,7 +74,7 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
     else cudaMemcpyAsync(m.ids_host.data(), m.ids, (size_t) T * K * 4, cudaMemcpyDeviceToHost, m.cs);
     // CPU share (small chunks, experts with a host copy): the layer's activations go to the host on
     // their own stream while the routing is read
-    if (!cpu_download()) return false;
+    if (!late_download() && !cpu_download()) return false;
     // a stall here is the GPU (this layer's attention and router, or the previous layer's
     // work), not the host: the watchdog's report says so (only its text changes)
     core::progress_at("reading the prompt (batched): waiting for the GPU (attention, router) at layer",
@@ -142,7 +142,8 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
     for (int32_t e = 0; e < m.g->n_expert; ++e)
         if (m.cnt[(size_t) e] > 0 && (on_cpu.empty() || !on_cpu[(size_t) e]))
             (!on_peer.empty() && on_peer[(size_t) e] ? order_peer : order).push_back(e);
-    // CPU share: the pool runs the CPU's experts while this thread stages and runs the GPU's; their
+    // src_dev now ends in the CPU block, in the same row order cpu_start uses.
+    if (rows_cpu > 0 && late_download() && !cpu_download()) return false;
     return true;
 }
 

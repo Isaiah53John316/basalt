@@ -36,6 +36,10 @@ int model(Context& context) {
                 g.native_dense = o.native_dense;
                 g.hc_bf16 = o.hc_bf16;
                 K = g.n_expert_used;
+                if (o.route.tail_skip > 0 && o.route.tail_skip >= K) {
+                    basalt::log::error("basalt generate", "this pack needs --route-tail-skip 1..%d", (int) K - 1);
+                    return 2;
+                }
                 keys = basalt::model::rope_keys(model_gguf, "qwen4exp");
             } catch (const std::exception& e) {
                 basalt::log::error("basalt generate", "reading the model's expert shape from %s: %s",

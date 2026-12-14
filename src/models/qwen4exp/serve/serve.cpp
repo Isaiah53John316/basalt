@@ -48,6 +48,7 @@ int Engine::init_slots() {
     // the real MTP drafts in the batch windows (a draft K/V per slot)
     batch_spec = ((mtp_on && mtp.main_store() > 0) || df_on) && o.batch > 0;
     S_all = S;
+    tune_boundary(false);
     bt_draft = 0;
     bt_slotwin = 0;
     bt_dr_off = 0;

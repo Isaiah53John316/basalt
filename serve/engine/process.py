@@ -286,6 +286,56 @@ def request_err(err: str, shown: str | None = None) -> ValueError:
     return (ValueError if message.startswith(REQUEST_ERRS) else EngineError)(message if shown is None else shown)
 
 
+class LiveLimits:
+    """Admission only. Keep every physical slot and its prefix available when limiting concurrency."""
+    def __init__(self, path, slots, ctx, spec, workers):
+        self.path, self.slots, self.ctx, self.spec, self.workers = path, slots, ctx, spec, workers
+        self.current = slots, ctx
+        self.lock = threading.Lock()
+        self.after = 0.0
+        self.invalid = False
+
+    def read(self):
+        now = time.monotonic()
+        if now < self.after or not self.lock.acquire(False):
+            return self.current
+        try:
+            if now < self.after:
+                return self.current
+            self.after = now + 0.5
+            try:
+                with open(self.path, 'rb') as f:
+                    raw = f.read(1025)
+                if len(raw) > 1024:
+                    raise ValueError
+                pairs = json.loads(raw.decode('utf-8-sig'), object_pairs_hook=list)
+                if not raw.decode('utf-8-sig').lstrip().startswith('{') or len(pairs) != 5:
+                    raise ValueError
+                data = dict(pairs)
+                for key, lo, hi in (('spec', 1, self.spec), ('pool-workers', 1, self.workers),
+                                    ('max-running', 1, self.slots), ('max-context', 128, self.ctx),
+                                    ('prefill-cpu-share', 0, 1)):
+                    value = data[key]
+                    if value == 'auto' and key in ('spec', 'pool-workers', 'prefill-cpu-share'):
+                        continue
+                    if type(value) is not int and not (key == 'prefill-cpu-share' and type(value) is float):
+                        raise ValueError
+                    if not lo <= value <= hi:
+                        raise ValueError
+                limits = data['max-running'], data['max-context']
+                if self.invalid or limits != self.current:
+                    print(f'[server] live limits: running={limits[0]} context={limits[1]}', flush=True)
+                self.current = limits
+                self.invalid = False
+            except (KeyError, ValueError, TypeError, OSError, RecursionError):
+                if not self.invalid:
+                    print('[server] invalid live tuning file, keeping previous limits', flush=True)
+                self.invalid = True
+            return self.current
+        finally:
+            self.lock.release()
+
+
 class ProcessEngine:
     """The resident engine process. Per-request sampling goes as `k=v` keys between max_new and the ids;
     an absent or zero temperature is greedy and not forwarded."""
@@ -294,6 +344,21 @@ class ProcessEngine:
     last_err = None                      # an ERR that was the last stdout line
     slot_drafts = {}                     # batch slot -> (accepted, offered, time) of its last BDONE, counts None when absent
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
+    live_limits = None
+
+    @property
+    def max_context(self):
+        if self.live_limits and self._max_context:
+            return self.live_limits.read()[1]
+        return self._max_context
+
+    @max_context.setter
+    def max_context(self, value):
+        self._max_context = value
+
+    def running_limit(self):
+        return self.live_limits.read()[0] if self.live_limits else self.batch
+
     takes_text = True                    # generate() accepts a PromptText (sent as GENT when the engine can tokenize)
     stderr_sink = None                   # callable(line): engine stderr when there is no log file
     quit_s = QUIT_S
@@ -391,6 +456,7 @@ class ProcessEngine:
         self.asleep = False              # its GPU state suspended by the driver (sleep/wake)
         self.parked = None               # the VRAM that state held on each card ({gpu: MiB}) from NVML at the sleep; None: unknown
         self.restore_s = 0.0             # the driver's part of the last wake
+        self.live_limits = None
         self.max_context = int(flag_value(args, "--max-context") or 0)   # the engine's own at READY
         self.configured_ctx = self.max_context          # configured --max-context, kept across start() before first READY
         self.can_stop = False            # READY <ctx> stop
@@ -539,6 +605,12 @@ class ProcessEngine:
         self.batch = int(self.info.get("batch_slots") or 0)
         if asked and self.batch != asked:
             print(f"[server] warning: {asked} running requests asked, the engine runs {self.batch or 'one'}", flush=True)
+        tuning_path = flag_value(args, "--live-tuning-file")
+        if tuning_path and self.batch:
+            self.live_limits = LiveLimits(tuning_path, self.batch, self._max_context,
+                                          int(self.info.get("spec") or flag_value(args, "--spec") or 1),
+                                          int(self.info.get("pool_workers") or flag_value(args, "--pool-workers") or 1))
+            self.live_limits.read()
         self.slot_order = list(range(self.batch))
         self.slot_q = [queue.Queue() for _ in range(self.batch)]
         self.slot_busy = [False] * self.batch
@@ -1748,7 +1820,7 @@ class ProcessEngine:
                                         self.ctl.release()
                                         holding = False
                                         self.slot_cv.notify_all()
-                                    self.slot_cv.wait(timeout=10.0)
+                                    self.slot_cv.wait(timeout=0.5 if self.live_limits else 10.0)
                                     if cancel.is_set():
                                         return
                             if refresh:
@@ -1786,7 +1858,7 @@ class ProcessEngine:
                             if slot_gen != born:                # engine restarted while waiting: re-pick on new gen
                                 slot, slot_gen = None, None
                                 continue
-                        slot_ctx = int((self.info or {}).get("slot_context") or 0) or self.max_context
+                        slot_ctx = int((self.info or {}).get("slot_context") or 0) or self._max_context
                         room = slot_ctx - size() - SLOT_MARGIN
                         if left < 1 or room < 1:
                             if out or left < 1:
@@ -2091,6 +2163,8 @@ class ProcessEngine:
         if pin_session and session is not None:
             if any(self.slot_busy[b] and self.slot_owner.get(b) == session for b in self.slot_order):
                 return None
+        if self.live_limits and sum(self.slot_busy) >= self.running_limit():
+            return None
         free = [b for b in self.slot_order if not self.slot_busy[b]]
         if not free:
             return None

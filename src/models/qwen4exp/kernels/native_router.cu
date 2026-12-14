@@ -233,65 +233,66 @@ __global__ void route_plan_few(const float* __restrict__ logits, int32_t* __rest
 // The residency-biased router: the weights are `route`'s, the selection ranks the resident experts' probabilities times
 // `boost`. One warp a token.  `logits` (the router kernel's output) is not __restrict__: nvcc may hoist a restrict
 // const pointer's loads (ld.global.nc) above pdl_wait.
+template<int REG, int KT, bool NORM>
 __launch_bounds__(32, 1)
 __global__ void route_prior(const float* logits, ResidentTabs held, float boost, int32_t* __restrict__ ids,
                             float* __restrict__ weights, unsigned long long* counts) {
     pdl_wait();
-    logits += (size_t) blockIdx.x * 512; ids += (size_t) blockIdx.x * 10; weights += (size_t) blockIdx.x * 10;
+    logits += (size_t) blockIdx.x * (REG * 32); ids += (size_t) blockIdx.x * KT; weights += (size_t) blockIdx.x * KT;
     const int lane = threadIdx.x;
-    float values[16];
+    float values[REG];
 #pragma unroll
-    for (int i = 0; i < 16; ++i) values[i] = logits[lane + i * 32];
+    for (int i = 0; i < REG; ++i) values[i] = logits[lane + i * 32];
     float maximum = -INFINITY;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) maximum = max(maximum, values[i]);
+    for (int i = 0; i < REG; ++i) maximum = max(maximum, values[i]);
     maximum = warp_max(maximum);
     float sum = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < REG; ++i) {
         values[i] = expf(values[i] - maximum);
         sum += values[i];
     }
     const float reciprocal = 1.0f / warp_sum(sum);
-    float score[16];
+    float score[REG];
     uint32_t resident = 0;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < REG; ++i) {
         values[i] *= reciprocal;
         if (__isnanf(values[i])) values[i] = -FLT_MAX;
         const bool in = held.held(lane + i * 32);
         resident |= (uint32_t) in << i;
         score[i] = in ? values[i] * boost : values[i];
     }
-    // the tenth largest probability of the unbiased router, to count the picks the bias changed
-    float tenth = 0.0f;
+    // the last selected probability of the unbiased router, to count the picks the bias changed
+    float cutoff = 0.0f;
     if (counts != nullptr) {
-        float u[16];
+        float u[REG];
 #pragma unroll
-        for (int i = 0; i < 16; ++i) u[i] = values[i];
-        for (int rank = 0; rank < 10; ++rank) {
+        for (int i = 0; i < REG; ++i) u[i] = values[i];
+        for (int rank = 0; rank < KT; ++rank) {
             float best = u[0];
 #pragma unroll
-            for (int i = 1; i < 16; ++i) best = max(best, u[i]);
+            for (int i = 1; i < REG; ++i) best = max(best, u[i]);
             best = warp_max(best);
-            tenth = best;
-            int hit = 16;
+            cutoff = best;
+            int hit = REG;
 #pragma unroll
-            for (int i = 15; i >= 0; --i) if (u[i] == best) hit = i;
-            const unsigned lanes = __ballot_sync(0xffffffffu, hit < 16);
+            for (int i = REG - 1; i >= 0; --i) if (u[i] == best) hit = i;
+            const unsigned lanes = __ballot_sync(0xffffffffu, hit < REG);
             if (lane == __ffs(lanes) - 1) {
 #pragma unroll
-                for (int i = 0; i < 16; ++i) if (i == hit) u[i] = -INFINITY;
+                for (int i = 0; i < REG; ++i) if (i == hit) u[i] = -INFINITY;
             }
         }
     }
     float selected = 0.0f, selected_sum = 0.0f;
     int selected_res = 0;
-    for (int rank = 0; rank < 10; ++rank) {
+    for (int rank = 0; rank < KT; ++rank) {
         float best = score[0], prob = values[0];
         int expert = lane, in = (int) (resident & 1u);
 #pragma unroll
-        for (int i = 1; i < 16; ++i) {
+        for (int i = 1; i < REG; ++i) {
             if (score[i] > best) { best = score[i]; prob = values[i]; expert = lane + i * 32; in = (int) (resident >> i & 1u); }
         }
 #pragma unroll
@@ -311,12 +312,12 @@ __global__ void route_prior(const float* logits, ResidentTabs held, float boost,
     }
     selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
     const float inverse_selected_sum = 1.0f / selected_sum;
-    if (lane < 10) weights[lane] = selected * inverse_selected_sum;
+    if (lane < KT) weights[lane] = NORM ? selected * inverse_selected_sum : selected;
     if (counts != nullptr) {
-        const unsigned changed = __ballot_sync(0xffffffffu, lane < 10 && selected < tenth);
-        const unsigned outside = __ballot_sync(0xffffffffu, lane < 10 && selected_res == 0);
+        const unsigned changed = __ballot_sync(0xffffffffu, lane < KT && selected < cutoff);
+        const unsigned outside = __ballot_sync(0xffffffffu, lane < KT && selected_res == 0);
         if (lane == 0) {
-            atomicAdd(&counts[3], 10ull);
+            atomicAdd(&counts[3], (unsigned long long) KT);
             atomicAdd(&counts[4], (unsigned long long) __popc(changed));
             atomicAdd(&counts[5], (unsigned long long) __popc(outside));
         }
@@ -408,12 +409,24 @@ void native_router_plan(const float* logits, int32_t* ids, float* weights, int n
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
+void route_prior_top8(const float* logits, const ResidentTabs& held, float lambda, int32_t* ids, float* weights, int n_tok,
+                      unsigned long long* counts, void* stream, bool norm) {
+    if (!stream || n_tok < 1 || !valid(logits, (size_t) n_tok * 256 * 4) || !valid(ids, (size_t) n_tok * 8 * 4) ||
+        !valid(weights, (size_t) n_tok * 8 * 4))
+        throw std::invalid_argument("route prior requires a stream and aligned [n,256]/[n,8] buffers");
+    auto fn = norm ? route_prior<8, 8, true> : route_prior<8, 8, false>;
+    launch_pdl(fn, dim3((unsigned) n_tok), dim3(32), 0, static_cast<cudaStream_t>(stream), logits, held,
+               std::exp(lambda), ids, weights, counts);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+
 void route_prior_top10(const float* logits, const ResidentTabs& held, float lambda, int32_t* ids, float* weights, int n_tok,
                        unsigned long long* counts, void* stream) {
     if (!stream || n_tok < 1 || !valid(logits, (size_t) n_tok * 512 * 4) || !valid(ids, (size_t) n_tok * 10 * 4) ||
         !valid(weights, (size_t) n_tok * 10 * 4))
         throw std::invalid_argument("route prior requires a stream and aligned [n,512]/[n,10] buffers");
-    launch_pdl(route_prior, dim3((unsigned) n_tok), dim3(32), 0, static_cast<cudaStream_t>(stream), logits, held,
+    launch_pdl(route_prior<16, 10, true>, dim3((unsigned) n_tok), dim3(32), 0, static_cast<cudaStream_t>(stream), logits, held,
                std::exp(lambda), ids, weights, counts);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));

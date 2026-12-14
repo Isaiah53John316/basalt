@@ -290,6 +290,8 @@ private:
     std::atomic<int> warm_next_[kMaxGroups] = {};
     mutable std::atomic<uint64_t> warm_sink_{0};
     static void warm_work(void* ctx, int worker, int workers, const std::atomic<bool>& stop);
+    // Permute only indices. Retain the original jobs, output addresses and accumulation order.
+    int task_order_[kMaxSplitMulti]{};
     int fused_n_ = 0, fused_gu_parts_ = 1, fused_d_parts_ = 1, fused_tail_ = 1;
     int fused_gu_gran_ = 1, fused_d_gran_ = 1;
     /// The first row of `part` of `parts` over `rows` rows (`part == parts` gives `rows`): equal parts, then

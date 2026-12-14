@@ -41,6 +41,8 @@ void native_router_plan(const float* logits, int32_t* ids, float* weights, int n
 /// larger. Only the selection is biased: the weights are the router's own probabilities of the picked experts,
 /// renormalised over the ten. lambda 0 gives native_router_multi's output bit for bit (512 experts, 10 picks only).
 /// counts (device, optional): [3] entries, [4] entries picked only because of the bias, [5] entries no GPU holds (added to).
+void route_prior_top8(const float* logits, const ResidentTabs& held, float lambda, int32_t* ids, float* weights, int n_tok,
+                      unsigned long long* counts, void* stream, bool norm);
 void route_prior_top10(const float* logits, const ResidentTabs& held, float lambda, int32_t* ids, float* weights, int n_tok,
                        unsigned long long* counts, void* stream);
 }

@@ -16,13 +16,19 @@ bool Prefill::Run::Chunk::Experts::finish() {
                 (void) ppc->share->join(m.cs, jerr);
                 peer_now = false;
             }
-            err = "prefill: a CPU expert has no blob";
+            err = "prefill: CPU activation transfer failed";
             return false;
         }
         cudaMemcpyAsync(m.Dm + (size_t) (T * K - rows_cpu) * N, m.cpu_rows, (size_t) rows_cpu * N * sizeof(float),
                         cudaMemcpyHostToDevice, m.cs);
         owner.stats_.experts_cpu += n_cpu;
         owner.stats_.cpu_share = m.cpu_share_now;
+        if (m.cpu_adaptive && n_stream >= 16 && n_cpu > 0) {
+            m.balance.pending = true;
+            m.balance.last = ShareBalance::bin(T);
+            m.balance.cpu = cpu_ms;
+            m.balance.fraction = (double) n_cpu / (double) n_stream;
+        }
     }
     if (peer_now && !ppc->share->join(m.cs, err)) return false;   // multi-GPU: the peer's rows are in Dm
     if (!(l == 0 && ple_on)) copy_ahead(l + 1);   // layer 1's upload of its PLE rows goes first
