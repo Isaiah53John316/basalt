@@ -4,7 +4,7 @@ Optional control panel for the experimental single-GPU Qwen4 branch based on Bas
 
 ## Layout
 
-Copy the BAT and PowerShell files together into a dedicated installation directory. Keep the compiled distribution including bin/basalt.exe and serve/ under runtime/basalt-v0.7.3-live/. Provide venv/Scripts/python.exe with Basalt dependencies, the CUDA 13 cuBLAS and cuBLASLt DLLs in cuda13/, and optionally FFmpeg DLLs in ffmpeg/9.1/bin/. The launcher expects the shared KV option below. Removing it selects an optional stock runtime at runtime/basalt-v0.7.3-windows-x64/.
+Copy the BAT and PowerShell files together into a dedicated installation directory. Keep the compiled distribution including bin/basalt.exe and serve/ under runtime/basalt-v0.7.3-integration/. The launcher also accepts runtime/basalt-v0.7.3-live/ as a fallback when Integration is absent. Use a matching build from this branch for the experiments. Provide venv/Scripts/python.exe with Basalt dependencies, the CUDA 13 cuBLAS and cuBLASLt DLLs in cuda13/, and optionally FFmpeg DLLs in ffmpeg/9.1/bin/. The launcher expects the shared KV option below. Removing it selects an optional stock runtime at runtime/basalt-v0.7.3-windows-x64/.
 
 Create basalt_config.json alongside the scripts. This example targets one Qwen4 pack with DFlash2, a 16 GiB GPU and substantial host memory. Adjust both absolute paths, memory and concurrency for the installation.
 
@@ -48,3 +48,18 @@ Open Basalt-Control.bat. Apply live writes the second file atomically. The suppo
 The server accepts new requests within the live concurrency and context limits. Lowering concurrency lets existing requests drain. Larger physical allocations need Save startup and Restart. Stop and Restart terminate active work on the matching local instance. Check /metrics for max_running_live, max_context_live and live_file_valid.
 
 Both optional routing changes can reduce quality. Keep them off by default. For Qwen4, route-tail-skip accepts 1 through 7 and protects that many top ranks. Lower values allow more low-ranked misses to be dropped. Route-prior accepts a positive bias through 16 toward cached experts. Start at 0.05 if experimenting. No quality or speed guarantee is implied.
+
+## Performance page
+
+Select the highlighted choices and click **Save startup**. **Restart** uses the saved settings and ends active requests. Use **Undo last save** on any startup page to restore the previous startup file. Live tuning remains separate.
+
+| Control | Initial setting | Effect |
+| --- | --- | --- |
+| Cost-aware drafting | On | Prices extra verification rows across concurrent requests. |
+| Cost-weighted expert caching | Off | Adjusts placement priority on compatible same-size expert tiers. |
+| Deferred GDN updates | Off | On defers recurrent work. Check also compares state and costs extra time. |
+| Direct NVFP4 attention | Off | Selects the experimental attention path. Requires NVFP4 KV. |
+
+The single-model panel stores these choices together in the engine.exp string, preserving unrelated experiment entries. Use the supplied Start-Basalt.ps1 script to apply them. It maps draft_cost, expert_cost and direct_nvfp4 to process environment switches. Basalt reads gdn_fold directly. Explicit saved choices override inherited switches. Run Start-Basalt.ps1 -CheckSettings to inspect the selected executable directory and switches without starting the server.
+
+Auto workers and adaptive prefill remain on the Live tuning page. Timing and KV mapping counters are diagnostics and require no switches.

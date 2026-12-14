@@ -1,7 +1,8 @@
+param([switch]$CheckSettings, [switch]$Integration)
 $ErrorActionPreference = 'Stop'
 $config = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'basalt_config.json') -Raw | ConvertFrom-Json
 $port = if ($config.server.port) { $config.server.port } else { 8081 }
-if (Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq $port) {
+if (!$CheckSettings -and (Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq $port)) {
     Write-Host "Port $port is already in use. If Basalt is running, use Restart-Basalt.bat to apply edits."
     exit 1
 }
@@ -9,6 +10,34 @@ if (Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq $port) {
 $runtime = Join-Path $PSScriptRoot 'runtime/basalt-v0.7.3-windows-x64'
 if ($null -ne $config.engine.'kv-vram-mib' -or @($config.models | Where-Object { $null -ne $_.'kv-vram-mib' }).Count -gt 0) {
     $runtime = Join-Path $PSScriptRoot 'runtime/basalt-v0.7.3-live'
+}
+$candidate = Join-Path $PSScriptRoot 'runtime/basalt-v0.7.3-integration'
+if ($Integration -or (($runtime -like '*-live') -and (Test-Path -LiteralPath "$candidate/bin/basalt.exe"))) {
+    $runtime = $candidate
+}
+# The engine reads gdn_fold through --exp. Map the other panel choices to its process environment.
+if ($runtime -notlike '*-windows-x64') {
+    $switches = @{draft_cost='BASALT_EXP_DRAFT_COST'; expert_cost='BASALT_EXP_EXPERT_COST'; direct_nvfp4='BASALT_EXP_DIRECT_NVFP4'}
+    $selected = @{}
+    foreach ($part in ([string]$config.engine.exp).Split(',')) {
+        $key,$value = $part -split '=',2
+        if ($switches.ContainsKey($key)) {
+            if ($value -notmatch '^[01]$') { throw "Expected 0 or 1 for $key" }
+            $selected[$key] = $value
+        }
+    }
+    foreach ($key in $switches.Keys) {
+        $name = $switches[$key]
+        $value = [Environment]::GetEnvironmentVariable($name)
+        if ($selected.ContainsKey($key)) { $value = $selected[$key] }
+        elseif ($null -eq $value) { $value = if ($key -eq 'draft_cost') {'1'} else {'0'} }
+        [Environment]::SetEnvironmentVariable($name,$value,'Process')
+    }
+}
+if ($CheckSettings) {
+    if (!(Test-Path -LiteralPath "$runtime/bin/basalt.exe")) {throw "Engine unavailable in $runtime"}
+    [pscustomobject]@{Runtime=$runtime; Draft=$env:BASALT_EXP_DRAFT_COST; Experts=$env:BASALT_EXP_EXPERT_COST; Direct=$env:BASALT_EXP_DIRECT_NVFP4; Exp=$config.engine.exp}
+    return
 }
 $cuda = Join-Path $PSScriptRoot 'cuda13'
 $runtimeDlls = Join-Path $PSScriptRoot 'venv/Lib/site-packages/nvidia/cu13/bin/x86_64'

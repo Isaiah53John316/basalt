@@ -18,6 +18,22 @@ $inv = [Globalization.CultureInfo]::InvariantCulture
    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button"><Border CornerRadius="6" Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}"><ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="Center"/></Border>
    <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Opacity" Value="0.75"/></Trigger><Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value=".4"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
   </Style>
+  <Style TargetType="RadioButton">
+   <Setter Property="Foreground" Value="#EAF0F5"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
+    <Border Name="Chip" Background="#273240" CornerRadius="5" Padding="9,8" BorderThickness="1" BorderBrush="Transparent">
+     <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+    </Border>
+    <ControlTemplate.Triggers>
+     <Trigger Property="IsChecked" Value="True">
+      <Setter TargetName="Chip" Property="Background" Value="#67E5C2"/>
+      <Setter Property="Foreground" Value="#082C29"/>
+     </Trigger>
+     <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Chip" Property="BorderBrush" Value="#84F2D2"/></Trigger>
+     <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Chip" Property="BorderBrush" Value="#FFFFFF"/></Trigger>
+    </ControlTemplate.Triggers>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
   <Style TargetType="TextBox"><Setter Property="Background" Value="#111820"/><Setter Property="Foreground" Value="#F6F9FC"/><Setter Property="BorderBrush" Value="#405167"/><Setter Property="CaretBrush" Value="#5BE2C6"/><Setter Property="FontFamily" Value="Consolas"/><Setter Property="Padding" Value="10,8"/><Setter Property="FontSize" Value="15"/><Setter Property="VerticalContentAlignment" Value="Center"/></Style>
  </Window.Resources>
  <Grid Margin="26,22">
@@ -43,7 +59,7 @@ $inv = [Globalization.CultureInfo]::InvariantCulture
    <Border Grid.Column="1" Background="#19212C" CornerRadius="12" Padding="24,20">
     <Grid><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
      <StackPanel><TextBlock Name="Heading" FontSize="22" FontWeight="SemiBold"/><TextBlock Name="Sub" FontSize="13" TextWrapping="Wrap" Foreground="#B2C1D0" Margin="0,6,0,12"/></StackPanel>
-     <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto"><Grid Name="Body"/></ScrollViewer>
+     <ScrollViewer Name="Scroller" Grid.Row="1" VerticalScrollBarVisibility="Auto"><Grid Name="Body"/></ScrollViewer>
      <DockPanel Grid.Row="2" Margin="0,16,0,0">
       <Button Name="Save" Content="Apply live" DockPanel.Dock="Right" Background="#67E5C2" Foreground="#082C29" Padding="22,11"/>
       <TextBlock Name="Hint" Foreground="#AEC2D9" TextWrapping="Wrap" VerticalAlignment="Center" FontSize="12" Margin="0,0,14,0"/>
@@ -66,6 +82,7 @@ $pages = @(
  @('Model','Model and capacity','Allocate enough capacity when loading the model. Live limits cannot exceed these settings.','DFlash2 uses the existing checkpoint. Raising capacity may require more GPU or system memory.'),
  @('Memory & CPU','Memory and CPU','The KV cap is shared by all slots. Weights, experts and scratch buffers are separate.','Auto worker count and CPU share use these values as the ceiling and starting point respectively.'),
  @('Routing','Expert routing','Optional speed experiments. Both settings change which experts contribute to the answer.','Keep both off for the original routing. Try one change at a time and check actual code quality.'),
+ @('Performance','Performance experiments','Startup settings for Qwen4. Try one change at a time with the same workload.','Save startup, then restart when your requests finish. Check mode adds overhead.'),
  @('Server','Local server','Connection, vision and response settings. Changing the port also requires updating clients.','The endpoint stays on this computer. Output fitting can shorten a response when room is tight.')
 )
 $boxes=@{}
@@ -74,6 +91,7 @@ $panels=@()
 $buttons=@()
 function Show-Section([int]$i) {
     $script:tab=$i
+    (Find-Control Scroller).ScrollToTop()
     for($j=0;$j -lt $pages.Count;$j++){
         $panels[$j].Visibility = if($i -eq $j){'Visible'}else{'Collapsed'}
         $buttons[$j].Background = if($i -eq $j){'#20423F'}else{'#10151C'}
@@ -101,13 +119,30 @@ for($i=0;$i -lt $pages.Count;$i++){
 function Add-Setting($section,$key,$title,$desc,$kind,$lo=0,$hi=1,$quick=''){
     $rules[$key]=@($section,$title,$kind,$lo,$hi)
     $row=[Windows.Controls.DockPanel]::new()
-    $row.Margin='0,9,7,9'
-    $inputBox=[Windows.Controls.TextBox]::new()
+    $row.Margin=if($kind -eq 'choice'){'0,14,7,14'}else{'0,9,7,9'}
+    if($kind -eq 'choice'){
+        $inputBox=[Windows.Controls.StackPanel]::new()
+        $inputBox.Orientation='Horizontal'
+        foreach($choice in $lo.Split('|')){
+            $option=[Windows.Controls.RadioButton]::new()
+            $option.Content=$choice
+            $option.GroupName=$key
+            $option.FontWeight='SemiBold'
+            $option.MinWidth=54
+            $option.FontSize=13
+            $option.Margin='0,2,5,2'
+            $option.Cursor='Hand'
+            $option.ToolTip="$title - $choice"
+            [void]$inputBox.Children.Add($option)
+        }
+    }else{
+        $inputBox=[Windows.Controls.TextBox]::new()
+        $inputBox.HorizontalScrollBarVisibility='Hidden'
+    }
     $inputBox.ToolTip=$key
-    $inputBox.Width=if($kind -eq 'file'){270}elseif($section -eq 0){105}else{180}
+    $inputBox.Width=if($kind -eq 'choice'){194}elseif($kind -eq 'file'){270}elseif($section -eq 0){105}else{180}
     $inputBox.VerticalAlignment='Center'
     $inputBox.HorizontalAlignment='Right'
-    $inputBox.HorizontalScrollBarVisibility='Hidden'
     $boxes[$key]=$inputBox
     if($quick){
         $action=[Windows.Controls.Button]::new()
@@ -142,8 +177,8 @@ function Add-Setting($section,$key,$title,$desc,$kind,$lo=0,$hi=1,$quick=''){
     [void]$panels[$section].Children.Add($row)
 }
 Add-Setting 0 'live.spec' 'Verification window' '1 to 8 rows including the anchor. Auto follows draft acceptance per slot.' 'aint' 1 8 auto
-Add-Setting 0 'live.pool-workers' 'Expert workers' 'Auto compares smaller teams against the allocated pool during decode.' 'aint' 1 128 auto
-Add-Setting 0 'live.prefill-cpu-share' 'Prefill CPU share' '0 to 1 of eligible streamed experts. Auto balances CPU and GPU time.' 'afloat' 0 1 auto
+Add-Setting 0 'live.pool-workers' 'Expert workers' 'Auto learns separate worker counts for 1, 2-3 and 4+ active slots.' 'aint' 1 128 auto
+Add-Setting 0 'live.prefill-cpu-share' 'Prefill CPU share' 'Auto balances CPU and GPU time and adjusts prompt chunks during shared decode. A fixed share is 0 to 1.' 'afloat' 0 1 auto
 Add-Setting 0 'live.max-running' 'Concurrent requests' 'Queue extra requests. All slots remain available for prefix reuse.' 'int' 1 256
 Add-Setting 0 'live.max-context' 'Context per request' 'Total tokens for input and output. Minimum 128.' 'int' 128 1048576
 Add-Setting 1 'model.model' 'Local checkpoint' 'Existing .basalt file. No downloads.' 'file'
@@ -165,13 +200,48 @@ Add-Setting 2 'engine.resident-experts' 'RAM expert cache' 'true or false. Retai
 Add-Setting 2 'engine.ple-io' 'PLE storage' 'ram or direct for per-layer embeddings.' 'enum' 'ram|direct'
 Add-Setting 3 'engine.route-tail-skip' 'Skip low-ranked misses' 'Off or 1 to 7. Try 7 first. Lower values can drop more expert contributions.' 'offint' 1 7 off
 Add-Setting 3 'engine.route-prior' 'Favor GPU-resident experts' 'Off or above 0 through 16. Start at 0.05. High values can strongly distort routing.' 'offfloat' 0 16 off
-Add-Setting 4 'server.host' 'Host' 'Loopback only for this local control panel.' 'enum' '127.0.0.1|localhost'
-Add-Setting 4 'server.port' 'Port' '8081 is the current OpenCode endpoint.' 'int' 1024 65535
-Add-Setting 4 'model.fit-max-tokens' 'Fit requested output' 'true or false. Shorten the output budget if needed.' 'bool'
-Add-Setting 4 'model.vision' 'Vision' 'dynamic, cpu or off. Dynamic loads when needed.' 'vision' 'dynamic|cpu|off'
+Add-Setting 5 'server.host' 'Host' 'Loopback only for this local control panel.' 'enum' '127.0.0.1|localhost'
+Add-Setting 5 'server.port' 'Port' '8081 is the current OpenCode endpoint.' 'int' 1024 65535
+Add-Setting 5 'model.fit-max-tokens' 'Fit requested output' 'true or false. Shorten the output budget if needed.' 'bool'
+Add-Setting 5 'model.vision' 'Vision' 'dynamic, cpu or off. Dynamic loads when needed.' 'vision' 'dynamic|cpu|off'
 
+Add-Setting 4 'draft_cost' 'Cost-aware drafting' 'Adjust how many draft tokens to verify based on the cost across active slots.' 'choice' 'Off|On' 1
+Add-Setting 4 'expert_cost' 'Cost-weighted expert caching' 'Give costly CPU layers more cache priority when expert slots are interchangeable.' 'choice' 'Off|On' 0
+Add-Setting 4 'gdn_fold' 'Deferred GDN updates' 'Apply pending state during the next window. Check compares state for debugging.' 'choice' 'Off|On|Check' 0
+Add-Setting 4 'direct_nvfp4' 'Direct NVFP4 attention' 'Requires NVFP4 KV on Qwen4. Results may differ slightly from standard attention.' 'choice' 'Off|On' 0
+$experiments=@('draft_cost','expert_cost','gdn_fold','direct_nvfp4')
+function Read-Experiments($cfg) {
+    if($null -ne $cfg.models[0].exp){throw 'Move model.exp into engine.exp before editing this single-model profile.'}
+    $values=@{}
+    foreach($k in $experiments){$values[$k]=$rules[$k][4]}
+    foreach($part in ([string]$cfg.engine.exp).Split(',')){
+        $k,$v=$part -split '=',2
+        if($k -in $experiments){
+            if($v -notmatch '^[0-2]$' -or [int]$v -ge $boxes[$k].Children.Count){throw "Invalid value for $k."}
+            $values[$k]=[int]$v
+        }
+    }
+    foreach($k in $experiments){$boxes[$k].Children[$values[$k]].IsChecked=$true}
+}
+function Save-Experiments($cfg) {
+    $parts=@(([string]$cfg.engine.exp).Split(',') | Where-Object {$_ -and ($_ -split '=',2)[0] -notin $experiments})
+    foreach($k in $experiments){
+        $value=Read-Field $k
+        if($k -eq 'direct_nvfp4' -and $value -and $cfg.models[0].kv -ne 'nvfp4'){
+            throw 'Choose nvfp4 on Memory & CPU or switch off Direct NVFP4 attention.'
+        }
+        $parts+="$k=$value"
+    }
+    $cfg.engine | Add-Member -Force -NotePropertyName exp -NotePropertyValue ($parts -join ',')
+}
 function Read-Field($key) {
     $section,$title,$kind,$lo,$hi=$rules[$key]
+    if($kind -eq 'choice'){
+        foreach($option in $boxes[$key].Children){
+            if($option.IsChecked){return $boxes[$key].Children.IndexOf($option)}
+        }
+        throw "Choose a value for $title."
+    }
     $v=$boxes[$key].Text.Trim()
     if($kind -in 'aint','afloat' -and $v -eq 'auto'){return 'auto'}
     if($kind -in 'offint','offfloat' -and $v -in 'off','false'){return $false}
@@ -211,6 +281,7 @@ function Read-Panel {
     if($cfg.models.Count -ne 1 -or $cfg.version -ne 2){ throw 'This panel needs a single Qwen4 profile in version 2 format.' }
     $rows=@{live=$limits;engine=$cfg.engine;model=$cfg.models[0];server=$cfg.server}
     foreach($key in $rules.Keys) {
+        if($key -in $experiments){continue}
         $group,$name=$key.Split('.')
         $v=$rows[$group].$name
         if($rules[$key][2] -like 'off*' -and !$v){$v='off'}
@@ -218,6 +289,7 @@ function Read-Panel {
         $boxes[$key].Text=[Convert]::ToString($v,$inv)
         $boxes[$key].CaretIndex=$boxes[$key].Text.Length
     }
+    Read-Experiments $cfg
     $script:port=[int]$cfg.server.port
     (Find-Control Model).Text="$($cfg.models[0].alias)    /    $($cfg.models[0].drafter)    /    localhost:$port"
     $boxes['engine.kv-resident'].IsReadOnly=$true
@@ -236,12 +308,14 @@ function Get-Changes([bool]$isLive) {
     $limits=$rawLive|ConvertFrom-Json
     $rows=@{live=$limits;engine=$cfg.engine;model=$cfg.models[0];server=$cfg.server}
     foreach($key in $rules.Keys) {
+        if($key -in $experiments){continue}
         $group,$name=$key.Split('.')
         if(($group -eq 'live') -ne $isLive){continue}
         $rows[$group].$name=Read-Field $key
     }
     Test-Limits $limits $cfg
     if($isLive){ return ($limits|ConvertTo-Json -Depth 12) }
+    Save-Experiments $cfg
     return ($cfg|ConvertTo-Json -Depth 30)
 }
 function Write-PanelFile($path,$content) {
@@ -294,7 +368,7 @@ Show-Section 0
 if($Preview){
     [void](Get-Changes $true)
     [void](Get-Changes $false)
-    foreach($i in 1,2,3,4,0){
+    foreach($i in 1,2,3,4,5,0){
         $buttons[$i].RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
         if($script:tab -ne $i){throw 'Navigation did not switch pages'}
     }
@@ -314,6 +388,21 @@ if($Preview){
     try{[void](Get-Changes $true)}catch{$blocked=$true}
     if(!$blocked){throw "Invalid live limit accepted"}
     Read-Panel
+    $probe=$rawMain|ConvertFrom-Json
+    $probe.engine|Add-Member -Force -NotePropertyName exp -NotePropertyValue 'other=9,gdn_fold=2'
+    Read-Experiments $probe
+    if((Read-Field gdn_fold) -ne 2){throw 'GDN check mode was not loaded'}
+    foreach($k in $experiments){$boxes[$k].Children[1].IsChecked=$true}
+    $probe.models[0].kv='int8'
+    $blocked=$false
+    try{Save-Experiments $probe}catch{$blocked=$true}
+    if(!$blocked){throw 'Direct attention accepted incompatible KV'}
+    $probe.models[0].kv='nvfp4'
+    $boxes['draft_cost'].Children[0].IsChecked=$true
+    Save-Experiments $probe
+    if($probe.engine.exp -ne 'other=9,draft_cost=0,expert_cost=1,gdn_fold=1,direct_nvfp4=1'){throw 'Experiment round trip failed'}
+    Read-Panel
+    Show-Section 4
     $root=$window.Content
     $root.Background='#10151C'
     $root.Margin='0'
