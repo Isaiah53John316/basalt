@@ -1,6 +1,7 @@
 // src/program/serve/prompt_window.hpp - scheduling batch windows between synchronized prompt chunks.
 #pragma once
 
+#include "basalt/prefill/chunk_plan.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
@@ -103,12 +104,18 @@ inline bool admission_can_yield(int admit_slot, size_t n_slots, bool has_ppl, in
 
 /// `one_part`: a read beside running slots shorter than the model's prefill_between_min_rows, read whole.
 inline PromptGridSlice plan_prompt_grid(int64_t at, int64_t text_end, bool gridded, bool batch_running,
-                                        int window_rows, int alone_rows, int beside_rows, bool one_part = false) {
+                                        int window_rows, int alone_rows, int beside_rows, bool one_part = false, bool balance = false) {
     PromptGridSlice s;
     s.grid = gridded ? (batch_running ? (one_part ? 0 : window_rows) : alone_rows) : 0;
     s.end = s.grid > 0 ? std::min(text_end, (at / s.grid + 1) * s.grid) : text_end;
     s.beside = s.grid > 0 && batch_running && s.end - at >= beside_rows;
     s.between = s.grid > 0 && batch_running && !s.beside;
+    if (balance && s.between && text_end > at) {
+        // A cached prefix may end just before a boundary. Each cut returns the prompt buffers
+        // to decoding, so avoid a nearly empty first or last loan. Never cross the next checkpoint.
+        const auto rows = basalt::prefill::one_card_chunks(text_end - at, s.grid, false, 0).first;
+        s.end = std::min(text_end, at + rows);
+    }
     if (s.grid > 0 && s.end < text_end && !s.between && !s.beside) {
         const int64_t next_end = std::min(text_end, (s.end / s.grid + 1) * s.grid);
         s.next_n = (int) (next_end - s.end);

@@ -122,7 +122,7 @@ from serve.engine import lifeline, suspend
 from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines
 from serve.engine.flags import flag_value
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck, WakeBlocked, split_err
-from serve.engine.slots import AdmissionQueue
+from serve.engine.slots import AdmissionQueue, prompt_hint, prompt_work
 from serve.prompt import REPLY_KEY, PromptText, kv_room_error, room_error
 from serve.util import vram
 from serve.util.console import tagged
@@ -547,6 +547,7 @@ class ProcessEngine:
         self.slot_held: list[int] = [0] * self.batch
         self.slot_used = [0.0] * self.batch
         self.slot_epoch = [0] * self.batch
+        self.slot_hints = [None] * self.batch if self.info.get("kv_vram_cap_mib") and self.batch > 1 else []
         self.slot_cancelled = [False] * self.batch
         self.slot_ends = 0                              # BDONE lines so far: a request that got BWAIT waits for the next
         self.batch_progress = 0.0                       # batch replies can advance while a slot or admission waits
@@ -561,7 +562,7 @@ class ProcessEngine:
         if "ctl" not in self.__dict__:
             self.waiting = 0                            # requests waiting for ctl
             self.admitting = 0
-            self.wait_lens: list[list[int]] = []        # their prompt lengths
+            self.wait_lens: list[list[int | None]] = []  # estimated work, arrival grant, deferred grant
             self.ctl_epoch = 0                          # times ctl was taken
             self.ctl = threading.Lock()                 # one admission or solo request at a time
             self.admission = AdmissionQueue()           # requests waiting for a free slot
@@ -1459,8 +1460,8 @@ class ProcessEngine:
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
         """Wait for the control lines, yielding None heartbeats; False when cancelled. `after_epoch`: let requests
         already waiting go first."""
-        entry = [plen]
         with self.slot_cv:
+            entry = [max(1, plen), self.ctl_epoch, after_epoch]
             self.waiting += 1
             self.wait_lens.append(entry)
         beat = time.monotonic()
@@ -1475,7 +1476,11 @@ class ProcessEngine:
                 if turn and self.ctl.acquire(timeout=0.5):
                     # a much shorter waiting request goes first: a decoder asking again is not held behind long reads
                     with self.slot_cv:
-                        shorter = any(e is not entry and e[0] * 2 <= plen for e in self.wait_lens)
+                        # A deferred reader cannot block the very grant it needs to resume. After
+                        # two grants, stop yielding priority to newly arrived short prompts.
+                        shorter = (self.ctl_epoch - entry[1] < 2 and any(
+                            e is not entry and e[0] * 2 <= plen and
+                            (e[2] is None or self.ctl_epoch > e[2]) for e in self.wait_lens))
                     if self.alive() and not shorter:
                         acquired = True
                         break
@@ -1492,8 +1497,7 @@ class ProcessEngine:
         finally:
             with self.slot_cv:
                 self.waiting = max(0, self.waiting - 1)
-                if entry in self.wait_lens:
-                    self.wait_lens.remove(entry)
+                self.wait_lens[:] = [e for e in self.wait_lens if e is not entry]
                 if acquired:
                     self.admitting = getattr(self, "admitting", 0) + 1
                     self.ctl_epoch += 1
@@ -1526,7 +1530,7 @@ class ProcessEngine:
         will run in, and the one the read waits in if it holds none yet)."""
         with self.slot_cv:
             return (sum(1 for b in self.slot_busy if not b) >= free and
-                    any(e[0] * 2 <= plen for e in self.wait_lens))
+                    any(e[0] * 2 <= plen and (e[2] is None or self.ctl_epoch > e[2]) for e in self.wait_lens))
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None,
                          pin_session=False):
@@ -1584,6 +1588,15 @@ class ProcessEngine:
         def size() -> int:
             return n + len(extra)
 
+        # Hints never choose a slot, reduce the prompt, or affect the context bound.
+        hint = None
+        work = max(1, n)
+        if not embeddings and isinstance(ids, PromptText) and n >= 4096 and getattr(self, "slot_hints", None):
+            with self.slot_cv:
+                idle = [h for h, busy in zip(self.slot_hints, self.slot_busy) if not busy and h]
+            work = prompt_work(ids.text, n, idle)
+            hint = prompt_hint(ids.text, n)
+
         def ref() -> str:           # where a GEN line has its ids
             return f"#{handle}" + ("+" + ",".join(str(int(t)) for t in extra) if extra else "")
 
@@ -1592,7 +1605,7 @@ class ProcessEngine:
 
         def note(slot: int) -> None:     # the slot now holds a start of the prompt: its own run's tokens
             meet[slot], epoch[slot] = self.slot_held[slot], self.slot_epoch[slot]
-        ok = yield from self._take_control(cancel, size())
+        ok = yield from self._take_control(cancel, work)
         if not ok:
             return
         holding, born = True, self.gen                  # born: engine generation holding the control lines
@@ -1609,7 +1622,7 @@ class ProcessEngine:
             attach()
             while True:   # loops when a request alone in a slot returns to solo
                 if not holding:
-                    ok = yield from self._take_control(cancel, size())
+                    ok = yield from self._take_control(cancel, work + len(extra))
                     if not ok:
                         return
                     holding, born = True, self.gen
@@ -1656,7 +1669,7 @@ class ProcessEngine:
                             yield t
                         if x is None:                       # heartbeat
                             if (not yield_sent and not out and can_yield() and yields < self.YIELDS_MAX and
-                                    self._shorter_waiting(size(), 2 if solo_slot is None else 1)):
+                                    self._shorter_waiting(work + len(extra), 2 if solo_slot is None else 1)):
                                 if solo_slot is None:
                                     with self.slot_cv:      # slot the partial read will wait in
                                         reserved = self.pick_slot(meets(), size(), session, pin_session)
@@ -1740,14 +1753,14 @@ class ProcessEngine:
                                         return
                             if refresh:
                                 if not holding:
-                                    ok = yield from self._take_control(cancel, size())
+                                    ok = yield from self._take_control(cancel, work + len(extra))
                                     if not ok:
                                         return
                                     holding, born = True, self.gen
                                 attach()
                                 continue
                         if not holding:                         # waited for the slot: take the control lines again
-                            ok = yield from self._take_control(cancel, size())
+                            ok = yield from self._take_control(cancel, work + len(extra))
                             if not ok:
                                 return
                             holding, born = True, self.gen
@@ -1765,7 +1778,7 @@ class ProcessEngine:
                             holding = False
                             with self.slot_cv:
                                 ctl_epoch = self.ctl_epoch
-                            ok = yield from self._take_control(cancel, size(), after_epoch=ctl_epoch)
+                            ok = yield from self._take_control(cancel, work + len(extra), after_epoch=ctl_epoch)
                             if not ok:
                                 return
                             holding, born = True, self.gen
@@ -1797,7 +1810,7 @@ class ProcessEngine:
                         def ask_yield():    # a shorter request waits: the read gives way at its next chunk boundary
                             nonlocal asked
                             if (not asked and can_yield() and yields < self.YIELDS_MAX and
-                                    self._shorter_waiting(size())):
+                                    self._shorter_waiting(work + len(extra))):
                                 self._send(f"BYIELD {slot}")
                                 asked = True
                         for x in self._control(cancel, pending.append, idle=ask_yield, prompt_len=size()):
@@ -1915,6 +1928,10 @@ class ProcessEngine:
                         # the slot holds the prompt and every token fed (all but the last)
                         self._hold(slot, size() + len(out) - gen0 - 1 if len(out) > gen0 else 0,
                                    cancelled=cancel.is_set())
+                        if hint and not cancel.is_set() and len(out) > gen0:
+                            with self.slot_cv:
+                                if self.gen == slot_gen and self.slot_hints:
+                                    self.slot_hints[slot] = hint
                         note(slot)
                         again = (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
                                  and not (out and out[-1] in self.eos_ids())
@@ -1983,6 +2000,8 @@ class ProcessEngine:
         """`slot` now holds `count` tokens (the epoch moves: what a prompt's held prefix said of it is stale)."""
         self.slot_held[slot] = max(0, int(count))
         self.slot_epoch[slot] += 1
+        if getattr(self, "slot_hints", None):
+            self.slot_hints[slot] = None
         sc = getattr(self, "slot_cancelled", None)
         if sc is not None and slot < len(sc):
             sc[slot] = bool(cancelled)

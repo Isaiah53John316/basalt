@@ -1,8 +1,29 @@
 """First-come admission to the batch slots among eligible requests."""
 from __future__ import annotations
 
+import hashlib
 import itertools
 from collections.abc import Set
+
+def prompt_hint(text: str, tokens: int):
+    """One advisory fingerprint per slot, excluding the assistant opening that a client may rewrite."""
+    if tokens < 4096 or len(text) <= 512:
+        return None
+    end = len(text) - 256
+    return end, tokens - 256, hashlib.sha256(text[:end].encode("utf-8")).digest()
+
+
+def prompt_work(text: str, tokens: int, hints) -> int:
+    """Estimate the unread suffix for queue ordering only. Exact reuse always goes through PMATCH."""
+    # Hash all eligible prefixes in a single pass, even with many idle slots.
+    state, start, best = hashlib.sha256(), 0, 0
+    for end, covered, fingerprint in sorted(h for h in hints if h and h[0] <= len(text) and h[1] < tokens):
+        state.update(text[start:end].encode("utf-8"))
+        start = end
+        if covered > best and state.digest() == fingerprint:
+            best = covered
+    return max(1, tokens - best)
+
 
 class Waiter:
     __slots__ = ("ticket", "pinned_session")

@@ -536,9 +536,10 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
     if (kv_floor <= 0) return true;
     cells = std::min<int64_t>(o.batch > 0 ? cells : std::max<int64_t>(cells, kv_floor), s.max_cells);   // (a pool slot: what it asks)
     auto total_growth = [&](int64_t c) { return basalt::core::session_kv_grow_bytes(s, c); };
+    uint64_t fit_limit = UINT64_MAX;
     auto gpu_growth = [&](int64_t c) {
         const uint64_t total = total_growth(c);
-        return (int64_t) (kv_budget ? kv_budget->gpu_charge(total) : total);
+        return (int64_t) (kv_budget ? std::min(fit_limit, kv_budget->gpu_charge(total)) : total);
     };
     if (!total_growth(cells)) return true;
     if (kv_budget && total_growth(cells) > kv_budget->room()) {
@@ -622,10 +623,45 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
                 std::to_string(left_now >> 20) + " MiB left above the reserve and the window graphs' room)";
             return false;
         };
+        if (kv_budget && shrink && (driver_oom || add > std::max<int64_t>(0, room))) {
+            const int64_t gran = (int64_t) basalt::core::vmm::granularity();
+            const int64_t floor = admission_floor_slots(cache_floor_slots_side(sd), split_floor, read_new, kReadCells, peers);
+            // Count only whole segments the cache can actually return. Driver OOM means even the
+            // reported free bytes are uncertain. Retry the remaining unmapped ranges on the host.
+            const int64_t reclaim = xc.segmented() && !driver_oom
+                ? gran * basalt::program::kv_cache_spare_granules(xc.mapped_bytes(), gran, floor,
+                    [&](int64_t keep) { return xc.slots_after_shrink(keep); }) : 0;
+            const int64_t usable = driver_oom ? 0 : std::max<int64_t>(0, room + reclaim);
+            fit_limit = std::min(fit_limit, (uint64_t) (usable / gran * gran));
+            add = gpu_growth(cells);
+            driver_oom = false;
+            if (total_growth(cells) > (uint64_t) add) {
+                const uint64_t host = kv_budget->host_room();
+                if (total_growth(cells) - add > host && min_cells > 0 && min_cells < cells) {
+                    cells = min_cells;
+                    add = gpu_growth(cells);
+                }
+                if (total_growth(cells) - add > host) {
+                    kv_short = true;
+                    e = "elastic KV: insufficient RAM for overflow at the expert cache floor";
+                    return false;
+                }
+            }
+        }
         if (add <= std::max<int64_t>(0, room) && !driver_oom) {
+            const basalt::core::KvBudget::MapLimit bound(kv_budget.get(), (uint64_t) add);
             if (basalt::core::session_kv_map(s, cells, e)) {
                 kv_mapped_at = std::chrono::steady_clock::now();
                 break;
+            }
+            // The driver may refuse a segment despite a positive free-memory reading. Retry only
+            // the unmapped suffix once with a zero device allowance before taking more experts.
+            // A host mapping failure has a distinct error and must never spin through this path.
+            if (kv_budget && shrink && add > 0 && e.rfind(basalt::core::kKvNoVram, 0) == 0 &&
+                total_growth(cells) <= kv_budget->host_room()) {
+                driver_oom = true;
+                e.clear();
+                continue;
             }
             if (!shrink || !xc.segmented() || e.rfind(basalt::core::kKvNoVram, 0) != 0) {
                 kv_short = e.rfind(basalt::core::kKvNoVram, 0) == 0;   // no VRAM beyond the prediction: the request waits for room, as a refused fit

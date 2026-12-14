@@ -115,6 +115,29 @@ void prompt_windows() {
         check(a.grid == 8192 && a.end == 8192, "the between minimum leaves a read with no slot running on its alone grid");
     }
     {
+        for (int cap : {8192, 12288}) for (int start : {0, 7154, 7318, 8191, 524287})
+            for (int rows : {16384, 16385, 73151, 82031, 1048576}) {
+                int reads = 0;
+                int64_t pos = start, end = pos + rows;
+                while (pos < end) {
+                    const auto s = plan_prompt_grid(pos, end, true, true, cap, 0, kInf, false, true);
+                    if (!s.between || s.beside || s.next_n || s.end <= pos || s.end > end || s.end - pos > cap) {
+                        check(false, "invalid balanced cut");
+                        break;
+                    }
+                    ++reads;
+                    pos = s.end;
+                }
+                check(reads == (rows + cap - 1) / cap && pos == end, "balanced reads cover exactly the uncached suffix");
+            }
+        check(plan_prompt_grid(7318, 40000, true, true, 8192, 0, kInf).end == 8192,
+              "canonical grid is unchanged by default");
+        check(plan_prompt_grid(7318, 40000, true, false, 8192, 0, kInf, false, true).end == 40000,
+              "no change to solo reads");
+        check(plan_prompt_grid(7318, 15000, true, true, 8192, 0, kInf, true, true).end == 15000,
+              "short reads stay in one piece");
+    }
+    {
         // Models that read beside windows keep beside=true and window_rows without lookahead.
         const PromptGridSlice bs = plan_prompt_grid(0, 25000, true, true, 4096, 4096, 64);
         check(bs.grid == 4096 && bs.end == 4096 && bs.beside && !bs.between && bs.next_n == 0,

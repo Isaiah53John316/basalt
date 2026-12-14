@@ -20,6 +20,41 @@ from serve.prompt import REPLY_KEY
 from serve.service import Service
 from serve.util.text import ByteTokenizer
 
+class CachedPromptWorkTests(unittest.TestCase):
+    def test_cost_only_for_continuations(self):
+        from serve.engine.slots import prompt_hint, prompt_work
+        prefix = "def calculate(x): return x ** 2\n" * 3000
+        hint = prompt_hint(prefix + "!" * 256, 87589)
+        other = prompt_hint("a" * 16000, 8000)
+        self.assertLess(prompt_work(prefix + "?" * 350, 88190, [other, hint]), 1000)
+        self.assertEqual(prompt_work("z" + prefix, 88190, [hint]), 88190)
+        self.assertEqual(prompt_work(prefix, 88190, []), 88190)
+        self.assertIsNone(prompt_hint("a" * 6000, 400))
+        self.assertEqual(prompt_work(prefix, 88190, [hint, hint]), 857)
+
+    def test_queued_reader_cannot_block_its_own_resume(self):
+        e = ProcessEngine("missing-executable", [], lazy=True)
+        e.ctl = threading.Lock()
+        e.slot_cv = threading.Condition()
+        e.slot_busy = [False, True]
+        e.waiting, e.admitting, e.ctl_epoch = 1, 0, 4
+        e.wait_lens = [[1200, 4, 4]]
+        e.alive = lambda: True
+        self.assertFalse(e._shorter_waiting(40000))
+        with self.assertRaises(StopIteration) as cm:
+            next(e._take_control(threading.Event(), 40000))
+        self.assertTrue(cm.exception.value)
+        self.assertTrue(e._shorter_waiting(40000))
+        e._release_control()
+
+    def test_overwrite_forgets_hint(self):
+        e = ProcessEngine("missing-executable", [], lazy=True)
+        e.slot_hints = [(1024, 4096, b"a")]
+        e.slot_epoch, e.slot_held = [1], [6000]
+        e._hold(0, 0)
+        self.assertEqual(e.slot_hints, [None])
+
+
 # The fake engine: one token every STEP seconds per active slot (a "window" serves every active slot at once);
 # GEN (solo) streams T lines; BGEN reads the prompt (one T line, DONE), answers BADM and continues in the slot.
 # A window gives a slot up to MULTI tokens in ONE line, `BT <slot> <id> [<id> ..]`.

@@ -22,7 +22,20 @@ struct KvBudget {
     explicit KvBudget(uint64_t bytes) : limit(bytes) {}
     const uint64_t limit;
     uint64_t device = 0, host = 0;
-    uint64_t room() const { return limit - device; }
+    // A grow may hit the live expert floor before reaching the configured cap.
+    // Keep this bound local to the mapping. A later grow can use newly free VRAM.
+    struct MapLimit {
+        KvBudget* budget;
+        uint64_t saved;
+        MapLimit(KvBudget* b, uint64_t available) : budget(b), saved(b ? b->map_end : 0) {
+            if (b) b->map_end = b->device + b->gpu_charge(available);
+        }
+        ~MapLimit() { if (budget) budget->map_end = saved; }
+        MapLimit(const MapLimit&) = delete;
+        MapLimit& operator=(const MapLimit&) = delete;
+    };
+    uint64_t map_end = UINT64_MAX;
+    uint64_t room() const { return std::min(limit, map_end) - device; }
     uint64_t gpu_charge(uint64_t bytes) const { return std::min(bytes, room()); }
     uint64_t host_room() const;
     std::string info() const;

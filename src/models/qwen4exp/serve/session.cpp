@@ -632,7 +632,10 @@ Result Session::set_history(const int32_t* tokens, int64_t n) {
 // a peer card or a K/V format whose windows run solo, a read stays one part, and so does one of two chunks or less
 // (prefill_between_min_rows): its stall is about a split read's longest anyway (measured: 1.3 s against ~1.8 s for 16K).
 int Session::prefill_window_rows() const {
-    return e_.o.batch > 1 && e_.stages.empty() && !e_.turns && !e_.peer.valid() ? kBetweenRows : 0;
+    if (e_.o.batch <= 1 || !e_.stages.empty() || e_.turns || e_.peer.valid()) return 0;
+    if (!balance_between_windows()) return kBetweenRows;
+    // Limit the stall of decoding slots even when the prompt path allows much bigger solo reads.
+    return (int) std::clamp<int64_t>(e_.o.prefill_chunk, kBetweenRows, 12288);
 }
 
 // Positions [pos, pos + n) read into the slot, on the main card (or across the cards): the prompt path's buffers are

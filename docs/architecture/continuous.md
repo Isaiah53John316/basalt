@@ -161,6 +161,24 @@ rounds, as is every chunk of a model that returns more rows than its grid (`Pref
 between its chunks). Those windows too go on whatever waits behind the read. A model keeps a read beside running slots
 whole when it is shorter than `prefill_between_min_rows` (0 by default), decided once a read.
 
+### Qwen4 with a shared GPU KV budget
+
+For a single card with multiple slots and a positive `kv-vram-mib`, the Qwen4 adapter can balance long text
+reads between decoding windows. This is disabled for reproducible mode. The outer scheduling interval ranges
+from 8,192 to 12,288 rows according to the configured prefill chunk. The inner prefill still respects its memory
+limits. Balance the remaining text up to the next checkpoint to avoid tiny fragments after partial cache hits.
+Short reads below 16,384 rows keep their original one-part rule. Media blocks skip the balancing step.
+
+When reserving KV would cross the expert cache floor or exhaust usable VRAM, the allocator can limit this
+mapping to fewer GPU pages and pin the remaining pages in RAM above the RAM reserve. The temporary limit
+ends with the mapping. It does not move existing pages.
+
+The Python queue estimates work for text continuations by matching one prefix digest per idle slot. The hint
+only affects scheduling. PMATCH still determines actual reuse and admission still checks the full request.
+A deferred waiter cannot block the grant needed for its own resume. After two grants a waiter stops offering
+priority to shorter prompts.
+
+
 A model whose cost a row is not smooth in a window's rows has its rounds shaped by what they measured (`measured_rounds`,
 `batch_plan.hpp`); every other model keeps one group up to its row limit and drafts every round. When the model also reports
 its routed experts (`routed_experts`), `DraftCost` fits `t(R) = a + b R + c U(R)` (where `U(R)` is expected unique experts

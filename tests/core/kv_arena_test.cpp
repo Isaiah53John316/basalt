@@ -66,6 +66,19 @@ int main() {
             std::printf("shared budget: %s, mixed range read/write and trim passed\n", budget->info().c_str());
         }
         if (budget->device || budget->host) return fail("shared budget leaked");
+        {
+            basalt::core::KvArena limited;
+            if (!limited.open({g}, 5, 1, err) || !limited.bind_budget(budget, err)) return fail("limited", err);
+            {
+                const basalt::core::KvBudget::MapLimit bound(budget.get(), g);
+                if (!limited.map(3, err) || budget->device != g || budget->host != 2*g ||
+                    !all(limited.array(0), 3*g, 0)) return fail("spill below cap", err);
+            }
+            if (budget->room() != 2*g || !limited.map(5, err) || budget->device != 3*g || budget->host != 2*g)
+                return fail("new room after spill", err);
+            if (cudaMemset(limited.array(0), 63, 5*g) != cudaSuccess || !all(limited.array(0), 5*g, 63) ||
+                !limited.unmap(0, err) || budget->device || budget->host) return fail("mixed trim", err);
+        }
     }
     if (a.cells() != 0 || a.mapped_bytes() != 0 || a.max_cells() != kPages * kPage) return fail("open sizes");
     std::vector<uint8_t*> base;

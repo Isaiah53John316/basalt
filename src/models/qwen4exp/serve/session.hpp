@@ -18,6 +18,7 @@ public:
     void end_prompt() override;
     void admissions_follow(bool more) override { e_.keep_own_ = more; }
     int prefill_window_rows() const override;
+    bool balance_between_windows() const override { return e_.o.kv_vram_mib > 0 && !e_.o.reproducible; }
     int prefill_alone_rows() const override { return 0; }   // alone, a read stays one part (its own chunks)
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }   // between rounds, never beside
     int64_t prefill_between_min_rows() const override { return 2 * kBetweenRows; }
