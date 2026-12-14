@@ -2061,6 +2061,8 @@ add_executable(qsa_verify_attn_parity tests/models/qwen4exp/kernels/qsa_verify_a
 target_include_directories(qsa_verify_attn_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(qsa_verify_attn_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME qsa_verify_attn_parity COMMAND qsa_verify_attn_parity 0)
+basalt_gpu_test(NAME qsa_verify_direct_parity COMMAND qsa_verify_attn_parity 0)
+set_tests_properties(qsa_verify_direct_parity PROPERTIES ENVIRONMENT "BASALT_EXP_DIRECT_NVFP4=1")
 # the device PLE gather against the host's (needs a pack: not in ctest)
 add_executable(ple_dev_parity tests/models/qwen4exp/kernels/ple_dev_parity.cpp)
 target_include_directories(ple_dev_parity PRIVATE ${_gpu_include_directories})
