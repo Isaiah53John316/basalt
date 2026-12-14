@@ -45,8 +45,23 @@ int main() {
     CHECK(draft.cap == 16);
     LivePool pool;
     int active = 12;
-    for (int i=0; i<36; ++i) active = pool.next(12, active, active == 10 ? 7 : 9, 80, 100);
+    for (int i=0; i<72; ++i) active = pool.next(12, active, active == 10 ? 7 : 9, 80, 100);
     CHECK(active == 10 && pool.hold == 384);
+    for (int target : {7, 8, 11, 12, 13, 15, 16}) {
+        WorkerPolicy policy;
+        int k = 16;
+        for (int i=0; i<72; ++i) k = policy.next(16, k, 1, 1, k == target ? 5 : 9, 80, 100);
+        CHECK(k == target);
+        CHECK(policy.next(16, k, 1, 5, 8, 80, 100) == 16);
+        CHECK(policy.next(16, 16, 5, 1, 8, 80, 100) == target);
+    }
+    PromptBudget budget;
+    for (int i=0; i<8; ++i) budget.observe(2048, 2200);
+    CHECK(budget.rows == 2048);
+    budget.observe(100, 0.1);
+    CHECK(budget.fast == 0);
+    for (int i=0; i<30; ++i) budget.observe(12288, 500);
+    CHECK(budget.rows == 12288);
     basalt::prefill::ShareBalance b;
     b.last = b.bin(256);
     b.fraction = .5;

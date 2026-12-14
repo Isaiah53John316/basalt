@@ -22,6 +22,7 @@ struct KvBudget {
     explicit KvBudget(uint64_t bytes) : limit(bytes) {}
     const uint64_t limit;
     uint64_t device = 0, host = 0;
+    uint64_t peak_host = 0, host_mapped = 0;   // lifetime high water and cumulative mapping volume
     // A grow may hit the live expert floor before reaching the configured cap.
     // Keep this bound local to the mapping. A later grow can use newly free VRAM.
     struct MapLimit {

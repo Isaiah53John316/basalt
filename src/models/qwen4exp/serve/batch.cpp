@@ -20,7 +20,7 @@ uint64_t Engine::row_hash(int c, int t) {
 
 // Poll at most twice a second and only between windows or before an exclusive prompt read.
 // Spec and pool-workers in the startup file are the hard allocation ceilings.
-void Engine::tune_boundary(bool decode) {
+void Engine::tune_boundary(bool decode, int running) {
     if (o.live_tuning_file.empty() || !df_on || !batch_spec || o.reproducible || multi_gpu || o.no_pool || turns) return;
     const auto now = std::chrono::steady_clock::now();
     const int total = pool.workers();
@@ -61,7 +61,7 @@ void Engine::tune_boundary(bool decode) {
     const auto& d = drive.d;
     if (live.settings.workers) want = live.settings.workers;
     else if (decode && !reset) {
-        want = live.learner.next(total, want, d.ms_run - live.last_ms, (double) d.multi_misses - (double) live.last_misses,
+        want = live.learner.next(total, want, slots_running_, running, d.ms_run - live.last_ms, (double) d.multi_misses - (double) live.last_misses,
                                  (double) d.multi_entries - (double) live.last_rows);
     }
     live.last_ms = d.ms_run;
@@ -75,6 +75,7 @@ void Engine::tune_boundary(bool decode) {
 // --adapt-every windows).  Its steps are taken once their copies are done; the copies out of the RAM tier (which may read the
 // experts file) are queued from a worker thread beside the windows, so no window waits for one.
 bool Engine::round_begin(int running, std::string& e) {
+    const auto begin = Clock::now();
     if (loan_return_.residency_pending && !finish_loan_return(true, e)) return false;
     if (pipe_since_upkeep_ > 0) {   // round_begin runs only on the serial path, so a count here is exactly one drain
         ++bt_drain;
@@ -82,12 +83,19 @@ bool Engine::round_begin(int running, std::string& e) {
     }
     pipe_since_upkeep_ = 0;   // (nothing is in flight here: the pipeline's upkeep is this call)
     pipe_ok_ = false;
-    tune_boundary(true);
+    const auto before_tuning = Clock::now();
+    tune_boundary(true, running);
+    const auto after_tuning = Clock::now();
     if (!keep_own_) {   // the buffers a read kept for the admission that followed it: reclaimed only while no read is open
         release_kept_own();
     }
     const Clock::time_point rb0 = Clock::now();
-    if (last_window_end_ != Clock::time_point{}) bt_gap += std::chrono::duration<double, std::milli>(rb0 - last_window_end_).count();
+    if (last_window_end_ != Clock::time_point{}) {
+        bt_gap += std::chrono::duration<double, std::milli>(rb0 - last_window_end_).count();
+        bt_enter += std::chrono::duration<double, std::milli>(before_tuning - begin).count();
+        bt_tune += std::chrono::duration<double, std::milli>(after_tuning - before_tuning).count();
+        bt_release += std::chrono::duration<double, std::milli>(rb0 - after_tuning).count();
+    }
     if (bt_windows >= 256) {   // the engine's share of a round and the window's, over the last 256 windows
         const double w = (double) bt_windows;
         const double st0_ms = ver.ms_stage_run + (pipe_batch_on ? ver_b.ms_stage_run : 0.0);
@@ -108,7 +116,7 @@ bool Engine::round_begin(int running, std::string& e) {
             const auto& d = drive.d;
             const DispSnap n1{ver.ms_wait, ver.ms_pool, ver.ms_host, d.ms_plan, d.ms_actq, d.ms_jobs, d.ms_run, d.multi_misses, d.multi_entries, d.cache_hits, d.pcie_experts, d.peer_entries};
             const double L = (double) g.n_layers;
-            basalt::log::info("basalt batch", "per window: GPU-reach wait %.2f ms, host per layer %.2f ms (plan %.2f, activations %.2f, jobs %.2f, CPU run %.2f), stage %.2f; "
+            basalt::log::info("basalt batch", "per window: GPU-reach wait %.2f ms, host per window %.2f ms (plan %.2f, activations %.2f, jobs %.2f, CPU run %.2f), stage %.2f; "
                               "per layer: %.2f CPU experts (%.2f entries), %.2f VRAM hits, %.2f over PCIe, %.2f on the peer GPU; staged copies %.1f GB/s measured",
                               (n1.wait - bt_ds.wait) / w, (n1.pool - bt_ds.pool) / w, (n1.plan - bt_ds.plan) / w, (n1.actq - bt_ds.actq) / w,
                               (n1.jobs - bt_ds.jobs) / w, (n1.run - bt_ds.run) / w, (n1.host - bt_ds.host) / w,
@@ -122,6 +130,10 @@ bool Engine::round_begin(int running, std::string& e) {
                           (double) bt_slotwin / w, (double) bt_tokens / w, (double) bt_dr_off / w, (double) bt_dr_acc / w);
         bt_slotwin = bt_tokens = bt_dr_off = bt_dr_acc = 0;
         bt_windows = bt_rows = 0;
+        if (live.enabled)
+            basalt::log::info("basalt batch", "gap ms/window: before round %.3f, entry %.3f, tuning %.3f, release %.3f, prompt limit %d",
+                              (bt_gap - bt_enter - bt_tune - bt_release) / w, bt_enter / w, bt_tune / w, bt_release / w, live.prompt.rows);
+        bt_enter = bt_release = bt_tune = 0;
         bt_run = bt_commit = bt_draft = bt_gap = bt_up = 0;
     }
     slots_running_ = running;

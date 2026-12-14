@@ -507,6 +507,10 @@ int run_batch_plan_test() {
     }
 
     {   // DraftCost: MoE unique-expert cost model prunes low-confidence drafts down to 1 row/slot without a floor
+        using basalt::program::serve::feasible_drafts;
+        check(feasible_drafts(7, 8, 0, 100) == 7 && feasible_drafts(7, 8, 3, 100) == 2 &&
+              feasible_drafts(7, 8, 3, 1) == 0 && feasible_drafts(7, 8, 8, 3) == 2 &&
+              feasible_drafts(7, 8, 1, 100) == 0, "DraftCost: account for live and remaining context limits");
         basalt::program::serve::DraftCost dc;
         dc.set_experts(384, 8);
         check(!dc.ready(), "DraftCost: starts uncalibrated");

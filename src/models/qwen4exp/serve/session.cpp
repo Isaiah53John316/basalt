@@ -689,7 +689,8 @@ int Session::prefill_window_rows() const {
     if (e_.o.batch <= 1 || !e_.stages.empty() || e_.turns || e_.peer.valid()) return 0;
     if (!balance_between_windows()) return kBetweenRows;
     // Limit the stall of decoding slots even when the prompt path allows much bigger solo reads.
-    return (int) std::clamp<int64_t>(e_.o.prefill_chunk, kBetweenRows, 12288);
+    const int ceiling = (int) std::clamp<int64_t>(e_.o.prefill_chunk, kBetweenRows, 12288);
+    return e_.live.enabled && e_.live.settings.share < 0 ? std::min(ceiling, e_.live.prompt.rows) : ceiling;
 }
 
 // Positions [pos, pos + n) read into the slot, on the main card (or across the cards): the prompt path's buffers are

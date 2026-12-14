@@ -225,6 +225,15 @@ void benchmark(const std::vector<Fixture>& tables) {
 }  // namespace
 
 int main() {
+    {
+        const std::vector<float> heat{0, 1, 10, 0, 1, 10};
+        std::vector<float> weighted;
+        using basalt::models::qwen4exp::serve::cost_weighted_heat;
+        cost_weighted_heat(heat, std::vector<double>{0, 100}, weighted);
+        if (weighted != heat) return 1;
+        cost_weighted_heat(heat, std::vector<double>{1, 100}, weighted);
+        if (weighted != std::vector<float>{0, 1, 8.5f, 0, 1, 11.5f}) return 1;
+    }
     Comparison compare;
     if (!compare.check(Fixture(0, 0), "empty geometry", 96)) return 1;
     Fixture ties(kLayers, kExperts);

@@ -26,7 +26,8 @@ uint64_t KvBudget::host_room() const {
 
 std::string KvBudget::info() const {
     return "kv_vram_cap_mib=" + std::to_string(limit >> 20) + " kv_vram_used_mib=" + std::to_string(device >> 20) +
-           " kv_ram_used_mib=" + std::to_string(host >> 20);
+           " kv_ram_used_mib=" + std::to_string(host >> 20) +
+           " kv_ram_peak_mib=" + std::to_string(peak_host >> 20) + " kv_ram_mapped_mib=" + std::to_string(host_mapped >> 20);
 }
 
 bool KvArena::bind_budget(const std::shared_ptr<KvBudget>& budget, std::string& err) {
@@ -179,6 +180,8 @@ bool KvArena::map(int64_t cells, std::string& err) {
             a.extents.push_back({at, end - at, h, host});
             if (host) {
                 budget_->host += end - at;
+                budget_->peak_host = std::max(budget_->peak_host, budget_->host);
+                budget_->host_mapped += end - at;
                 host_bytes_ += end - at;
             } else if (budget_) budget_->device += end - at;
             const uint64_t have = at < a.contents.size() ? std::min<uint64_t>(end - at, a.contents.size() - at) : 0;

@@ -437,7 +437,7 @@ private:
     std::vector<std::array<int32_t, 3>> peer_due{};
     int64_t peer_due_off{}, peer_due_lent_n{};
     LiveTuning live;
-    void tune_boundary(bool decode);
+    void tune_boundary(bool decode, int running = 1);
     bool batch_spec{};
     /// the solo conversation's draft K/V waits in slot 0's store while a request in another slot holds the main one
     bool solo_draft_in0{};
@@ -551,6 +551,7 @@ private:
     void res_upload();
     bool adapt_peers(const std::vector<int32_t>& r0, std::string& perr);
     void apply_pending(bool wait, bool exchanges = true);
+    std::vector<float> cost_heat_;
     SwapRankInput rank_input();
     bool rank_swaps(const SwapRankInput& input, bool across, size_t base, size_t cap, size_t saturation,
                     std::vector<Swap>& swaps);
@@ -761,7 +762,7 @@ private:
     int regrow_wait_ = 0;              ///< rounds left until room_take tries that regrow again
     bool give_back_due_ = false;   ///< chain B's give-back waits for round_begin (a window of it was not kept)
     Clock::time_point last_window_end_{};
-    double bt_gap{}, bt_up{};
+    double bt_gap{}, bt_up{}, bt_enter{}, bt_release{}, bt_tune{};
     struct DispSnap { double wait = 0, pool = 0, host = 0, plan = 0, actq = 0, jobs = 0, run = 0; int64_t misses = 0, entries = 0, hits = 0, pcie = 0, peer = 0; } bt_ds{};   ///< the dispatch counters at the last window report
     int slots_running_ = 1;            ///< the slots of the last round
 

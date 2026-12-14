@@ -2,6 +2,7 @@
 #include "basalt/models/qwen4exp/serve/usage_counts.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine.hpp"
+#include <cstdlib>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -180,7 +181,10 @@ void Engine::apply_pending(bool wait, bool exchanges) {
 
 SwapRankInput Engine::rank_input() {
     const std::span<const int32_t> peers = peer.valid() ? std::span<const int32_t>(peer.residency()) : std::span<const int32_t>{};
-    return {g.n_layers, g.n_expert, drive.d.usage, host_res, prof_rank, peers, loan_return_.state.protected_experts};
+    if (!drive.d.layer_cpu_us.empty())
+        cost_weighted_heat(drive.d.usage, drive.d.layer_cpu_us, cost_heat_);
+    return {g.n_layers, g.n_expert, drive.d.layer_cpu_us.empty() ? drive.d.usage : cost_heat_,
+            host_res, prof_rank, peers, loan_return_.state.protected_experts};
 }
 
 bool Engine::rank_swaps(const SwapRankInput& input, bool across, size_t base, size_t cap, size_t saturation,
@@ -661,6 +665,11 @@ int Engine::init_tiers() {
         xq_across = !basalt::kernels::cpu::expert_layout().has_per_expert(l) &&
                     basalt::kernels::cpu::expert_layout().blob_bytes(l) == basalt::kernels::cpu::expert_layout().blob_bytes(0);
 
+    const char* cost_mode = std::getenv("BASALT_EXP_EXPERT_COST");
+    if (cost_mode && std::string_view(cost_mode) == "1" && xq_across && !multi_gpu && !o.reproducible && !drive.d.usage.empty()) {
+        drive.d.layer_cpu_us.assign((size_t) g.n_layers, 0.0);
+        basalt::log::info("basalt serve", "CPU cost weighting enabled for same-size expert slots");
+    }
     xq_stage = 0;   // 0 idle, 1 evictions copying to RAM, 2 incoming experts copying to their slots
     xq_saturated = false;   // the last round had at least kSatRatio times --adapt-swaps misses to swap
     xq_swapped = 0;

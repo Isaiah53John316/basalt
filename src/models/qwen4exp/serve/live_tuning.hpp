@@ -85,6 +85,19 @@ struct LiveDraft {
 // Bracket the smaller pools with the original count and reject a drifting comparison.
 struct LivePool {
     int step = 0, n = 0, hold = 0;
+    int requested = 0;
+    // The host drains jobs too. Try physical cores minus one and leave one SMT thread free.
+    static int candidate(int total, int i) {
+        const int probes[] = {total, (2 * total + 1) / 3, (5 * total + 3) / 6, total / 2 - 1,
+                              total / 2, (3 * total + 2) / 4, total - 1};
+        return probes[i];
+    }
+    static bool unique(int total, int i) {
+        if (candidate(total, i) < 2) return false;
+        for (int j = 0; j < i; ++j)
+            if (candidate(total, j) == candidate(total, i)) return false;
+        return true;
+    }
     std::array<double, 9> cost{};
     double first = 0, best = 0;
     int winner = 0;
@@ -99,26 +112,53 @@ struct LivePool {
         if (step == 0) {
             first = best = score;
             winner = total;
-        } else if (step < 3 && score < best) {
+        } else if (step < 7 && score < best) {
             winner = active;
             best = score;
         }
-        switch (++step) {
-            case 1: return (2 * total + 1) / 3;
-            case 2: return (5 * total + 3) / 6;
-            case 3: return total;
-            default:
-                step = 0;
-                hold = 384;
-                if (std::abs(score - first) > 0.25 * first) return total;
-                return best < 0.97 * std::min(first, score) ? winner : total;
-        }
+        do { ++step; } while (step < 7 && !unique(total, step));
+        if (step < 7) return candidate(total, step);
+        if (step == 7) return total;
+        step = 0;
+        hold = 384;
+        if (std::abs(score - first) > 0.25 * first) return total;
+        return best < 0.97 * std::min(first, score) ? winner : total;
+    }
+};
+
+struct WorkerPolicy {
+    std::array<LivePool, 3> pools{};
+    static int index(int slots) { return slots <= 1 ? 0 : slots <= 3 ? 1 : 2; }
+    int next(int total, int active, int previous, int running, double ms, double misses, double rows) {
+        auto& old = pools[index(previous)];
+        if (active == (old.requested ? old.requested : total))
+            old.requested = old.next(total, active, ms, misses, rows);
+        const int want = pools[index(running)].requested;
+        return want ? want : total;
+    }
+};
+
+struct PromptBudget {
+    int rows = 12288;
+    int fast = 0;
+    void observe(int64_t count, double ms) {
+        if (count < 2048 || !(ms > 0)) return;
+        // Hysteresis keeps a single fast tail chunk from immediately reversing a cut.
+        const double predicted = ms * rows / count;
+        if (predicted > 1500) {
+            rows = std::max(2048, rows / 2 / 2048 * 2048);
+            fast = 0;
+        } else if (predicted < 750 && ++fast >= 3) {
+            rows = std::min(12288, rows + 2048);
+            fast = 0;
+        } else if (predicted >= 750) fast = 0;
     }
 };
 
 struct LiveTuning {
     LiveSettings settings;
-    LivePool learner;
+    WorkerPolicy learner;
+    PromptBudget prompt;
     double last_ms = 0;
     int64_t last_misses = 0, last_rows = 0;
     std::chrono::steady_clock::time_point poll_after{};

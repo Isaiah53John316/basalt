@@ -16,6 +16,24 @@ inline constexpr float kPromoteMargin = 10.0f;   // extra usage a peer expert ne
 
 struct Swap { float gain; int32_t layer, in, out, lout; };
 
+// Only for interchangeable, equal-size cache slots. Bound deviations to keep frequency dominant.
+inline void cost_weighted_heat(std::span<const float> heat, std::span<const double> costs,
+                               std::vector<float>& weighted) {
+    weighted.assign(heat.begin(), heat.end());
+    if (costs.empty() || heat.size() % costs.size()) return;
+    const size_t stride = heat.size() / costs.size();
+    double sum = 0;
+    for (double cost : costs) {
+        if (!(cost > 0)) return;
+        sum += cost;
+    }
+    for (size_t l = 0; l < costs.size(); ++l) {
+        const double scale = std::clamp(costs[l] * costs.size() / sum, 0.85, 1.15);
+        for (size_t i = l * stride; i < (l + 1) * stride; ++i)
+            if (heat[i] >= 2) weighted[i] = (float) (heat[i] * scale);
+    }
+}
+
 struct SwapRankInput {
     int64_t layers, experts;
     std::span<const float> usage;

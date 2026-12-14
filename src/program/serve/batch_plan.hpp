@@ -16,6 +16,12 @@
 
 namespace basalt::program::serve {
 
+// Do not spend the round's shared verification rows on drafts a live cap or context will discard.
+inline int feasible_drafts(int proposed, int most, int limit, int64_t room) {
+    return (int) std::max<int64_t>(0, std::min<int64_t>({proposed, most - 1, limit > 0 ? limit - 1 : most - 1,
+                                                       room > 0 ? room - 1 : 0}));
+}
+
 /// The drafts to ask for the next window: up to one more than the window just verified used (at least 2), so a chained
 /// drafter's long window grows a row at a time where its drafts pay.  A block drafter makes its whole block in one pass and
 /// offers every draft of it; the drafts read back are as many as the session made.

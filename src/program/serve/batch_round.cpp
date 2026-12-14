@@ -767,8 +767,11 @@ bool Runtime::batch_round() {
             std::vector<std::vector<double>> joint(slots_in.size());
             for (int i = 0; i < n_local; ++i) {
                 const BSlot& sl = bs[(size_t) slots_in[(size_t) i]];
+                auto& model = slot_session(slots_in[(size_t) i]);
+                const int feasible = feasible_drafts(sl.n_dr, most, model.window_limit(sl.p), slot_context(slots_in[(size_t) i]) - sl.p);
+                joint[(size_t) i].reserve((size_t) feasible);
                 double all = 1.0;
-                for (int k = 0; k < std::min(sl.n_dr, most - 1); ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
+                for (int k = 0; k < feasible; ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
             }
             const std::vector<int> share = dcost.shares(joint, most, cap);
             per_slot_cap = most;
