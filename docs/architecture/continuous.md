@@ -225,3 +225,34 @@ slot waits for another's turn.
    come from the pool (`ModelAdapter::pooled_slots`).
 7. Run `--diag-batch-check` (it runs the mixed-step check too: a prompt read beside rounds, every window bitwise its solo run)
    and the serve identity with prompts arriving mid-decode.
+
+## Qwen4 integration experiments
+
+The automatic worker controller in this fork groups decode samples by concurrency (one slot,
+two or three, four or more). For a ceiling of 16, it measures 16, 11, 13, 7, 8, 12, 15 and 16
+workers. A fixed worker count bypasses learning. The host can help drain jobs.
+The gap diagnostic separates time preceding round entry from entry work, tuning and release.
+The first category includes idle time. Shared KV reports peak pinned bytes and cumulative
+host mapping volume in MiB. Neither counter measures PCIe reads.
+
+Each switch below is optional. Set environment variables on the server before launching it.
+Change one at a time and restart between comparisons. Keep model, warm prefixes, sampling and
+concurrency equal. Compare end-to-end completion time, p95 token gaps and coding tests.
+
+* BASALT_EXP_DRAFT_COST=1 enables measured multi-slot draft pricing. The planner limits
+  proposals by live verification caps and remaining context before sharing the row budget.
+* BASALT_EXP_EXPERT_COST=1 weights hot experts by smoothed layer CPU time per distinct miss
+  on single-GPU interchangeable cache slots. Weight adjustments stay within 15 percent.
+  This proxy includes scheduling overhead. Cold entries keep their original scores.
+* BASALT_EXP_DIRECT_NVFP4=1 selects direct NVFP4 verification for eight query heads per
+  KV head. The original merge is retained. This adapts giveen's [PR 2606](https://github.com/jesdga95/basalt/pull/2606).
+  The tensor-core paths can differ numerically. Compare both with qsa_verify_attn_parity
+  and the CPU oracle in qsa_dec_attn_parity with arguments 20 a3b.
+* The engine option `--exp gdn_fold=1` defers recurrent updates for compatible batched
+  DFlash2 or MTP windows. Use `--exp gdn_fold=2,gdn_fold_selftest=1` with at least two
+  slots for an isolated state comparison instead of serving requests. This adapts
+  StefanoMarchesi's [PR 2545](https://github.com/jesdga95/basalt/pull/2545).
+  GDN folding is off by default. Do not use it for a layer split.
+
+Leaving the switches unset selects the regular paths. The experimental options are not
+live-tuning JSON keys.

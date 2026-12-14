@@ -8,6 +8,8 @@
 #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "nvfp4_oracle.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
+#include <string_view>
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -50,7 +52,13 @@ struct Pools {
 
 int main(int argc, char** argv) {
     const int iters = argc > 1 ? std::atoi(argv[1]) : 200;
-    const k::QsaShapes s = k::qsa_real_shapes();
+    k::QsaShapes s = k::qsa_real_shapes();
+    const bool a3b = argc > 2 && std::string_view(argv[2]) == "a3b";
+    if (a3b) {
+        namespace model = basalt::models::qwen4exp;
+        model::active_shape_index_ref() = model::kA3bShape;
+        s.n_head = model::kA3b.heads;
+    }
     const int H = (int) s.n_head_kv, D = (int) s.head_dim, NH = (int) s.n_head, P = (int) s.page_size;
     const int max_cells = 40000, pages = max_cells / P, MAXQ = 8;
     std::mt19937 rng(7);
@@ -170,7 +178,10 @@ int main(int argc, char** argv) {
         float* scr_ref = dalloc<float>(sf * n_q);
         float* scr_new = dalloc<float>(sf * n_q);
         const k::QsaAttnPools a = pools_of(mode);
-        k::qsa_decode_attn_batch(q, a, ids, steps, cap, s, scr_ref, out_ref, n_q, st);
+        // A3B G=8 uses tensor-core verification. Compare the fused gate and quantization
+        // bitwise to the same unfused attention, then compare attention to the CPU oracle below.
+        if (a3b) k::qsa_dec_attn(q, a, ids, steps, cap, s, scr_ref, out_ref, n_q, st, nullptr, nullptr);
+        else k::qsa_decode_attn_batch(q, a, ids, steps, cap, s, scr_ref, out_ref, n_q, st);
         k::native_qsa_gate_apply(out_ref, qfull, gated_ref, NH * n_q, D, st);
         k::qsa_dec_attn(q, a, ids, steps, cap, s, scr_new, out_new, n_q, st, qfull, gated_new);
         k::native_quantize_q8_1(gated_ref, xq_ref, NH * D, (int) n_q, st);
@@ -251,7 +262,9 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            const bool ok = batch_diff == 0 && max_error <= 1e-5 * std::max(max_ref, 1e-6);
+            // Match the tensor-core relative L2 bound in qsa_verify_attn_parity.
+            const bool ok = batch_diff == 0 && (a3b ? std::sqrt(rel_l2 / std::max(ref_l2, 1e-30)) < 2e-3
+                                                    : max_error <= 1e-5 * std::max(max_ref, 1e-6));
             if (!ok) ++g_fail;
             std::printf("   %s CPU: max abs %.3g | relative L2 %.3g | solo vs batched %zu differ | %s\n",
                         mode == 6 ? "NVFP4" : "Q4_0", max_error, std::sqrt(rel_l2 / std::max(ref_l2, 1e-30)), batch_diff,
@@ -299,6 +312,13 @@ int main(int argc, char** argv) {
         cudaFree(scr_new);
     };
     const int cap = (int) k::qsa_selection_width(k::kTopkMaxCells, s);
+    if (a3b) {
+        run_case(6, cap, 1, {1}, false, true, false, "A3B first cell");
+        run_case(6, cap, 3, {63, 64, 65}, false, true, true, "A3B chunk edges");
+        run_case(6, cap, 5, {cap, 1700, 900, 300, 2000}, true, false, true, "A3B masked pages");
+        run_case(6, cap, 8, {cap, cap, cap, cap, cap, cap, cap, cap}, false, false, true, "A3B T=8 full");
+        return g_fail ? 1 : 0;
+    }
     for (int mode = 1; mode >= 0; --mode) {
         run_case(mode, cap, 1, {1}, false, true, false, "first cell");
         run_case(mode, cap, 3, {63, 64, 65}, false, true, false, "chunk edges");

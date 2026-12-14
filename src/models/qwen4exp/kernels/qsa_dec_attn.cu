@@ -24,6 +24,7 @@
 // `ushort` comes from the POSIX sys/types.h where there is one; redeclaring the same type is harmless.
 using ushort = unsigned short;
 
+#include <cstdlib>
 #include "basalt/models/qwen4exp/shape.hpp"
 
 namespace basalt::kernels {

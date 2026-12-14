@@ -199,6 +199,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/serve/prompt.cpp
   src/models/qwen4exp/serve/prompt_split.cpp
   src/models/qwen4exp/serve/session.cpp
+  src/models/qwen4exp/serve/fold_selftest.cpp
   src/models/qwen4exp/serve/slots.cpp
   src/models/qwen4exp/serve/prompt_read.cpp
   src/models/qwen4exp/serve/serve.cpp
@@ -248,6 +249,10 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_peer_deal_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_peer_deal_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_peer_deal_test COMMAND qwen4exp_peer_deal_test)
+  add_executable(qwen4exp_fold_book_test tests/models/qwen4exp/fold_book_test.cpp)
+  target_include_directories(qwen4exp_fold_book_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_fold_book_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_fold_book_test COMMAND qwen4exp_fold_book_test)
   add_executable(qwen4exp_tier_rank_test tests/models/qwen4exp/serve/tier_rank_test.cpp)
   target_include_directories(qwen4exp_tier_rank_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_tier_rank_test PRIVATE warnings)
@@ -973,6 +978,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/dequant_bf16.cu
                         src/kernels/cuda/wait_abort.cu
                         src/kernels/cuda/iq_kernels.cu
+                        src/kernels/cuda/gdn_fold.cu
                         src/kernels/cuda/gdn_window.cu
                         src/kernels/cuda/gdn_commit.cu
                         src/kernels/cuda/gdn_prompt.cu
@@ -2019,10 +2025,26 @@ target_link_libraries(kv_q8_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime
 basalt_gpu_test(NAME kv_q8_parity COMMAND kv_q8_parity)
 
 # Decode attention for a few queries vs qsa_decode_attn_batch + the gate, bitwise (GPU, synthetic, no model).
+# the window recurrence with pending rows folded in against their commit and then the window, bitwise (synthetic, GPU,
+# no model; --bench)
+add_executable(gdn_fold_parity tests/models/qwen4exp/kernels/gdn_fold_parity.cpp)
+target_include_directories(gdn_fold_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(gdn_fold_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME gdn_fold_parity COMMAND gdn_fold_parity)
+set_tests_properties(gdn_fold_parity PROPERTIES SKIP_RETURN_CODE 77)
+if(BASALT_BUILD_BENCH)
+  # the window recurrence with replayed rows against the separate commit of those rows (synthetic, GPU, no model)
+  add_executable(gdn_commit_fuse_bench tests/models/qwen4exp/kernels/gdn_commit_fuse_bench.cpp)
+  target_include_directories(gdn_commit_fuse_bench PRIVATE ${_gpu_include_directories})
+  target_link_libraries(gdn_commit_fuse_bench PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+endif()
 add_executable(qsa_dec_attn_parity tests/models/qwen4exp/kernels/qsa_dec_attn_parity.cpp)
 target_include_directories(qsa_dec_attn_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(qsa_dec_attn_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME qsa_dec_attn_parity COMMAND qsa_dec_attn_parity 20)
+basalt_gpu_test(NAME qsa_a3b_parity COMMAND qsa_dec_attn_parity 10 a3b)
+basalt_gpu_test(NAME qsa_a3b_direct_parity COMMAND qsa_dec_attn_parity 10 a3b)
+set_tests_properties(qsa_a3b_direct_parity PROPERTIES ENVIRONMENT "BASALT_EXP_DIRECT_NVFP4=1")
 add_executable(qsa_dec_fused_parity tests/models/qwen4exp/kernels/qsa_dec_fused_parity.cpp)
 target_include_directories(qsa_dec_fused_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(qsa_dec_fused_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
