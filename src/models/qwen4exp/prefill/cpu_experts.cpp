@@ -1,4 +1,5 @@
 #include "experts.hpp"
+#include "cpu_selection.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
@@ -93,7 +94,8 @@ void Prefill::Run::Chunk::Experts::Group::cpu_select() {
         // share at which the CPU and the GPU's streaming end together.  "Outside" is the cache's own table, not
         // the residency of this read: the slots a read lends, and which lent experts keep a RAM copy, follow its
         // loan (its chunk, the K/V mode's staging), and the CPU rounds an expert differently from the GPU.
-        std::vector<std::pair<int32_t, int32_t>> cand;   // (rows, expert)
+        if (m.cpu_share_now <= 0) return;
+        CpuSelection<basalt::kernels::cpu::MAXT> cand(on_cpu);
         for (int32_t e = 0; e < m.g->n_expert; ++e) {
             const int32_t c = m.cnt[(size_t) e];
             if (c == 0 || (m.cache && m.cache->slot_of(l, e) >= 0) || (!on_peer.empty() && on_peer[(size_t) e]) ||
@@ -103,19 +105,12 @@ void Prefill::Run::Chunk::Experts::Group::cpu_select() {
             int fd = -1;
             uint64_t fo = 0;
             if (c <= basalt::kernels::cpu::MAXT && (m.src->pinned(l, e) || !m.src->file_extent(l, e, fd, fo)))
-                cand.emplace_back(c, e);
+                cand.add(e, c, (int) m.g->n_expert);
         }
-        std::sort(cand.begin(), cand.end());
-        const size_t take = std::min(cand.size(), (size_t) std::llround(m.cpu_share_now * (double) n_stream));
-        if (take > 0) {
-            on_cpu.assign((size_t) m.g->n_expert, 0);
-            for (size_t i = 0; i < take; ++i) {
-                on_cpu[(size_t) cand[i].second] = 1;
-                rows_cpu += cand[i].first;
-            }
-            n_cpu = (int64_t) take;
-            rows_local -= rows_cpu;
-        }
+        int selected;
+        rows_cpu = cand.finish((int) std::llround(m.cpu_share_now * (double) n_stream), selected);
+        n_cpu = selected;
+        rows_local -= rows_cpu;
     }
 }
 

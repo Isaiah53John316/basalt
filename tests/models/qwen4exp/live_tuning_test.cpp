@@ -4,7 +4,26 @@
 
 using namespace basalt::models::qwen4exp::serve;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #x); return 1; } } while (0)
+#include "models/qwen4exp/prefill/cpu_selection.hpp"
+#include <random>
+#include <utility>
 int main() {
+    std::mt19937 rng(123);
+    for (int experts : {256, 512}) for (int trial = 0; trial < 1000; ++trial) {
+        std::vector<char> mask, expected;
+        basalt::prefill::CpuSelection<8> sel(mask);
+        std::vector<std::pair<int,int>> ref;
+        for (int e = 0; e < experts; ++e) {
+            int c = trial < 3 ? trial : (int) (rng() % 17);
+            if (c > 0 && c <= 8) { sel.add(e, c, experts); ref.emplace_back(c,e); }
+        }
+        std::sort(ref.begin(), ref.end());
+        int k = trial == 1 ? 0 : (int) (rng() % (experts + 1));
+        int taken = std::min(k, (int) ref.size()), rows = 0, actual = -1;
+        if (taken) expected.resize(experts);
+        for (int i = 0; i < taken; ++i) { expected[ref[i].second] = 1; rows += ref[i].first; }
+        CHECK(sel.finish(k, actual) == rows && actual == taken && mask == expected);
+    }
     LiveSettings s;
     auto parse = [&](const std::string& v) { return LiveSettings::parse(v, 16, 12, 6, 262144, s); };
     CHECK(parse(R"({"spec":"auto","pool-workers":"auto","prefill-cpu-share":"auto","max-running":6,"max-context":262144})"));

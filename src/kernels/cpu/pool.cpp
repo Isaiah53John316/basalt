@@ -479,18 +479,29 @@ void ExpertPool::drain(int id, uint32_t epoch) {
             // a native layer in one batch: gate/up parts, then down parts, each down part after its expert's quantize
             const int n = fused_n_, pg = fused_gu_parts_, pd = fused_d_parts_;
             if ((int) i < n * pg) {
-                const int e = task_order_[(int) i / pg], part = (int) i % pg;
-                native_gu_range(e, part_row_gran(part, pg, (int) nfmt_->n_ff, fused_gu_gran_),
-                                part_row_gran(part + 1, pg, (int) nfmt_->n_ff, fused_gu_gran_));
+                // With many cold experts one task can own the entire projection.
+                // Keep the same ready protocol, but skip division and row partitioning.
+                const int e = task_order_[pg == 1 ? (int) i : (int) i / pg];
+                if (pg == 1) {
+                    native_gu_range(e, 0, (int) nfmt_->n_ff);
+                } else {
+                    const int part = (int) i % pg;
+                    native_gu_range(e, part_row_gran(part, pg, (int) nfmt_->n_ff, fused_gu_gran_),
+                                    part_row_gran(part + 1, pg, (int) nfmt_->n_ff, fused_gu_gran_));
+                }
                 FusedExpert& fe = fused_[(size_t) e];
                 if (fe.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                     native_quantize(e);
                     fe.ready.store(1, std::memory_order_release);
                 }
             } else {
-                const int k = (int) i - n * pg, e = task_order_[k / pd], part = k % pd;
-                const int r0 = part_row_gran(part, pd, (int) nfmt_->n_embd, fused_d_gran_);
-                const int r1 = part_row_gran(part + 1, pd, (int) nfmt_->n_embd, fused_d_gran_);
+                const int k = (int) i - n * pg, e = task_order_[pd == 1 ? k : k / pd];
+                int r0 = 0, r1 = (int) nfmt_->n_embd;
+                if (pd != 1) {
+                    const int part = k % pd;
+                    r0 = part_row_gran(part, pd, (int) nfmt_->n_embd, fused_d_gran_);
+                    r1 = part_row_gran(part + 1, pd, (int) nfmt_->n_embd, fused_d_gran_);
+                }
                 // every gate/up task is claimed before any down task, so this waits only for tasks already running;
                 // the wait would leave the memory bus idle, so it first pulls this part's down rows into the cache
                 const NativeFmt& jf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
@@ -515,6 +526,8 @@ int ExpertPool::part_row(int part, int parts, int rows) const {
 }
 
 int ExpertPool::part_row_gran(int part, int parts, int rows, int gran) const {
+    if (part == 0) return 0;
+    if (part == parts) return rows;
     if (gran <= 1 || rows % gran != 0) return part_row(part, parts, rows);
     const int nblk = rows / gran;
     if (parts >= nblk) return (std::min)(part, nblk) * gran;
