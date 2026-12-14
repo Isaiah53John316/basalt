@@ -165,7 +165,10 @@ whole when it is shorter than `prefill_between_min_rows` (0 by default), decided
 
 For a single card with multiple slots and a positive `kv-vram-mib`, the Qwen4 adapter can balance long text
 reads between decoding windows. This is disabled for reproducible mode. The outer scheduling interval ranges
-from 8,192 to 12,288 rows according to the configured prefill chunk. The inner prefill still respects its memory
+from 8,192 to 12,288 rows according to the configured prefill chunk. With live automatic
+CPU share, a prompt competing with decode also trains a chunk budget. Predicted reads above 1,500 ms
+cut the budget down to a minimum of 2,048 rows. Three successive predictions below 750 ms restore
+2,048 rows at a time. These are scheduling targets, not deadlines. The inner prefill still respects its memory
 limits. Balance the remaining text up to the next checkpoint to avoid tiny fragments after partial cache hits.
 Short reads below 16,384 rows keep their original one-part rule. Media blocks skip the balancing step.
 

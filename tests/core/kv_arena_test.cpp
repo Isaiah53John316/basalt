@@ -57,11 +57,13 @@ int main() {
             if (!first.open({g}, 4, 1, err) || !second.open({g}, 4, 1, err) || !first.map(1, err) ||
                 !first.bind_budget(budget, err) || !second.bind_budget(budget, err)) return fail("shared base", err);
             if (!second.map(4, err) || budget->device != 3*g || budget->host != 2*g ||
+                budget->peak_host != 2*g || budget->host_mapped != 2*g ||
                 !all(second.array(0), 4*g, 0)) return fail("shared cap", err);
             if (cudaMemset(second.array(0), 73, 4*g) != cudaSuccess || !all(second.array(0), 4*g, 73))
                 return fail("write across device and host");
             if (!first.unmap(0, err) || !second.unmap(2, err) || budget->device != 2*g || budget->host ||
                 !second.map(4, err) || budget->device != 3*g || budget->host != g ||
+                budget->peak_host != 2*g || budget->host_mapped != 3*g ||
                 !all(second.array(0), 2*g, 73) || !all(second.array(0)+2*g, 2*g, 0)) return fail("reuse and reset", err);
             std::printf("shared budget: %s, mixed range read/write and trim passed\n", budget->info().c_str());
         }
