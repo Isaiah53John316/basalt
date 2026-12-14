@@ -775,7 +775,7 @@ class ParallelService(unittest.TestCase):
         nxt = a + first[:-1] + [10, 11]
         handle, n = self.engine._hold_prompt(nxt, None)
         with self.engine.ctl:
-            meet = self.engine._meet(handle, self.engine.gen)
+            meet, _ = self.engine._meet(handle, self.engine.gen)
         self.engine._send(f"PFREE {handle}")
         self.assertEqual(n, len(nxt))
         covered = [b for b, m in enumerate(meet) if m]
@@ -820,7 +820,7 @@ class ParallelService(unittest.TestCase):
         handle, _ = e._hold_prompt(prompt + list(b"ok, done.") + [10], None)
         try:
             with e.ctl:
-                match = e._meet(handle, e.gen)
+                match, _ = e._meet(handle, e.gen)
         finally:
             e._send(f"PFREE {handle}")
         self.assertEqual(match[slot], len(prompt) + len(b"ok, done."))
@@ -1342,6 +1342,21 @@ class ParallelService(unittest.TestCase):
 class SessionAffinity(PickSlot):
     """A session header keeps a conversation in its own slot, so the next turn continues the K/V already there."""
 
+    def test_a_client_can_omit_the_replys_thinking(self):
+        e = self.engine(3)
+        e.claim_slot(0, "s")
+        e.claim_slot(2, "s")
+        e._send = lambda line: None
+        # The same length can be the latest turn of one slot and a shared system prompt of another.
+        e._drain_control = lambda *a, **kw: "PMATCH 1 1216:1400 0:0 1216:7000:turn"
+        meet, turns = e._meet(1, born=1)
+        self.assertEqual(e.pick_slot(meet, 1250, "s", turns=turns), 2)
+        self.assertEqual(e.slot_held, [1400, 0, 7000])
+        self.assertEqual(e.pick_slot(meet, 1250, "other", turns=turns), 1)
+        self.assertEqual(e.pick_slot(meet, 1250, turns=turns), 1)
+        self.assertEqual(e.pick_slot(meet, 1250, "s"), 1)  # a different prompt with only the shared head
+        self.assertEqual(e.pick_slot([1216, 0, 0], 1250, "s", turns=turns), 1)  # the slot changed
+
     def test_a_repeated_session_takes_its_own_slot(self):
         e = self.engine(3)
         self.hold(e, [[1, 2, 3, 4], [1, 2], [9, 9]])
@@ -1490,7 +1505,7 @@ class RestartRaces(unittest.TestCase):
         e.alive = lambda: True
         e.eos_ids = lambda: set()
         e._hold_prompt = lambda ids, emb: (1, len(ids))
-        e._meet = lambda handle, born: [0, 0]
+        e._meet = lambda handle, born: ([0, 0], set())
 
         calls = [0]
 
@@ -1517,7 +1532,7 @@ class RestartRaces(unittest.TestCase):
         # force first pick_slot to wait once (releasing ctl -> holding=False), then pick slot 0 on gen 1
         picks = [None, 0, 1]
 
-        def fake_pick(meet, size, session=None, pin_session=False):
+        def fake_pick(meet, size, session=None, pin_session=False, turns=()):
             if picks:
                 val = picks.pop(0)
                 if val is None:
@@ -1571,7 +1586,7 @@ class RestartRaces(unittest.TestCase):
 
         def fake_meet(handle, born):
             meet_calls[0] += 1
-            return [0, 0] if meet_calls[0] == 1 else [0, 50]
+            return ([0, 0] if meet_calls[0] == 1 else [0, 50]), set()
 
         def fake_take_control(cancel, prompt_size, after_epoch=None):
             e.ctl.acquire()
@@ -1970,7 +1985,7 @@ class ConcurrencyLifecycleResources(unittest.TestCase):
         e._send = sent.append
         e.alive = lambda: True
         e.eos_ids = lambda: set()
-        e._meet = lambda handle, born: [0, 0]
+        e._meet = lambda handle, born: ([0, 0], set())
 
         def fake_take_control(cancel, prompt_size, after_epoch=None):
             e.ctl.acquire()
@@ -2142,7 +2157,7 @@ class ConcurrencyLifecycleResources(unittest.TestCase):
 
         # 4) batch slot loop (slot_q.get) silence watchdog clears slot_busy and kills child
         e, killed = make_hung()
-        e._meet = lambda handle, born: [0, 0]
+        e._meet = lambda handle, born: ([0, 0], set())
 
         def fake_control(cancel, on_tok, **kw):
             on_tok(42)
@@ -2191,7 +2206,7 @@ class ConcurrencyLifecycleResources(unittest.TestCase):
         e._yielded = None
         e.proc = SimpleNamespace(poll=lambda: None, stdin=io.StringIO())
         e.eos_ids = lambda: {257}
-        e._meet = lambda handle, born: [0, 0]
+        e._meet = lambda handle, born: ([0, 0], set())
 
         run = [0]
 

@@ -4,7 +4,7 @@ Settings: [configuration](configuration/index.md). Diagnostic flags: `bin/basalt
 
 ## Start-up
 
-The page is up at once and the model loads behind it. The top bar reads the model name and its state in one line (`· Ready`, `· 42%` while it loads, `· Offline`); choosing a model in the picker loads it, and Unload (tap, then the check) is in the `…` menu beside the address and the language; a refused load or unload shows its error in the bar. `/health` and `/metrics`
+The page is up at once and the model loads behind it. The top bar reads the model name and its state in one line (`Â· Ready`, `Â· 42%` while it loads, `Â· Offline`); choosing a model in the picker loads it, and Unload (tap, then the check) is in the `â€¦` menu beside the address and the language; a refused load or unload shows its error in the bar. `/health` and `/metrics`
 show the load: `load.percent` and `load.gib`, the GiB placed so far in one figure over every byte the model loads (a card, a second card, RAM, an n-gram table kept in RAM with `ple-io ram`). With [`--health-loading 503`](configuration/index.md), `/health` answers 503 with `progress`, `message` and `Retry-After` while a load runs, for a proxy in front that takes any 200 as ready. A failed start-up load ends the server. Requests wait during a load and get a 503 if it fails.
 
 ## Concurrent requests
@@ -52,7 +52,9 @@ slot's own tokens even when the model wrote it in other pieces than the tokenize
 ### Session affinity
 
 With several slots, a request that names its session goes to the slot that session's conversation sits in, so the next turn continues
-the K/V already there. The session is the first of these headers that is set, then the request body's `session_id`: `x-llm-flow-id`,
+the K/V already there. A text turn that omits the previous reply's thinking still prefers its session's slot when it
+keeps the latest turn checkpoint. Sharing only the system prompt does not suffice.
+The session is the first of these headers that is set, then the request body's `session_id`: `x-llm-flow-id`,
 `x-claude-code-session-id`, `x-session-id`, `x-session-affinity`, `x-grok-conv-id`, `x-grok-session-id`. A request with none picks a
 slot by the longest shared prefix, then the least recently used. A session may hold several slots: a client may send one session id for a
 session and its parallel subagents (Claude Code's `x-claude-code-session-id`, OpenCode's `X-Session-Id` and `x-session-affinity`, which
@@ -287,7 +289,7 @@ Basalt refuses settings that would leave the machine without memory, and never s
   or below the reserve under memory pressure: on Linux, tasks stalling on memory per `/proc/pressure/memory`; on Windows,
   which keeps no such reading, below the reserve for 10 s straight). The stop names what grew since the engine was ready:
   other programs, or the engine's own RAM (then lower `--resident-budget-gib`). `--ram-reserve-mib 0` turns the guard off.
-- Experts on the SSD give one warning, the same for every model: `N experts on SSD (X GiB) · free X GiB RAM`. The console
+- Experts on the SSD give one warning, the same for every model: `N experts on SSD (X GiB) Â· free X GiB RAM`. The console
   repeats it and the stats page adds an SSD tier and turns its Experts heading amber.
 - The disk tier keeps its floor a GiB above the reserve.
 - `--resident-budget-gib` that would leave less than the floor is refused with the largest safe value.
