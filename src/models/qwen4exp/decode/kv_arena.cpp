@@ -3,6 +3,8 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/core/ram_load.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 
@@ -11,6 +13,46 @@
 #include <utility>
 
 namespace basalt::core {
+
+uint64_t KvBudget::host_room() const {
+    const uint64_t free = platform::pinnable_memory();
+    // Leave room for allocations between admission and pinning, above the configured RAM reserve.
+    const uint64_t keep = std::max<uint64_t>(platform::ram_reserve(), 512ull << 20);
+    const uint64_t capacity = free > keep && free - keep > (512ull << 20) ? free - keep - (512ull << 20) : 0;
+    uint64_t pin = 0;
+    std::string why;
+    return host_pin_budget(pin, why) ? std::min(capacity, pin) : capacity;
+}
+
+std::string KvBudget::info() const {
+    return "kv_vram_cap_mib=" + std::to_string(limit >> 20) + " kv_vram_used_mib=" + std::to_string(device >> 20) +
+           " kv_ram_used_mib=" + std::to_string(host >> 20);
+}
+
+bool KvArena::bind_budget(const std::shared_ptr<KvBudget>& budget, std::string& err) {
+    if (budget_ && budget_ == budget) return true;
+    const uint64_t host_gran = vmm::host_granularity();
+    if (!budget || budget_ || !valid() || flat_ || !host_gran || gran_ % host_gran || budget->limit % gran_) {
+        err = "shared KV needs compatible device and host VMM and a cap aligned to " + std::to_string(gran_) + " bytes";
+        return false;
+    }
+    const uint64_t base = mapped_bytes();
+    if (base > budget->room()) {
+        err = "the initial elastic KV allocation exceeds --kv-vram-mib";
+        return false;
+    }
+    budget_ = budget;
+    budget_->device += base;
+    return true;
+}
+
+void KvArena::refund(const Extent& x) {
+    if (!budget_) return;
+    if (x.host) {
+        budget_->host -= x.bytes;
+        host_bytes_ -= x.bytes;
+    } else budget_->device -= x.bytes;
+}
 
 KvArena::~KvArena() { close(); }
 
@@ -61,10 +103,13 @@ void KvArena::close() {
             cudaFree(a.base);
             continue;
         }
-        for (const Extent& x : a.extents) vmm::unmap(a.base + x.off, x.bytes, x.handle);
+        for (const Extent& x : a.extents)
+            if (vmm::unmap(a.base + x.off, x.bytes, x.handle)) refund(x);
         vmm::release_range(a.base, a.reserved);
     }
     arrays_.clear();
+    budget_.reset();
+    host_bytes_ = 0;
     cells_ = 0;
     pages_ = 0;
 }
@@ -112,17 +157,30 @@ bool KvArena::map(int64_t cells, std::string& err) {
             const int64_t step = extent_cells_ > 0 ? std::max(extent_cells_, page_cells_) : 0;
             for (int64_t c = step; c > 0 && c < max_cells(); c += step)
                 if (need(a, c) > at) { end = std::min(end, need(a, c)); break; }
-            const unsigned long long h = flat_ ? 1ull : vmm::map(a.base + at, end - at);
+            // Split an extent exactly at the shared cap. The address range and cell format remain unchanged.
+            const bool host = budget_ && !budget_->room();
+            if (budget_ && !host) end = at + budget_->gpu_charge(end - at);
+            const unsigned long long h = flat_ ? 1ull : host ? vmm::map_host(a.base + at, end - at)
+                                                              : vmm::map(a.base + at, end - at);
             if (h == 0) {
                 (void) cudaGetLastError();
                 recount();
+                if (host) {
+                    err = "cannot pin " + std::to_string((end - at) >> 20) + " MiB of system RAM for elastic KV" +
+                          platform::commit_headroom_note();
+                    return false;
+                }
                 size_t fb = 0, tb = 0;
                 (void) basalt::core::gpu_mem_info(&fb, &tb);
                 err = std::string(kKvNoVram) + " (" + std::to_string(fb >> 20) + " MiB free, " +
                       std::to_string((end - at) >> 20) + " MiB wanted)";
                 return false;
             }
-            a.extents.push_back({at, end - at, h});
+            a.extents.push_back({at, end - at, h, host});
+            if (host) {
+                budget_->host += end - at;
+                host_bytes_ += end - at;
+            } else if (budget_) budget_->device += end - at;
             const uint64_t have = at < a.contents.size() ? std::min<uint64_t>(end - at, a.contents.size() - at) : 0;
             if (cudaMemset(a.base + at, 0, (size_t) (end - at)) != cudaSuccess ||
                 (have > 0 && basalt::core::device_copy(a.base + at, a.contents.data() + at, (size_t) have, cudaMemcpyHostToDevice) != cudaSuccess)) {
@@ -161,6 +219,7 @@ bool KvArena::unmap(int64_t cells, std::string& err) {
                 err = "the driver refused to release a KV pool mapping";
                 return false;
             }
+            refund(x);
             a.extents.pop_back();
         }
     }

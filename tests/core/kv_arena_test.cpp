@@ -3,6 +3,7 @@
 // virtual memory management (exits 77 without one: the arena then allocates whole and gives nothing back).
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vmm.hpp"
 
 #include <cuda_runtime.h>
 
@@ -47,6 +48,24 @@ int main() {
     if (a.flat()) {
         std::puts("no virtual memory management: the arena allocates whole, skipped");
         return 77;
+    }
+    if (basalt::core::vmm::host_granularity()) {
+        const uint64_t g = basalt::core::vmm::granularity();
+        auto budget = std::make_shared<basalt::core::KvBudget>(3 * g);
+        {
+            basalt::core::KvArena first, second;
+            if (!first.open({g}, 4, 1, err) || !second.open({g}, 4, 1, err) || !first.map(1, err) ||
+                !first.bind_budget(budget, err) || !second.bind_budget(budget, err)) return fail("shared base", err);
+            if (!second.map(4, err) || budget->device != 3*g || budget->host != 2*g ||
+                !all(second.array(0), 4*g, 0)) return fail("shared cap", err);
+            if (cudaMemset(second.array(0), 73, 4*g) != cudaSuccess || !all(second.array(0), 4*g, 73))
+                return fail("write across device and host");
+            if (!first.unmap(0, err) || !second.unmap(2, err) || budget->device != 2*g || budget->host ||
+                !second.map(4, err) || budget->device != 3*g || budget->host != g ||
+                !all(second.array(0), 2*g, 73) || !all(second.array(0)+2*g, 2*g, 0)) return fail("reuse and reset", err);
+            std::printf("shared budget: %s, mixed range read/write and trim passed\n", budget->info().c_str());
+        }
+        if (budget->device || budget->host) return fail("shared budget leaked");
     }
     if (a.cells() != 0 || a.mapped_bytes() != 0 || a.max_cells() != kPages * kPage) return fail("open sizes");
     std::vector<uint8_t*> base;

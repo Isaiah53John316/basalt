@@ -42,6 +42,7 @@ int64_t Engine::tracked_kv_vram(int side) const {
         for (const auto& slot : bslot_ss[0])
             if (slot.get() != &ss) bytes += basalt::core::session_kv_mapped_bytes(*slot);
     bytes += (uint64_t) ver.solo_set_count() * kSoloGraphBytes + ver.batch_graph_charge();
+    if (kv_budget) bytes -= kv_budget->host;
     bytes += repro_prompt_bytes_.load();
     if (df_on) {
         const uint64_t gran = std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
@@ -144,6 +145,11 @@ basalt::program::KvCeiling Engine::kv_ceiling_side(const KvSide& sd, int64_t cap
                             [&](int64_t keep) { return sd.cache->slots_after_shrink(keep); });
     }
     spare = std::max<int64_t>(0, spare);
+    if (kv_budget) {
+        // The scheduler needs total capacity. Only the device part competes with the expert tier.
+        const uint64_t host = kv_budget->host_room() / (256ull << 20) * (256ull << 20);
+        spare = (int64_t) (kv_budget->gpu_charge((uint64_t) spare) + host);
+    }
     // the side's sessions: its solo state, and in a pool every slot's state on that side
     basalt::core::SessionState* solo = sd.idx == 0 ? &ss : &stages[(size_t) (sd.idx - 1)]->ss;
     std::vector<basalt::core::SessionState*> sess = {solo};
@@ -178,6 +184,12 @@ int64_t Engine::kv_ceiling() { return kv_ceiling_fit().cells; }
 
 // the server's copy of the ceiling, sent again whenever it moves
 void Engine::kv_ceiling_note() {
+    if (kv_budget) {
+        const auto info = kv_budget->info();
+        std::printf("INFO %s\n", info.c_str());
+        std::fflush(stdout);
+        basalt::log::info("basalt serve", "shared KV: %s", info.c_str());
+    }
     const int64_t n = kv_ceiling();
     if (n < 0 || n == kv_ceiling_sent) return;
     kv_ceiling_sent = n;
@@ -523,8 +535,23 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
     kv_short = false;
     if (kv_floor <= 0) return true;
     cells = std::min<int64_t>(o.batch > 0 ? cells : std::max<int64_t>(cells, kv_floor), s.max_cells);   // (a pool slot: what it asks)
-    int64_t add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
-    if (add <= 0) return true;
+    auto total_growth = [&](int64_t c) { return basalt::core::session_kv_grow_bytes(s, c); };
+    auto gpu_growth = [&](int64_t c) {
+        const uint64_t total = total_growth(c);
+        return (int64_t) (kv_budget ? kv_budget->gpu_charge(total) : total);
+    };
+    if (!total_growth(cells)) return true;
+    if (kv_budget && total_growth(cells) > kv_budget->room()) {
+        const uint64_t available = kv_budget->room() + kv_budget->host_room();
+        // Refuse speculative growth first. A request can still use its required cells.
+        if (total_growth(cells) > available && min_cells > 0 && min_cells < cells) cells = min_cells;
+        if (total_growth(cells) > available) {
+            kv_short = true;
+            e = "elastic KV: insufficient RAM above the reserve for shared KV overflow";
+            return false;
+        }
+    }
+    int64_t add = gpu_growth(cells);
     std::optional<basalt::core::OnDevice> dev_on;   // the side's own card (side 0 is CUDA0, sd.dev < 0)
     if (sd.dev >= 0) dev_on.emplace(sd.dev);
     const auto t0 = Clock::now();
@@ -537,30 +564,30 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
     int64_t reserve_b = ((int64_t) o.vram_reserve_mib << 20) + headroom;
     // Signed: the shrink frees any shortfall below the reserve and headroom as well as the grow.
     int64_t room = read_kv_vram_room(sd.idx, reserve_b);
-    if (!shrink && add > room) { e.clear(); return false; }
+    if (!shrink && add > 0 && add > room) { e.clear(); return false; }
     // Slots running together prefer to keep every expert resident: one expert out of VRAM puts the
     // zero-doorbell windows back on host-planned rows. A grow past the free room first takes the
     // most cells that fit without evicting; if even `min_cells` does not fit beside other slots'
     // cells, clamp to `min_cells` and fall through to the shrink loop rather than refusing while
     // the cache still has slots above its floor.
-    if (add > room && o.batch > 1 && side_all_resident(sd)) {
+    if (add > 0 && add > room && o.batch > 1 && side_all_resident(sd)) {
         // a pool slot's grow asks for as many cells again as it holds: where the room is short, the most cells on the 256-cell
         // grid that fit it, down to the `min_cells` the slot needs now
-        if (min_cells > 0 && min_cells < cells && (int64_t) basalt::core::session_kv_grow_bytes(s, min_cells) <= room) {
+        if (min_cells > 0 && min_cells < cells && gpu_growth(min_cells) <= room) {
             int64_t best = min_cells;
             for (int64_t lo = min_cells / 256 + 1, hi = (cells - 1) / 256; lo <= hi;) {
                 const int64_t mid = lo + (hi - lo) / 2;
-                if ((int64_t) basalt::core::session_kv_grow_bytes(s, mid * 256) <= room) { best = mid * 256; lo = mid + 1; }
+                if (gpu_growth(mid * 256) <= room) { best = mid * 256; lo = mid + 1; }
                 else hi = mid - 1;
             }
             cells = best;
-            add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
+            add = gpu_growth(cells);
         }
         if (const int others = add > room ? resident_peers_side(sd, s) : 0; others > 0) {
             // Back only what the slot needs now, so one step evicts the least it can.
             if (min_cells > 0 && min_cells < cells) {
                 cells = min_cells;
-                add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
+                add = gpu_growth(cells);
             }
             int who = -1;
             for (int b = 0; b < o.batch; ++b)
@@ -585,8 +612,8 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
     const int64_t read_new = (min_cells > 0 ? min_cells : cells) - had;
     const int peers = sd.idx == 0 && o.batch > 1 ? peers_with_cells(sd, s) : 0;
     for (int shrink_pass = 0;; ++shrink_pass) {
-        add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
-        if (add <= 0) break;
+        add = gpu_growth(cells);
+        if (!add && !total_growth(cells)) break;   // a host-only grow still maps its pages
         const std::string card = !stages.empty() ? " on CUDA" + std::to_string(sd.idx > 0 ? sd.dev : home_dev()) : std::string();   // a split names the card
         auto fail_room = [&] {
             const int64_t left_now = std::max<int64_t>(0, room);
@@ -605,8 +632,8 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
                 e = "elastic KV: " + e;
                 return false;
             }
-            add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
-            if (add <= 0) break;
+            add = gpu_growth(cells);
+            if (!add && !total_growth(cells)) break;
             // telemetry on a paged driver can overestimate usable VRAM: force a shrink from xcache
             if (repro_budget(sd.idx))
                 basalt::log::warn("basalt serve", "reproducible elastic KV: driver refused a planned grow, reclaiming more cache");
@@ -632,7 +659,7 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
         };
         const int64_t floor = admission_floor_slots(cache_floor_slots_side(sd), split_floor, read_new, kReadCells, peers);
         auto leaves_floor = [&](int64_t c) {
-            const int64_t a = (int64_t) basalt::core::session_kv_grow_bytes(s, c);
+            const int64_t a = gpu_growth(c);
             return a <= room && !driver_oom ? true : xc.slots_after_shrink(keep_for(a)) >= floor;
         };
         if (!leaves_floor(cells)) {
@@ -650,7 +677,7 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
                 kv_short = true;
                 const int64_t want = min_cells > 0 && min_cells < cells ? min_cells : cells;
                 e = "elastic KV: " + std::to_string(want) + " cells of KV (+" +
-                    std::to_string((int64_t) basalt::core::session_kv_grow_bytes(s, want) >> 20) +
+                    std::to_string(gpu_growth(want) >> 20) +
                     " MiB) would take the expert cache below the " + std::to_string(floor) +
                     (floor > cache_floor_slots_side(sd) ? " slots a read needs beside the other slots to keep the layer split ("
                                                         : " slots the next prompt chunk needs (") + std::to_string(xc.slots()) + " now, " +
@@ -658,7 +685,7 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
                 return false;
             }
             cells = best;
-            add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
+            add = gpu_growth(cells);
         }
         // whole tail segments: everything from the first one at or past `keep` goes
         int64_t keep = keep_for(add);

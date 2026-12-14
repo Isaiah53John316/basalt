@@ -1,13 +1,14 @@
 // include/basalt/models/qwen4exp/decode/kv_arena.hpp - the elastic KV pools of one QSA layer.
 //
 // Each pool array (K and V codes, their scales) gets an address range sized for the whole context, but only the
-// pages in use are backed by VRAM.  The addresses never move, so the captured graphs and every kernel argument that
+// pages in use are backed by VRAM or pinned RAM.  The addresses never move, so the captured graphs and every kernel argument that
 // points into a pool stay valid; mapping more pages or giving the tail back changes only the backing.  The pools'
 // layout is page-major ([page][kv_head][page_size][...]), so the first `n` pages of every array are a prefix of it.
 #pragma once
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -15,6 +16,17 @@ namespace basalt::core {
 
 /// What a failed map says first when the driver has no VRAM left (the engine then treats the request as short of room, not as an error).
 inline constexpr const char* kKvNoVram = "the driver has no VRAM for the KV pools";
+
+/// One engine's elastic arenas. The serving loop serializes growth and release.
+struct KvBudget {
+    explicit KvBudget(uint64_t bytes) : limit(bytes) {}
+    const uint64_t limit;
+    uint64_t device = 0, host = 0;
+    uint64_t room() const { return limit - device; }
+    uint64_t gpu_charge(uint64_t bytes) const { return std::min(bytes, room()); }
+    uint64_t host_room() const;
+    std::string info() const;
+};
 
 class KvArena {
 public:
@@ -41,6 +53,9 @@ public:
     /// that run ahead of a sequence's end).
     void set_ring(int64_t margin_cells) { ring_ = true; margin_ = std::max<int64_t>(margin_cells, 0); }
     void close();
+    /// Charge any base pages already mapped. Called before serving starts.
+    bool bind_budget(const std::shared_ptr<KvBudget>& budget, std::string& err);
+    uint64_t host_bytes() const { return host_bytes_; }
     bool valid() const { return !arrays_.empty(); }
     /// The ranges are allocated whole (no virtual memory management): `unmap` gives nothing back.
     bool flat() const { return flat_; }
@@ -50,10 +65,10 @@ public:
     int64_t max_cells() const { return pages_ * page_cells_; }
     /// The cells every array has backed now (a whole number of pages).
     int64_t cells() const { return cells_; }
-    /// VRAM backing the arrays now, and what backing the first `cells` cells takes.
+    /// Total backing across tiers now, and what backing the first `cells` cells takes.
     uint64_t mapped_bytes() const;
     uint64_t bytes_for(int64_t cells) const;
-    /// The VRAM `map(cells)` would add (0 when `cells` is covered already).
+    /// The bytes `map(cells)` would add across tiers (0 when already covered).
     uint64_t grow_bytes(int64_t cells) const;
 
     /// Backs at least the first `cells` cells (whole pages, at most the context).  The new bytes are zeroed on the
@@ -67,7 +82,10 @@ public:
     uint64_t unmap_bytes(int64_t cells) const;
 
 private:
-    struct Extent { uint64_t off, bytes; unsigned long long handle; };
+    struct Extent { uint64_t off, bytes; unsigned long long handle; bool host = false; };
+    std::shared_ptr<KvBudget> budget_;
+    uint64_t host_bytes_ = 0;
+    void refund(const Extent& x);
     struct Array {
         uint8_t* base = nullptr;
         uint64_t page_bytes = 0;

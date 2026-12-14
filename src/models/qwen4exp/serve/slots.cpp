@@ -182,7 +182,8 @@ uint64_t Engine::slot_room_wanted(int b, int64_t positions) {
         basalt::core::SessionState& u = stage_state((size_t) k, b);
         if (o.batch > 0 && cells_needed(u, positions) <= basalt::core::session_kv_cells(u)) continue;   // no grow is due (slot_kv_back)
         const int64_t cells = o.batch > 0 ? slot_cells(u, positions) : std::min<int64_t>(std::max<int64_t>(positions + kKvGrowCells, kv_floor), u.max_cells);
-        const int64_t add = std::max<int64_t>(0, (int64_t) basalt::core::session_kv_grow_bytes(u, cells));
+        const uint64_t total = basalt::core::session_kv_grow_bytes(u, cells);
+        const int64_t add = (int64_t) (kv_budget ? kv_budget->gpu_charge(total) : total);
         if (add <= 0) continue;
         const basalt::core::OnDevice on(sd.dev);
         const int64_t room = room_above_reserve(k);
@@ -198,7 +199,13 @@ int64_t Engine::room_above_reserve(int side) const {
 int64_t Engine::slot_kv_bytes(int b) {
     // CUDA0's share only, as upstream: kv_bytes() is read per card, and a stage's KV would land on CUDA0's row
     basalt::core::SessionState& u = slot_state(b);
-    return (int64_t) (basalt::core::session_kv_mapped_bytes(u) + basalt::core::session_kv_bytes_for(u, 0));
+    uint64_t bytes = basalt::core::session_kv_mapped_bytes(u) + basalt::core::session_kv_bytes_for(u, 0);
+    if (kv_budget) {
+        for (int64_t j = 0; j < u.qsa_alloc; ++j)
+            if (auto* a = u.qsa_states[u.qsa_ord0 + j].kv_arena) bytes -= a->host_bytes();
+        for (auto* a : u.kv_extra) bytes -= a->host_bytes();
+    }
+    return (int64_t) bytes;
 }
 
 std::string Engine::kv_line(int b) {

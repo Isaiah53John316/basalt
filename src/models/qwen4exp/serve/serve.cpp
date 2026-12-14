@@ -253,13 +253,18 @@ void Engine::state_kv_ceiling() {
     const int n = std::max(o.batch, 1);
     int64_t floor = 0;
     for (int k = 0; k <= (int) stages.size(); ++k) floor += cache_floor_slots_side(kv_side(k));
-    basalt::core::log_elastic_kv_ceiling(c.cells, n, (int64_t) n * o.max_context, floor, !stages.empty());
+    if (kv_budget)
+        basalt::log::info("basalt serve", "elastic KV: %lld MiB shared GPU cap, overflow to pinned RAM, "
+                          "estimated %lld cells across %d slots with current memory",
+                          (long long) (kv_budget->limit >> 20), (long long) c.cells, n);
+    else basalt::core::log_elastic_kv_ceiling(c.cells, n, (int64_t) n * o.max_context, floor, !stages.empty());
     kv_room_info.clear();
     for (int k = 0; k <= (int) stages.size(); ++k) {
         if (k > 0) kv_room_info += " ";
         const int dev = k == 0 ? 0 : stages[(size_t) k - 1]->dev;
+        const uint64_t grow = (uint64_t) kv_ceiling_side(kv_side(k), c.cells).grow_bytes;
         kv_room_info += basalt::core::kv_room_word(basalt::core::LoadProgress::cuda(dev),
-                                                   (uint64_t) kv_ceiling_side(kv_side(k), c.cells).grow_bytes, c.cells);
+                                                   kv_budget ? kv_budget->gpu_charge(grow) : grow, c.cells);
     }
 }
 
@@ -315,6 +320,25 @@ basalt::model::Result Session::prepare() {
 
 int Engine::serve() {
     const int n = std::max(o.batch, 1);
+    if (o.kv_vram_mib) {
+        kv_budget = std::make_shared<basalt::core::KvBudget>((uint64_t) o.kv_vram_mib << 20);
+        std::string err;
+        auto bind = [&](basalt::core::SessionState& state) {
+            for (int64_t j = 0; j < state.qsa_alloc; ++j) {
+                auto* a = state.qsa_states[state.qsa_ord0 + j].kv_arena;
+                if (a && !a->bind_budget(kv_budget, err)) return false;
+            }
+            for (auto* a : state.kv_extra)
+                if (!a->bind_budget(kv_budget, err)) return false;
+            return true;
+        };
+        for (int b = 0; b < n; ++b) {
+            if (!bind(slot_state(b))) {
+                basalt::log::error("basalt serve", "shared KV setup failed: %s", err.c_str());
+                return 1;
+            }
+        }
+    }
     slot_shared.set_slots(n);
     basalt::model::Started started;
     started.model = std::make_unique<ServedModel>(n_vocab, g.n_embd, g.n_layers);

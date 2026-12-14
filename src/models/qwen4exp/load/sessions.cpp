@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/elastic_kv.hpp"
+#include "basalt/core/vmm.hpp"
 #include "context.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 
@@ -242,6 +243,11 @@ int sessions(Context& context) {
     // With slots a session's base is smaller: the slots' sessions are many, and an idle or short one would hold its
     // whole base out of the expert cache.
     const int64_t kv_floor = elastic_kv_floor(context);
+    if (o.kv_vram_mib && (!kv_floor || multi_gpu || !basalt::core::vmm::host_granularity())) {
+        basalt::log::error("basalt generate", "--kv-vram-mib requires a single GPU with host VMM and elastic KV serving "
+                           "(--kv-resident 0, no --vram-elastic, context above the elastic base)");
+        return 1;
+    }
     basalt::core::qsa_set_kv_elastic(kv_floor);
     struct KvElasticGuard {
         bool active = true;

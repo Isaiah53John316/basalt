@@ -2,6 +2,7 @@
 #pragma once
 
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "../../../program/serve/state.hpp"
 #include "runtime_figures.hpp"
 #include "basalt/model/adapter.hpp"
@@ -423,6 +424,7 @@ private:
     int64_t kv_vram_room(int side, int64_t live_free, int64_t reserve) const;
     int64_t read_kv_vram_room(int side, int64_t reserve) const;
     std::chrono::steady_clock::time_point kv_mapped_at{};   // last session_kv_map timestamp (paged-driver telemetry settles after)
+    std::shared_ptr<basalt::core::KvBudget> kv_budget;
     int64_t kv_ceiling_sent = -1;   // the elastic KV's ceiling the server was last told (INFO elastic_kv_ceiling)
     std::string kv_room_info;       // the elastic KV's ceiling as the start stated it (state_kv_ceiling), for the INFO facts
     /// the last kv_fit, graph_room or df_rings refused for want of room (it waits or is refused), not for an error

@@ -215,15 +215,21 @@ bool release_range(uint8_t* va, uint64_t bytes) {
     return false;
 }
 
-unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
+static unsigned long long map_backing(uint8_t* va, uint64_t bytes, bool* out_of_memory, bool host) {
     if (out_of_memory) *out_of_memory = false;
     const Fns& v = fns();
     if (!v.ok) return 0;
     const int dev = current_device();
-    const CUmemAllocationProp prop = device_prop(dev);
+    CUmemAllocationProp prop = device_prop(dev);
+    if (host) {
+        size_t g = 0;
+        prop = {};
+        if (!host_prop(prop, g) || bytes % g || reinterpret_cast<uintptr_t>(va) % g) return 0;
+    }
     const CUdeviceptr p = reinterpret_cast<CUdeviceptr>(va);
     CUmemGenericAllocationHandle h = 0;
     if (const CUresult r = v.create(&h, (size_t) bytes, &prop, 0); r != CUDA_SUCCESS) {
+        if (host) basalt::log::warn("basalt memory", "host KV allocation failed: %s (%d)", error_name(r), (int) r);
         if (out_of_memory) *out_of_memory = r == CUDA_ERROR_OUT_OF_MEMORY;
         return 0;
     }
@@ -247,6 +253,14 @@ unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
         return 0;
     }
     return (unsigned long long) h;
+}
+
+unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
+    return map_backing(va, bytes, out_of_memory, false);
+}
+
+unsigned long long map_host(uint8_t* va, uint64_t bytes) {
+    return map_backing(va, bytes, nullptr, true);
 }
 
 bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle) {
