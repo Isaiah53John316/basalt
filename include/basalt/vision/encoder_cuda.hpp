@@ -34,6 +34,11 @@ public:
     size_t arena_bytes(int max_tokens) const;
     bool attach(void* arena, size_t bytes, int max_tokens, std::string& err);
     void detach();
+    /// MSI fork, the low-RAM mode: drop the host image now and read the weights again from `range` (the projector's
+    /// file range) for each attach, dropping them after the upload.  Saves the image's host RAM (about 0.86 GiB pinned
+    /// for Qwen4-35B-A3B) for a file read per image request.  False (nothing changed) for the class-token and pooled
+    /// towers, which keep their image.
+    bool set_lazy_source(const core::FileRange& range);
 
     /// As CpuEncoder::encode (a picture's 768-wide rows or a video group's 1536-wide ones); the taps copy to the host
     /// and are for parity runs only.

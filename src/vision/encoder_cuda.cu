@@ -129,6 +129,9 @@ struct CudaEncoder::Impl {
     std::string err;
     // weight image
     uint8_t* image = nullptr;
+    // MSI fork: the weights are read again from the model file for each attach and dropped after it (set_lazy_source)
+    core::FileRange lazy_src;
+    bool lazy = false;
     bool image_pinned = false;
     size_t wbytes = 0;
     size_t o_wpatch = 0, o_wpatch2 = 0, o_bpatch = 0, o_pos = 0, o_postw = 0, o_postb = 0, o_bm0 = 0, o_bm2 = 0, o_wm0 = 0, o_wm2 = 0, o_newline = 0;
@@ -950,9 +953,26 @@ bool CudaEncoder::create(std::string& err) { return impl_->create(err); }
 size_t CudaEncoder::weights_bytes() const { return impl_->wbytes; }
 size_t CudaEncoder::arena_bytes(int max_tokens) const { return impl_->arena_bytes(max_tokens); }
 bool CudaEncoder::attach(void* arena, size_t bytes, int max_tokens, std::string& err) {
-    if (impl_->attach(arena, bytes, max_tokens, err)) return true;
+    if (impl_->lazy && impl_->image == nullptr) {   // MSI fork: read the weights back from the model file for this image
+        Mmproj mp;
+        if (!mp.open(impl_->lazy_src, err) || !impl_->stage(mp, false, err)) {
+            if (err.empty()) err = "the image encoder weights could not be read again";
+            return false;
+        }
+    }
+    const bool ok = impl_->attach(arena, bytes, max_tokens, err);
+    // the upload has finished (attach syncs its stream): the host image is not needed until the next attach
+    if (impl_->lazy) impl_->release_image();
+    if (ok) return true;
     if (err.empty()) err = impl_->err;
     return false;
+}
+bool CudaEncoder::set_lazy_source(const core::FileRange& range) {
+    if (impl_->pool || impl_->cls) return false;   // those towers stream from (or are laid out in) the host image
+    impl_->lazy_src = range;
+    impl_->lazy = true;
+    impl_->release_image();
+    return true;
 }
 void CudaEncoder::detach() { impl_->detach(); }
 size_t CudaEncoder::device_bytes() const { return impl_->arena_size; }
