@@ -417,7 +417,8 @@ public:
         return "auto";
     }
     uint64_t disk_floor{};
-    bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec);
+    bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec,
+                  int64_t stale = kDiskStaleTokens);
     int64_t pp_total{};
     int64_t pp_from{};
     int64_t pp_next_check{};

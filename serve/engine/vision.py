@@ -56,6 +56,10 @@ def _enc_path(path) -> str:
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def _plan_cache_file() -> Path:
+    return Path.home() / ".cache" / "basalt" / "gpu_plan_cache_v1.json"
+
+
 def model_plan(engine_bin: str, path: str, value, words: list[str], mode=None, share=None) -> dict:
     """The engine's choice for the gpu, gpu-mode and gpu-share settings (`basalt --gpu-plan`) for a model with its flags: the
     cards, main first, as "devices" (their CUDA_VISIBLE_DEVICES spelling) and "cards", the "mode" and the "shares", plus the
@@ -64,6 +68,23 @@ def model_plan(engine_bin: str, path: str, value, words: list[str], mode=None, s
     text, mode_text, share_text = gpu_text(value), gpu_text(mode), gpu_text(share)
     cmd = [engine_bin, "--model", path, *words, "--gpu-plan"] + (["--gpu", text] if text else []) + \
         (["--gpu-mode", mode_text] if mode_text else []) + (["--gpu-share", share_text] if share_text else [])
+    use_cache = os.environ.get("BASALT_NO_CLI_CACHE") != "1"
+    cache_key = None
+    if use_cache:
+        try:
+            est = os.stat(engine_bin)
+            mst = os.stat(path)
+            vis_dev = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+            cache_key = json.dumps([os.path.abspath(engine_bin), est.st_mtime_ns, est.st_size,
+                                    os.path.abspath(path), mst.st_mtime_ns, mst.st_size, vis_dev, cmd[1:]])
+            cfile = _plan_cache_file()
+            if cfile.is_file():
+                data = json.loads(cfile.read_text(encoding="utf-8"))
+                cached = data.get(cache_key)
+                if isinstance(cached, dict) and cached and not cached.get("error"):
+                    return dict(cached)
+        except (OSError, ValueError, TypeError):
+            pass
     try:
         run = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
     except (OSError, subprocess.SubprocessError):
@@ -77,6 +98,21 @@ def model_plan(engine_bin: str, path: str, value, words: list[str], mode=None, s
         raise ValueError(plan["error"])
     if run.returncode != 0 or not plan:
         raise ValueError("; ".join(errors) or f"{engine_bin} could not check this model's flags (exit code {run.returncode})")
+    if use_cache and cache_key:
+        try:
+            cfile = _plan_cache_file()
+            cfile.parent.mkdir(parents=True, exist_ok=True)
+            data = json.loads(cfile.read_text(encoding="utf-8")) if cfile.is_file() else {}
+            if not isinstance(data, dict):
+                data = {}
+            if len(data) > 64:
+                data.clear()
+            data[cache_key] = plan
+            tmp = cfile.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            tmp.replace(cfile)
+        except (OSError, ValueError, TypeError):
+            pass
     return plan
 
 

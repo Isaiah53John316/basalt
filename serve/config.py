@@ -36,9 +36,27 @@ MODEL_OPTIONS = frozenset(k for k, e in SERVER_FLAGS.items() if flag_table.facts
 GRAMMAR_DEFAULT = flag_table.facts(SERVER_FLAGS["grammar"])["default"]
 
 
+def _cli_cache_file() -> Path:
+    return Path.home() / ".cache" / "basalt" / "cli_flags_cache_v1.json"
+
+
 def engine_flags_of(engine_bin: str) -> set[str] | None:
     """The long flags the engine binary accepts, as it lists them itself (`--list-flags`, which touches no GPU); None when
     it cannot be run. ValueError for a binary that runs but does not list its flags: it predates the option."""
+    use_cache = os.environ.get("BASALT_NO_CLI_CACHE") != "1"
+    cache_key = None
+    if use_cache:
+        try:
+            st = os.stat(engine_bin)
+            cache_key = f"{os.path.abspath(engine_bin)}|{st.st_mtime_ns}|{st.st_size}"
+            cfile = _cli_cache_file()
+            if cfile.is_file():
+                data = json.loads(cfile.read_text(encoding="utf-8"))
+                cached = data.get(cache_key)
+                if isinstance(cached, list) and cached:
+                    return set(cached)
+        except (OSError, ValueError, TypeError):
+            pass
     try:
         run = subprocess.run([engine_bin, "--list-flags"], capture_output=True, text=True, encoding="utf-8",
                              errors="replace", timeout=30)
@@ -47,6 +65,19 @@ def engine_flags_of(engine_bin: str) -> set[str] | None:
     flags = {w for w in run.stdout.split() if w.startswith("--")}
     if run.returncode != 0 or not flags:
         raise ValueError(f"{engine_bin} does not list its flags (--list-flags): rebuild the engine")
+    if use_cache and cache_key:
+        try:
+            cfile = _cli_cache_file()
+            cfile.parent.mkdir(parents=True, exist_ok=True)
+            data = json.loads(cfile.read_text(encoding="utf-8")) if cfile.is_file() else {}
+            if not isinstance(data, dict):
+                data = {}
+            data[cache_key] = sorted(flags)
+            tmp = cfile.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            tmp.replace(cfile)
+        except (OSError, ValueError, TypeError):
+            pass
     return flags
 
 

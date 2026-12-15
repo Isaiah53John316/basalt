@@ -8,10 +8,11 @@ namespace basalt::program::serve {
 size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
     ckd_finish();   // a turn checkpoint's state may still be on its way to the host
     size_t written = 0;
+    const int64_t stale = at_exit ? 1 : kDiskStaleTokens;
     if (at_exit)
         while (conversations->size() > 0) {
             basalt::core::SavedConversation s = conversations->take(conversations->size() - 1);
-            if (disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec)) continue;
+            if (disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec, stale)) continue;
             disk.flush();   // each alone in the writer's queue, so none is lost to the ones ahead of it
             if (disk.put(std::move(s), disk_queue_cap())) ++written;
         }
@@ -32,7 +33,7 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
             if (!stored && !basalt::program::serve::park_asks_other_route(stored, refused_before)) return;
             if (stored) {
                 // between requests the caller goes on while one was written: only what it will not find to write again
-                if (at_exit || disk_has(ids, imgs, cks, cvec)) ++written;
+                if (at_exit || disk_has(ids, imgs, cks, cvec, stale)) ++written;
                 if (!at_exit)
                     basalt::log::info("basalt serve", "conversation cache: %zu tokens to disk between requests "
                                       "(written from the session in %.0f ms)", ids.size(),
@@ -54,13 +55,13 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
     };
     const int active = active_;
     const bool slot0_cached = o.batch > 0 && !bs.empty() && bs[0].cached;
-    if (live_ok && !live.empty() && !slot0_cached && !disk_has(live, live_imgs, checks, cvec_cached)) {
+    if (live_ok && !live.empty() && !slot0_cached && !disk_has(live, live_imgs, checks, cvec_cached, stale)) {
         set_active(0);
         spill(live, live_imgs, checks, cvec_cached);
     }
     for (int b = 0; b < (int) bs.size() && written < limit; ++b) {
         BSlot& sl = bs[(size_t) b];
-        if (!sl.cached || sl.active || sl.partial || disk_has(sl.ids, sl.imgs, sl.checks, sl.cvec)) continue;
+        if (!sl.cached || sl.active || sl.partial || disk_has(sl.ids, sl.imgs, sl.checks, sl.cvec, stale)) continue;
         set_active(b);
         spill(sl.ids, sl.imgs, sl.checks, sl.cvec);
     }
