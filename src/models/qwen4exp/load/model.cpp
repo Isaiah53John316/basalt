@@ -76,7 +76,7 @@ int model(Context& context) {
             return 2;
         }
         const auto embed_t0 = std::chrono::steady_clock::now();
-        if (!native_embed.load(o.native_shards, g.n_embd, 248320, reads, err)) {
+        if (!native_embed.load(o.native_shards, g.n_embd, 248320, o.resident_budget > 0, reads, err)) {
             return fatal_start_error(err);
         }
         basalt::core::set_native_embed(&native_embed);

@@ -254,7 +254,8 @@ NativeEmbed::~NativeEmbed() {
     else if (dev_) cudaFree(const_cast<void*>(dev_));   // the VRAM fallback below
 }
 
-bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, LoadPlan& reads, std::string& err) {
+bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, bool prefer_vram,
+                       LoadPlan& reads, std::string& err) {
     try {
         const basalt::GgufModel model(shards);
         err = basalt::model::check_architecture(model.meta());
@@ -281,6 +282,26 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
         it.file = reads.file(gguf.path());
         it.off = gguf.data_start() + t->offset;
         it.bytes = bytes_;
+        size_t free_vram = 0;
+        size_t total_vram = 0;
+        const bool vram_info = cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess;
+        constexpr uint64_t kVramHeadroom = (uint64_t) 2500 << 20;
+        if (prefer_vram && vram_info && free_vram >= bytes_ + kVramHeadroom) {
+            void* d = nullptr;
+            if (cudaMalloc(&d, bytes_) == cudaSuccess) {
+                it.dev = d;
+                cudaGetDevice(&it.device);
+                reads.add(it);
+                dev_ = d;
+                type_ = (int) t->type;
+                n_embd_ = n_embd;
+                n_vocab_ = n_vocab;
+                basalt::log::info("basalt", "native embedding: kept %llu MiB in VRAM instead of pinned host RAM",
+                                  (unsigned long long) (bytes_ >> 20));
+                return true;
+            }
+            cudaGetLastError();
+        }
         if (cudaHostAlloc(&host_, bytes_, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
             // Under WSL2 the driver's pinned/mapped host budget (~1 GiB) can be spent by the GPU contexts
             // themselves (three cards). The table is only gathered from, so keep it in the current device's VRAM
