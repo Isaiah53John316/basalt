@@ -29,6 +29,7 @@ public:
     /// [arena, arena + bytes) (at least `arena_bytes(max_tokens)`) and uploads the weights.  `detach` waits for the
     /// stream and forgets the region; the encoder can attach to another region (or this one again) afterwards.
     bool stage(const Mmproj& mp, bool pinned, std::string& err);
+    bool stage_meta(const Mmproj& mp, std::string& err);
     bool create(std::string& err);
     size_t weights_bytes() const;
     size_t arena_bytes(int max_tokens) const;

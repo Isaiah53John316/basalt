@@ -58,6 +58,20 @@ int vision(Context& context) {
         if (!ple_table.open(o.model, err, pio)) {
             return fatal_start_error(err);
         }
+        if (pio.mode == basalt::kernels::PleIo::Direct && pio.cache_rows > 0) {
+            const char* pfile = std::getenv("BASALT_PLE_CACHE_FILE");
+            const char* psw = std::getenv("BASALT_PLE_CACHE");
+            const bool ple_cache_on = psw == nullptr || std::atoi(psw) != 0;
+            std::string cpath = pfile != nullptr ? std::string(pfile)
+                              : (!o.conversation_cache_dir.empty() ? o.conversation_cache_dir + "/ple_row_cache.bin" : std::string());
+            if (ple_cache_on && !cpath.empty()) {
+                const auto pt0 = Clock::now();
+                std::string cerr;
+                if (ple_table.load_cache(cpath, cerr))
+                    basalt::log::info("basalt generate", "PLE row cache restored from %s in %.0f ms",
+                                      cpath.c_str(), std::chrono::duration<double, std::milli>(Clock::now() - pt0).count());
+            }
+        }
         // a token's sixteen rows are one hidden-wide vector: the table's row width is the model's (n_embd / 16)
         if ((int64_t) ple_table.head_dim() * basalt::kernels::PLE_N_HEADS != g.n_embd) {
             basalt::log::error("basalt generate", "%s: the n-gram table's rows are %d wide; the model's hidden size %lld needs %lld",
@@ -153,38 +167,55 @@ int vision(Context& context) {
         const auto t0 = Clock::now();
         std::string verr;
         basalt::vision::Mmproj mp;
+        const char* warm_env = std::getenv("BASALT_VISION_WARM");
+        const bool eager_warm = warm_env != nullptr && std::atoi(warm_env) != 0;
         if (context.srcs->vision.empty()) verr = o.model + " has no vision/mmproj section";
-        if (!verr.empty() || !mp.open(context.srcs->vision, verr) || !vis_enc.stage(mp, true, verr) || !vis_enc.create(verr)) {
+        if (!verr.empty() || !mp.open(context.srcs->vision, verr)) {
             basalt::log::error("basalt generate", "the image encoder: %s", verr.c_str());
             return 1;
         }
-        mp.release();
-        void* tmp = nullptr;
-        const size_t tmp_bytes = vis_enc.arena_bytes(vis_max_tokens);
-        if (cudaMalloc(&tmp, tmp_bytes) != cudaSuccess || !vis_enc.attach(tmp, tmp_bytes, vis_max_tokens, verr)) {
-            basalt::log::error("basalt generate", "the image encoder warm-up: %s", verr.empty() ? "out of device memory" : verr.c_str());
-            return 1;
+        bool lazy = false;
+        if (!eager_warm && vis_enc.stage_meta(mp, verr) && vis_enc.set_lazy_source(context.srcs->vision)) {
+            mp.release();
+            if (!vis_enc.create(verr)) {
+                basalt::log::error("basalt generate", "the image encoder: %s", verr.c_str());
+                return 1;
+            }
+            lazy = true;
+        } else {
+            verr.clear();
+            if (!vis_enc.stage(mp, true, verr) || !vis_enc.create(verr)) {
+                basalt::log::error("basalt generate", "the image encoder: %s", verr.c_str());
+                return 1;
+            }
+            mp.release();
+            void* tmp = nullptr;
+            const size_t tmp_bytes = vis_enc.arena_bytes(vis_max_tokens);
+            if (cudaMalloc(&tmp, tmp_bytes) != cudaSuccess || !vis_enc.attach(tmp, tmp_bytes, vis_max_tokens, verr)) {
+                basalt::log::error("basalt generate", "the image encoder warm-up: %s", verr.empty() ? "out of device memory" : verr.c_str());
+                return 1;
+            }
+            const basalt::vision::Image gray{2048, 2048, std::vector<uint8_t>((size_t) 2048 * 2048 * 3, 128)};
+            const basalt::vision::Geometry geo = vision_geometry();
+            const basalt::vision::Size sz = basalt::vision::fit_size(gray.w, gray.h, geo);
+            std::vector<float> planar, patches, out;
+            basalt::vision::normalize_planar(basalt::vision::to_canvas(gray, sz), planar);
+            basalt::vision::patchify(planar, sz, geo, patches);
+            const bool warm = vis_enc.encode(patches, sz, out);
+            vis_enc.detach();
+            cudaFree(tmp);
+            if (!warm) {
+                basalt::log::error("basalt generate", "the image encoder warm-up failed: %s", vis_enc.last_error().c_str());
+                return 1;
+            }
+            lazy = vis_enc.set_lazy_source(context.srcs->vision);
         }
-        const basalt::vision::Image gray{2048, 2048, std::vector<uint8_t>((size_t) 2048 * 2048 * 3, 128)};
-        const basalt::vision::Geometry geo = vision_geometry();
-        const basalt::vision::Size sz = basalt::vision::fit_size(gray.w, gray.h, geo);
-        std::vector<float> planar, patches, out;
-        basalt::vision::normalize_planar(basalt::vision::to_canvas(gray, sz), planar);
-        basalt::vision::patchify(planar, sz, geo, patches);
-        const bool warm = vis_enc.encode(patches, sz, out);
-        vis_enc.detach();
-        cudaFree(tmp);
-        if (!warm) {
-            basalt::log::error("basalt generate", "the image encoder warm-up failed: %s", vis_enc.last_error().c_str());
-            return 1;
-        }
-        // MSI fork: the weights are read from the model file per image request instead of held in pinned RAM
-        const bool lazy = vis_enc.set_lazy_source(context.srcs->vision);
+        const size_t max_arena = vis_enc.arena_bytes(vis_max_tokens);
         basalt::log::info("basalt serve", "image encoder staged: %.0f MiB of weights %s, an image borrows up "
                              "to %.2f GiB of expert-cache slots while it is read (%.1f s)",
                      (double) vis_enc.weights_bytes() / 1048576.0,
                      lazy ? "read from the model file per image (no RAM held)" : "in pinned memory",
-                     (double) tmp_bytes / 1073741824.0,
+                     (double) max_arena / 1073741824.0,
                      std::chrono::duration<double>(Clock::now() - t0).count());
     }
 

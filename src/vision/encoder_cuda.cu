@@ -257,7 +257,7 @@ struct CudaEncoder::Impl {
         return true;
     }
 
-    bool stage(const Mmproj& m, bool pinned, std::string& e) {
+    bool stage(const Mmproj& m, bool pinned, std::string& e, bool meta_only = false) {
         const Hparams& h = m.hp();
         cls = m.find("v.class_embd") != nullptr;
         pool = m.find("mm.input_projection.weight") != nullptr;
@@ -279,8 +279,8 @@ struct CudaEncoder::Impl {
             e = "unexpected projector hyper-parameters";
             return false;
         }
-        if (cls) return stage_cls(m, pinned, e);
-        if (pool) return stage_pool(m, pinned, e);
+        if (cls) return meta_only ? false : stage_cls(m, pinned, e);
+        if (pool) return meta_only ? false : stage_pool(m, pinned, e);
         hy4 = m.projector() == "hy_v4_flash";
         if (hy4) {
             const TensorRef* pt = m.find("v.position_embd.weight");
@@ -948,7 +948,8 @@ bool CudaEncoder::encode_padded(const Image& img, std::vector<float>& out, const
     return impl_->run_cls(img, out, tap);
 }
 
-bool CudaEncoder::stage(const Mmproj& mp, bool pinned, std::string& err) { return impl_->stage(mp, pinned, err); }
+bool CudaEncoder::stage(const Mmproj& mp, bool pinned, std::string& err) { return impl_->stage(mp, pinned, err, false); }
+bool CudaEncoder::stage_meta(const Mmproj& mp, std::string& err) { return impl_->stage(mp, false, err, true); }
 bool CudaEncoder::create(std::string& err) { return impl_->create(err); }
 size_t CudaEncoder::weights_bytes() const { return impl_->wbytes; }
 size_t CudaEncoder::arena_bytes(int max_tokens) const { return impl_->arena_bytes(max_tokens); }
