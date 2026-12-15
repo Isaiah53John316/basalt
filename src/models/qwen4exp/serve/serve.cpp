@@ -9,6 +9,8 @@
 #include "../../../program/serve/session_engine.hpp"
 #include "session.hpp"
 
+#include <cstdlib>
+
 namespace basalt::models::qwen4exp::serve {
 
 namespace {
@@ -239,10 +241,21 @@ void Engine::warm_prompt_path(Session& s) {
         std::string ke;
         return kv_release(slot_state(0), cells0, ke) && ok;   // the slot's cells back to what the start gave it
     };
+    // (msi fork) The warm passes are capped at a 4096-token chunk (BASALT_WARM_CHUNK overrides; 0 = the full chunk, as
+    // upstream).  A full 32K chunk lends ~7 GiB of expert slots that must then be refilled from the file before the start
+    // is ready (~15 s on every gate load at full residency); 4096 warms the same kernels, usually in the card's own
+    // memory, and the first long prompt lays out its bigger chunk itself.
+    int64_t warm_chunk = o.prefill_chunk;
+    {
+        const char* v = std::getenv("BASALT_WARM_CHUNK");
+        const int64_t cap_tokens = v != nullptr ? std::atoll(v) : 4096;
+        if (cap_tokens > 0) warm_chunk = std::min<int64_t>(warm_chunk, std::max<int64_t>(cap_tokens, 512));
+    }
     const int64_t cap = o.max_context - 2;   // (the slot's cells end there)
-    // Keep explicit and ordinary auto chunks warm at their own shapes. Only cap oversized auto warmups before READY.
-    constexpr int64_t kWarmChunk = 16384;
-    const int64_t chunk = o.prefill_auto ? std::min<int64_t>(o.prefill_chunk, kWarmChunk) : o.prefill_chunk;
+    // upstream's own rule keeps ordinary auto warmups at 16384; the msi cap above (default 4096) bounds both the
+    // explicit and the auto shapes - it is lower by default, and BASALT_WARM_CHUNK can raise it back
+    int64_t chunk = warm_chunk;
+    if (o.prefill_auto) chunk = std::min<int64_t>(chunk, 16384);
     const int64_t n1 = std::min<int64_t>(chunk + 1, cap), n2 = std::min<int64_t>(chunk / 2 + 257, cap);
     const bool a = pass(n1);
     const bool b = pass(n2);
