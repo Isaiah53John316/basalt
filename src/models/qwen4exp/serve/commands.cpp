@@ -242,6 +242,24 @@ void Engine::at_exit() {
     (void) xq_drain();
     for (int st = 0; st < std::max(n_stages, 1); ++st)
         for (const std::string& r : stage_ver(st).route_report()) basalt::log::info("basalt serve", "%s", r.c_str());
+    if (const std::string pr = ple_table.io_report(); !pr.empty())
+        basalt::log::info("basalt serve", "%s", pr.c_str());
+    {
+        const char* pfile = std::getenv("BASALT_PLE_CACHE_FILE");
+        const char* psw = std::getenv("BASALT_PLE_CACHE");
+        const bool ple_cache_on = psw == nullptr || std::atoi(psw) != 0;
+        std::string cpath = pfile != nullptr ? std::string(pfile)
+                          : (!o.conversation_cache_dir.empty() ? o.conversation_cache_dir + "/ple_row_cache.bin" : std::string());
+        if (ple_cache_on && !cpath.empty() && ple_table.cache_rows() > 0) {
+            const auto pt0 = Clock::now();
+            std::string cerr;
+            if (ple_table.save_cache(cpath, cerr))
+                basalt::log::info("basalt serve", "PLE row cache saved to %s in %.0f ms",
+                                  cpath.c_str(), std::chrono::duration<double, std::milli>(Clock::now() - pt0).count());
+            else if (!cerr.empty())
+                basalt::log::warn("basalt serve", "PLE row cache not saved: %s", cerr.c_str());
+        }
+    }
     save_profile("exit");   // QUIT, or the server closed stdin
 }
 

@@ -682,6 +682,18 @@ uint64_t PleTable::cache_rows() const {
     return impl_->mode == PleIo::Direct && impl_->reader.is_open() ? impl_->reader.cache_capacity() : 0;
 }
 
+void PleTable::set_cache_insert(bool enabled) {
+    if (impl_->mode == PleIo::Direct && impl_->reader.is_open()) impl_->reader.set_cache_insert(enabled);
+}
+
+bool PleTable::save_cache(const std::string& path, std::string& err) {
+    return impl_->mode == PleIo::Direct && impl_->reader.is_open() ? impl_->reader.save_cache(path, err) : true;
+}
+
+bool PleTable::load_cache(const std::string& path, std::string& err) {
+    return impl_->mode == PleIo::Direct && impl_->reader.is_open() ? impl_->reader.load_cache(path, err) : false;
+}
+
 bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     if (impl_->mode != PleIo::Direct) {

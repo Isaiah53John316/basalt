@@ -10,9 +10,11 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -215,6 +217,7 @@ struct PleReader::Impl {
     std::unordered_map<uint32_t, TicketState> tickets;
     uint32_t next_ticket = 1;
     RowCache cache;
+    bool cache_insert_on = true;
     ReaderStats stats;
     size_t ring_pos = 0;
     double delay_us = 0;
@@ -225,6 +228,7 @@ struct PleReader::Impl {
     double last_issue_us = 0;             // the last `issue`
     double last_read_us = 0;              // the last read that went out, rows or keep-alive
     uint64_t rng = 0x9E3779B97F4A7C15ull;
+    uint64_t header_hash = 0;   // FNV-1a of the model file's first 64 KiB: the cache file's pack fingerprint
 
     bool stop = false;
     std::mutex mu;
@@ -405,7 +409,7 @@ struct PleReader::Impl {
         for (size_t ui = 0; ui < j.uses.size(); ++ui) {
             const Use& u = j.uses[ui];
             std::memcpy(u.dst, buf + u.in_page, u.bytes);
-            if (u.bytes == row_bytes) cache.insert(u.row, buf + u.in_page);
+            if (u.bytes == row_bytes && cache_insert_on) cache.insert(u.row, buf + u.in_page);
         }
         auto it = tickets.find(j.ticket);
         if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
@@ -538,6 +542,15 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
         return false;
     }
     impl_->table_offset = table_offset;
+    impl_->header_hash = 0;
+    if (std::FILE* hf = std::fopen(path.c_str(), "rb")) {
+        std::vector<uint8_t> hbuf(65536);
+        const size_t hn = std::fread(hbuf.data(), 1, hbuf.size(), hf);
+        std::fclose(hf);
+        uint64_t hh = 0xCBF29CE484222325ULL;
+        for (size_t i = 0; i < hn; ++i) { hh ^= hbuf[i]; hh *= 0x100000001B3ULL; }
+        impl_->header_hash = hh;
+    }
     impl_->n_rows = n_rows;
     impl_->max_inflight = max_inflight;
     impl_->slab = (uint8_t*) DirectFile::alloc_aligned((size_t) max_inflight * PAGE);
@@ -833,7 +846,8 @@ bool PleReader::collect(Ticket t, std::string& err) {
         m.tickets.erase(it);
         return false;
     }
-    for (const auto& [row, dst] : it->second.split) m.cache.insert(row, dst);
+    if (m.cache_insert_on)
+        for (const auto& [row, dst] : it->second.split) m.cache.insert(row, dst);
     m.stats.wait_us += now_us() - start;
     m.tickets.erase(it);
     return true;
@@ -882,6 +896,198 @@ uint64_t PleReader::cache_capacity() const { return impl_->cache.sets * WAYS; }
 uint64_t PleReader::cache_size() const {
     std::lock_guard<std::mutex> lock(impl_->mu);
     return impl_->cache.used;
+}
+
+void PleReader::set_cache_insert(bool enabled) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->cache_insert_on = enabled;
+}
+
+namespace {
+constexpr uint64_t kPleCacheMagicV3 = 0x33454C50544C5342ULL;   // "BSLTPLE3" (8-way LRU recency + pack fingerprint)
+
+struct PleCacheFileHeaderV3 {
+    uint64_t magic = kPleCacheMagicV3;
+    uint64_t header_hash = 0;
+    uint64_t model_file_size = 0;
+    uint64_t table_offset = 0;
+    uint64_t n_rows = 0;
+    uint64_t sets = 0;
+    uint32_t ways = WAYS;
+    uint32_t row_bytes = 0;
+    uint64_t entry_count = 0;
+    uint64_t checksum = 0;
+};
+
+struct PleSparseMetaV3 {
+    uint32_t key = 0;
+    uint8_t way = 0;
+    uint8_t pad[3]{};
+};
+
+uint64_t fnv1a_words(uint64_t h, const void* p, size_t n) {
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, b + i, 8);
+        h ^= w;
+        h *= 0x100000001B3ULL;
+    }
+    for (; i < n; ++i) {
+        h ^= b[i];
+        h *= 0x100000001B3ULL;
+    }
+    return h;
+}
+}  // namespace
+
+bool PleReader::save_cache(const std::string& path, std::string& err) {
+    Impl& m = *impl_;
+    PleCacheFileHeaderV3 hdr;
+    std::vector<PleSparseMetaV3> metas;
+    std::vector<uint8_t> rows_blob;
+    uint64_t uniq = 0;
+    {
+        std::lock_guard<std::mutex> lk(m.mu);
+        if (!m.file.is_open() || m.cache.sets == 0 || m.cache.used == 0 || m.cache.width == 0) return true;
+        hdr.header_hash = m.header_hash;
+        hdr.model_file_size = m.file.size();
+        hdr.table_offset = m.table_offset;
+        hdr.n_rows = m.n_rows;
+        hdr.sets = m.cache.sets;
+        hdr.ways = WAYS;
+        hdr.row_bytes = (uint32_t) m.cache.width;
+        uniq = m.rng ^ (uint64_t) now_us();
+        metas.reserve((size_t) m.cache.used);
+        rows_blob.reserve((size_t) m.cache.used * m.cache.width);
+        for (uint64_t s = 0; s < m.cache.sets; ++s) {
+            for (uint32_t w = 0; w < WAYS; ++w) {
+                const RowCache::Entry& e = m.cache.index[(size_t) s * WAYS + w];
+                if (e.row == EMPTY) continue;
+                PleSparseMetaV3 sm;
+                sm.key = e.row;
+                sm.way = (uint8_t) w;
+                metas.push_back(sm);
+                const uint8_t* src = m.cache.address(e.slot);
+                rows_blob.insert(rows_blob.end(), src, src + m.cache.width);
+            }
+        }
+    }
+    if (metas.empty()) return true;
+    hdr.entry_count = metas.size();
+    uint64_t h = 0xCBF29CE484222325ULL;
+    h = fnv1a_words(h, metas.data(), metas.size() * sizeof(PleSparseMetaV3));
+    h = fnv1a_words(h, rows_blob.data(), rows_blob.size());
+    hdr.checksum = h;
+
+    std::error_code ec;
+    const std::filesystem::path dst(path);
+    if (dst.has_parent_path()) std::filesystem::create_directories(dst.parent_path(), ec);
+    const std::string tmp = path + "." + std::to_string(uniq) + ".tmp";
+    std::FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (f == nullptr) { err = "cannot open " + tmp + " for writing"; return false; }
+    const bool ok = std::fwrite(&hdr, sizeof(hdr), 1, f) == 1 &&
+                    std::fwrite(metas.data(), sizeof(PleSparseMetaV3), metas.size(), f) == metas.size() &&
+                    std::fwrite(rows_blob.data(), 1, rows_blob.size(), f) == rows_blob.size() &&
+                    std::fflush(f) == 0;
+    std::fclose(f);
+    if (!ok) {
+        std::filesystem::remove(tmp, ec);
+        err = "failed writing " + tmp;
+        return false;
+    }
+    if (!platform::rename_replace(tmp, path)) {
+        std::filesystem::remove(tmp, ec);
+        err = "failed renaming " + tmp + " to " + path;
+        return false;
+    }
+    return true;
+}
+
+bool PleReader::load_cache(const std::string& path, std::string& err) {
+    Impl& m = *impl_;
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) return false;
+    PleCacheFileHeaderV3 hdr;
+    if (std::fread(&hdr, sizeof(hdr), 1, f) != 1) {
+        std::fclose(f);
+        err = "truncated header";
+        return false;
+    }
+    uint64_t expect_hhash = 0, expect_fsize = 0, expect_off = 0, expect_rows = 0, expect_sets = 0;
+    uint32_t expect_rb = 0;
+    {
+        std::lock_guard<std::mutex> lk(m.mu);
+        if (!m.file.is_open() || m.cache.sets == 0) { std::fclose(f); return false; }
+        expect_hhash = m.header_hash;
+        expect_fsize = m.file.size();
+        expect_off = m.table_offset;
+        expect_rows = m.n_rows;
+        expect_sets = m.cache.sets;
+        expect_rb = (uint32_t) m.cache.width;
+    }
+    const size_t n_ways = (size_t) expect_sets * WAYS;
+    if (hdr.magic != kPleCacheMagicV3 || hdr.header_hash != expect_hhash ||
+        hdr.model_file_size != expect_fsize || hdr.table_offset != expect_off ||
+        hdr.n_rows != expect_rows || hdr.sets != expect_sets || hdr.ways != WAYS ||
+        hdr.row_bytes != expect_rb || hdr.entry_count == 0 || hdr.entry_count > n_ways) {
+        std::fclose(f);
+        err = "cache metadata mismatch";
+        return false;
+    }
+    const size_t count = (size_t) hdr.entry_count;
+    std::vector<PleSparseMetaV3> metas(count);
+    std::vector<uint8_t> rows_blob(count * expect_rb);
+    int tail = EOF;
+    const bool read_ok = std::fread(metas.data(), sizeof(PleSparseMetaV3), metas.size(), f) == metas.size() &&
+                         std::fread(rows_blob.data(), 1, rows_blob.size(), f) == rows_blob.size() &&
+                         (tail = std::fgetc(f)) == EOF;
+    std::fclose(f);
+    if (!read_ok) { err = "truncated or oversized cache payload"; return false; }
+
+    uint64_t h = 0xCBF29CE484222325ULL;
+    h = fnv1a_words(h, metas.data(), metas.size() * sizeof(PleSparseMetaV3));
+    h = fnv1a_words(h, rows_blob.data(), rows_blob.size());
+    if (h != hdr.checksum) { err = "cache checksum mismatch"; return false; }
+
+    RowCache fresh;
+    try {
+        fresh.init(expect_sets * WAYS, expect_rb);
+    } catch (const std::bad_alloc&) {
+        err = "cannot allocate row cache index";
+        return false;
+    }
+    std::vector<size_t> by_way[WAYS];
+    std::vector<uint8_t> way_seen(n_ways, 0);
+    for (size_t i = 0; i < count; ++i) {
+        const PleSparseMetaV3& sm = metas[i];
+        if (sm.key == EMPTY || sm.key >= expect_rows || sm.way >= WAYS) {
+            err = "invalid sparse row entry";
+            return false;
+        }
+        const uint64_t x = (uint64_t) sm.key * 0x9E3779B97F4A7C15ull;
+        const size_t s = (x ^ (x >> 29)) % expect_sets;
+        const size_t idx = s * WAYS + sm.way;
+        if (way_seen[idx]) { err = "duplicate slot in sparse cache"; return false; }
+        way_seen[idx] = 1;
+        by_way[sm.way].push_back(i);
+    }
+    for (int w = (int) WAYS - 1; w >= 0; --w) {
+        for (const size_t i : by_way[w]) {
+            if (fresh.touch(metas[i].key, rows_blob.data() + i * expect_rb) == nullptr) {
+                err = "row cache allocation failed during load";
+                return false;
+            }
+        }
+    }
+    if (fresh.used != count) { err = "duplicate key in sparse cache"; return false; }
+    {
+        std::lock_guard<std::mutex> lk(m.mu);
+        if (m.cache.sets != expect_sets || m.cache.width != expect_rb) return false;
+        m.cache = std::move(fresh);
+    }
+    return true;
 }
 
 }  // namespace basalt::ngram

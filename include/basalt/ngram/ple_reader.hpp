@@ -104,6 +104,9 @@ public:
     void reset_stats();
     uint64_t cache_capacity() const;
     uint64_t cache_size() const;
+    void set_cache_insert(bool enabled);
+    bool save_cache(const std::string& path, std::string& err);
+    bool load_cache(const std::string& path, std::string& err);
 
 private:
     struct Impl;

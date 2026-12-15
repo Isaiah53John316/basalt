@@ -217,6 +217,9 @@ public:
     bool warm_rows(const uint32_t* rows, size_t n_tokens, std::string& err);
     /// Capacity of the row cache in rows (0 when there is none).
     uint64_t cache_rows() const;
+    void set_cache_insert(bool enabled);
+    bool save_cache(const std::string& path, std::string& err);
+    bool load_cache(const std::string& path, std::string& err);
 
     /// Fault injection (Direct mode): every row read completes no earlier than `us` after issue.
     void set_injected_delay_us(double us);
