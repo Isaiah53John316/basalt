@@ -14,6 +14,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -440,16 +441,23 @@ struct Loader::Impl {
     }
 
     bool open(const LoadPlan::File& file, FileHandle*& out, std::string& err) {
+        // msi fork: the pack is already mapped when the cards' share is read, and NTFS completes the unbuffered reads
+        // of a mapped file one at a time (see platform/direct_file.cpp), so the workers took turns at queue depth 1.
+        // Cached reads run side by side (11 GiB in 6 s instead of 17-21 s here). BASALT_LOAD_CACHED=0 reads unbuffered.
+        static const bool cached = [] {
+            const char* v = std::getenv("BASALT_LOAD_CACHED");
+            return v == nullptr || std::strcmp(v, "0") != 0;
+        }();
         const std::string key = file.fd >= 0 ? "fd:" + std::to_string(file.fd) : file.path;
         auto it = files.find(key);
         if (it == files.end()) {
             FileHandle f;
             if (file.fd >= 0) {
-                f.direct = platform::open_unbuffered(file.fd);
+                f.direct = cached ? -1 : platform::open_unbuffered(file.fd);
                 f.buffered = file.fd;
                 f.owns_buffered = false;
             } else {
-                f.direct = platform::open_unbuffered(file.path);
+                f.direct = cached ? -1 : platform::open_unbuffered(file.path);
                 f.buffered = platform::open_fd_utf8(file.path);
             }
             if (f.direct < 0 && f.buffered < 0) {
@@ -464,7 +472,18 @@ struct Loader::Impl {
     }
 };
 
-Loader::Loader(int threads) : impl_(new Impl(threads)) {}
+namespace {
+// BASALT_LOAD_THREADS (1-64) overrides the reader count, a measuring knob: 8, 16 and 24 readers loaded in the same
+// time while the reads still took turns (see Impl::open).
+int load_threads(int asked) {
+    const char* v = std::getenv("BASALT_LOAD_THREADS");
+    if (v == nullptr) return asked;
+    const int n = std::atoi(v);
+    return n >= 1 && n <= 64 ? n : asked;
+}
+}  // namespace
+
+Loader::Loader(int threads) : impl_(new Impl(load_threads(threads))) {}
 
 bool Loader::prepare(const std::vector<int>& devices, std::string& err) {
     int prev = 0;
@@ -585,8 +604,20 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     int main_card = 0;
     if (cudaGetDevice(&main_card) != cudaSuccess) main_card = 0;
     const auto card_rank = [&](int d) { return d == main_card ? -1 : d; };
+    // within a card, in file order: a cache fill queues its experts hottest first, which is all over the file, and
+    // ascending offsets are the kinder order for the drive and the file cache's read-ahead (each item has its own
+    // destination, so the order changes nothing that lands).  BASALT_LOAD_ORDER=plan keeps the plan's order.
+    static const bool file_order = [] {
+        const char* v = std::getenv("BASALT_LOAD_ORDER");
+        return v == nullptr || std::strcmp(v, "plan") != 0;
+    }();
     std::stable_sort(rounds[0].begin(), rounds[0].end(), [&](const Task& a, const Task& b) {
-        return card_rank(items[a.item].device) < card_rank(items[b.item].device);
+        const LoadItem& x = items[a.item];
+        const LoadItem& y = items[b.item];
+        if (card_rank(x.device) != card_rank(y.device)) return card_rank(x.device) < card_rank(y.device);
+        if (!file_order) return false;
+        if (x.file != y.file) return x.file < y.file;
+        return x.off + a.off < y.off + b.off;
     });
     const size_t device_tasks = rounds[0].size();
     rounds[0].insert(rounds[0].end(), host_reads.begin(), host_reads.end());
@@ -700,6 +731,9 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         failed.store(true);
     };
 
+    // BASALT_LOAD_PROFILE=1: where the workers' time goes (event waits, file reads, copy issue), summed per round
+    static const bool prof_on = std::getenv("BASALT_LOAD_PROFILE") != nullptr;
+    std::atomic<uint64_t> prof_ns[4] = {0, 0, 0, 0};
     auto work = [&](int wi, const std::vector<Task>& tasks, std::atomic<size_t>& next) {
         Worker& w = *m.workers[(size_t) wi];
         std::map<int, DevState*> devs;   // the devices this round's copies of this worker went to
@@ -721,7 +755,9 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
             const int s = turn;
             turn ^= 1;
             if (pending[s]) {
+                const auto p0 = prof_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 (void) cudaEventSynchronize(devs[pending_dev[s]]->ev[s]);
+                if (prof_on) prof_ns[0] += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - p0).count();
                 pending[s] = false;
             }
             return s;
@@ -765,10 +801,12 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                 if (ds == nullptr) break;
                 const int s = take_slot();
                 const uint8_t* src = it.from != nullptr ? it.from + t.off : nullptr;
+                const auto p1 = prof_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 if (src == nullptr) {
                     src = read_staged(*handles[(size_t) it.file], w.slot[s].raw, pos, t.len, m.buffered_bytes);
                     if (src == nullptr) { fail("short read at file offset " + std::to_string(pos)); break; }
                 }
+                const auto p2 = prof_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 if (it.conv != Conv::Copy) {
                     convert(it.conv, src, t.len, w.slot[s].out);
                     src = w.slot[s].out;
@@ -779,6 +817,12 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                                                             cudaMemcpyHostToDevice, ds->stream);
                 if (e != cudaSuccess) { fail(std::string("copy to device ") + std::to_string(it.device) + ": " + cudaGetErrorString(e)); break; }
                 (void) cudaEventRecord(ds->ev[s], ds->stream);
+                if (prof_on) {
+                    const auto p3 = std::chrono::steady_clock::now();
+                    prof_ns[1] += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(p2 - p1).count();
+                    prof_ns[2] += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(p3 - p2).count();
+                    prof_ns[3] += 1;
+                }
                 pending[s] = true;
                 pending_dev[s] = it.device;
             }
@@ -807,10 +851,19 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         if (tasks.empty() || failed.load()) continue;
         std::atomic<size_t> next{0};
         const int n = (int) std::min<size_t>((size_t) n_workers, tasks.size());
+        for (auto& c : prof_ns) c = 0;
+        const auto r0 = std::chrono::steady_clock::now();
         std::vector<std::thread> pool;
         for (int i = 1; i < n; ++i) pool.emplace_back(work, i, std::cref(tasks), std::ref(next));
         work(0, tasks, next);
         for (auto& t : pool) t.join();
+        if (prof_on)
+            basalt::log::info("basalt loader", "profile: round of %zu tasks, %d workers, %.2f s wall; summed over workers: "
+                              "slot wait %.2f s, file read %.2f s, H2D issue %.2f s (%llu device pieces)",
+                              tasks.size(), n,
+                              std::chrono::duration<double>(std::chrono::steady_clock::now() - r0).count(),
+                              prof_ns[0].load() / 1e9, prof_ns[1].load() / 1e9, prof_ns[2].load() / 1e9,
+                              (unsigned long long) prof_ns[3].load());
     }
     if (any_dev) (void) cudaSetDevice(prev_device);
     if (failed.load()) {
