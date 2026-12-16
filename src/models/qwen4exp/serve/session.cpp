@@ -517,7 +517,7 @@ int Session::own_window(const float* chance, int n) const {
     // rows cost less than another round. The 0.7 on every block drafter is the factor a sweep of 0.5-1.4 on a RTX 5090
     // put at the best conversation and prose rates (+2% and +3.5%) with structured output level.
     constexpr float kBlockKeep = 0.7f;
-    const float threshold = (e_.dm_on ? 0.65f : 1.0f) * ((e_.df_on || e_.dm_on) ? kBlockKeep : 1.0f) * cum.th();
+    const float threshold = (e_.dm_on ? 0.65f : 1.0f) * ((e_.df_on || e_.dm_on) ? kBlockKeep : 1.0f) * cum.th() * draft_row_price();
     while (T < cap && T - 1 < n && basalt::core::draft_keep(cum.table, chance, T - 1, threshold)) ++T;
     return T;
 }

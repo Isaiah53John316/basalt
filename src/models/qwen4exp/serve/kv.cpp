@@ -628,9 +628,30 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
             const int64_t floor = admission_floor_slots(cache_floor_slots_side(sd), split_floor, read_new, kReadCells, peers);
             // Count only whole segments the cache can actually return. Driver OOM means even the
             // reported free bytes are uncertain. Retry the remaining unmapped ranges on the host.
-            const int64_t reclaim = xc.segmented() && !driver_oom
-                ? gran * basalt::program::kv_cache_spare_granules(xc.mapped_bytes(), gran, floor,
-                    [&](int64_t keep) { return xc.slots_after_shrink(keep); }) : 0;
+            const auto reclaimable = [&](int64_t keep_slots) -> int64_t {
+                return xc.segmented() && !driver_oom
+                    ? gran * basalt::program::kv_cache_spare_granules(xc.mapped_bytes(), gran, keep_slots,
+                        [&](int64_t keep) { return xc.slots_after_shrink(keep); }) : 0;
+            };
+            int64_t reclaim = reclaimable(floor);
+            // Single-card auto prefill shares cache space with KV. Protect one
+            // busy read's workspace even during incremental growth between reads.
+            if (peers > 0 && sd.idx == 0 && !multi_gpu && o.prefill_auto && !o.reproducible &&
+                reclaim > 0 && chunk_full > 256 && !pf_parts.empty() && pf_parts[0].first >= 0) {
+                const int64_t target = std::min<int64_t>(chunk_full, 2048);
+                const int64_t desired = lend_floor_slots(pf_parts[0], target, xc);
+                if (desired > floor) {
+                    const int64_t smaller = reclaimable(desired);
+                    const uint64_t space = (uint64_t) (std::max<int64_t>(0, room + smaller) / gran * gran);
+                    const uint64_t gpu = std::min<uint64_t>(space, (uint64_t) add);
+                    if (keep_prompt_workspace(total_growth(cells), gpu, kv_budget->host_room())) {
+                        if (gpu < (uint64_t) add && smaller < reclaim)
+                            basalt::log::info("basalt serve", "shared KV: protecting %lld expert slots for %lld-row prefill",
+                                              (long long) desired, (long long) target);
+                        reclaim = smaller;
+                    }
+                }
+            }
             const int64_t usable = driver_oom ? 0 : std::max<int64_t>(0, room + reclaim);
             fit_limit = std::min(fit_limit, (uint64_t) (usable / gran * gran));
             add = gpu_growth(cells);

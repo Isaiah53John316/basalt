@@ -27,7 +27,12 @@ int main() {
     LiveSettings s;
     auto parse = [&](const std::string& v) { return LiveSettings::parse(v, 16, 12, 6, 262144, s); };
     CHECK(parse(R"({"spec":"auto","pool-workers":"auto","prefill-cpu-share":"auto","max-running":6,"max-context":262144})"));
-    CHECK(!s.spec && !s.workers && s.share < 0);
+    CHECK(!s.spec && !s.workers && s.share < 0 && s.row_price() == 1.0f);
+    const std::string prefix = R"({"spec":"auto","pool-workers":"auto","prefill-cpu-share":"auto","max-running":6,"max-context":262144,"draft-aggressiveness":)";
+    CHECK(parse(prefix + "0}") && s.row_price() == 1.75f);
+    CHECK(parse(prefix + "100}") && s.row_price() == .25f);
+    for (auto v : {"101", "-1", "01", "99.5", "true", "\"auto\"", "5,\"draft-aggressiveness\":8"}) CHECK(!parse(prefix + v + "}"));
+    CHECK(s.aggression == 100);
     CHECK(parse(R"({"spec":1,"pool-workers":8,"prefill-cpu-share":0.25,"max-running":1,"max-context":8192})"));
     CHECK(!parse(R"({"spec":17,"pool-workers":12,"prefill-cpu-share":0,"max-running":6,"max-context":262144})"));
     CHECK(!parse(R"({"spec":8,"pool-workers":13,"prefill-cpu-share":0,"max-running":6,"max-context":262144})"));

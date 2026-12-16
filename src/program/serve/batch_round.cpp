@@ -764,16 +764,23 @@ bool Runtime::batch_round() {
         if (use_draft_cost(slot_session(slots_in[0])) && total_act > 1) {
             // the draft rows the windows' cost model prices best, taken in order of their chance
             const int most = std::max(1, slot_session(slots_in[0]).max_window());
+            const float price = slot_session(slots_in[0]).draft_row_price();
             std::vector<std::vector<double>> joint(slots_in.size());
             for (int i = 0; i < n_local; ++i) {
                 const BSlot& sl = bs[(size_t) slots_in[(size_t) i]];
                 auto& model = slot_session(slots_in[(size_t) i]);
-                const int feasible = feasible_drafts(sl.n_dr, most, model.window_limit(sl.p), slot_context(slots_in[(size_t) i]) - sl.p);
+                int feasible = feasible_drafts(sl.n_dr, most, model.window_limit(sl.p), slot_context(slots_in[(size_t) i]) - sl.p);
+                // A slot can decline rows after the allocation. For tuned windows
+                // reserve those rows for other slots before pricing the round.
+                if (price != 1.0f && feasible > 0) {
+                    const int own = model.own_window(sl.dprob, sl.n_dr);
+                    if (own > 0) feasible = std::min(feasible, own - 1);
+                }
                 joint[(size_t) i].reserve((size_t) feasible);
                 double all = 1.0;
                 for (int k = 0; k < feasible; ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
             }
-            const std::vector<int> share = dcost.shares(joint, most, cap);
+            const std::vector<int> share = draft_costs_[draft_cost_bin(total_act)].shares(joint, most, cap, price);
             per_slot_cap = most;
             for (int i = 0; i < n_local; ++i) {
                 wins[(size_t) i].confident = true;
@@ -1080,6 +1087,7 @@ bool Runtime::batch_round() {
     // the rounds measured more without drafts; the groups take up to batch_cap rows, so a slot reading its prompt's forced
     // rows is not held to a draft share
     const bool measured = slot_session(act[0]).measured_rounds() && !o.reproducible;   // --reproducible: the fixed rules
+    auto& dcost = draft_costs_[draft_cost_bin(n_act)];
     const bool dcost_on = use_draft_cost(slot_session(act[0]));
     if (dcost_on) {
         const std::pair<int, int> ex = slot_session(act[0]).routed_experts();
@@ -1127,8 +1135,17 @@ bool Runtime::batch_round() {
         }
     }
 
-    const std::vector<std::vector<size_t>> groups =
-        bandits ? gpolicy.groups(rows, batch_cap, basalt::kernels::kWindowSegsMax) : batch_groups(rows, batch_cap);
+    auto groups = bandits ? gpolicy.groups(rows, batch_cap, basalt::kernels::kWindowSegsMax) : batch_groups(rows, batch_cap);
+    static const bool local_groups = [] {
+        const char* v = std::getenv("BASALT_EXP_KV_LOCALITY");
+        return v && v[0] == '1' && !v[1];
+    }();
+    if (local_groups && groups.size() > 1 && !any_reading && !bandits && !o.reproducible && !all_act_pipe_ok()) {
+        std::vector<int64_t> history;
+        history.reserve(n_act);
+        for (int i = 0; i < n_act; ++i) history.push_back(bs[(size_t) act[i]].p);
+        group_local(groups, rows, history);
+    }
     // each group's rows down to a count whose graphs the model captured ahead: the longest decoding windows give up their
     // last draft rows first (a slot keeps its row; a slot reading its prompt is not trimmed)
     for (const std::vector<size_t>& group : groups) {
@@ -1156,7 +1173,15 @@ bool Runtime::batch_round() {
         basalt::log::info("basalt batch", "round groups: %s; tokens a ms by slot class with drafts and without:%s",
                           gpolicy.describe().c_str(), spolicy.describe().c_str());
     if (dcost_on && n_act > 1 && ++dc_rounds_ % 256 == 0)
-        basalt::log::info("basalt batch", "draft cost: %s", dcost.describe().c_str());
+        basalt::log::info("basalt batch", "draft cost: active=%d %s", n_act, dcost.describe().c_str());
+    // Count actual candidates handed to the scheduler, not anchors, prompt
+    // rows, suffix substitutions or grammar extensions. Ignore split pipelines.
+    const bool count_drafts = dcost_on && n_act > 1 && !any_reading && slot_session(act[0]).full_draft_windows();
+    if (count_drafts) {
+        const float price = slot_session(act[0]).draft_row_price();
+        if (dc_counts_.price != price) dc_counts_ = {};
+        dc_counts_.price = price;
+    }
     int round_tokens = 0;
     double round_win_ms = 0.0, round_draft_ms = 0.0;
     int round_win_rows = 0;
@@ -1224,7 +1249,12 @@ bool Runtime::batch_round() {
             wins[i].tw0 = tw0;
             wins[i].tw1 = tw1;
             wins[i].solo = group.size() == 1;
+            const int proposed = count_drafts ? bs[(size_t) act[i]].n_dr : 0;   // cleared by slot_window_accept
             if (!slot_window_accept(act[i], wins[i])) return false;
+            if (count_drafts) {
+                const int verified = std::min(wins[i].n_neural, wins[i].T - 1);
+                dc_counts_.observe(proposed, verified, wins[i].a);
+            }
             kept.push_back(wins[i].kept);
             if (!wins[i].reading) round_tokens += wins[i].kept;
             // bound drafted tokens to what a slot's share of the batch window can verify next round; a confident round's
@@ -1268,6 +1298,14 @@ bool Runtime::batch_round() {
     // (a round that reads prompt rows is not the steady state the group means follow: they stay out of them)
     if (bandits && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
+    if (count_drafts && ++dc_counts_.rounds == 128) {
+        const auto& c = dc_counts_;
+        basalt::log::info("basalt batch", "draft funnel: rounds=%d slot_windows=%d candidates=%d verified=%d accepted=%d row_price=%.3f "
+                          "width=%d available_full=%d tested_full=%d accepted_full=%d",
+                          c.rounds, c.slots, c.candidates, c.verified, c.accepted, c.price,
+                          c.width, c.available_full, c.tested_full, c.accepted_full);
+        dc_counts_ = {};
+    }
     if (bandits) spolicy.observe(round_tokens, round_ms);
     if (dcost_on && n_act > 1 && round_draft_ms > 0.0) dcost.observe_draft(round_draft_ms);
     return true;

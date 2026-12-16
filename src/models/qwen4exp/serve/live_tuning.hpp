@@ -14,6 +14,8 @@
 namespace basalt::models::qwen4exp::serve {
 struct LiveSettings {
     int spec = 0, workers = 0;   // zero means auto (numeric zero is invalid)
+    int aggression = 50;  // 0..100, old snapshots retain the original price
+    float row_price() const { return 1.0f + (50 - aggression) * 0.015f; }
     double share = -1;           // negative means auto
     static bool parse(std::string_view text, int max_spec, int pool, int slots, int64_t ctx, LiveSettings& out) {
         if (text.substr(0, 3) == "\xef\xbb\xbf") text.remove_prefix(3);
@@ -25,12 +27,12 @@ struct LiveSettings {
             std::string name;
             if (!q.str(name) || !q.eat(':')) return false;
             const int key = name == "spec" ? 1 : name == "pool-workers" ? 2 : name == "prefill-cpu-share" ? 4 :
-                            name == "max-running" ? 8 : name == "max-context" ? 16 : 0;
+                            name == "max-running" ? 8 : name == "max-context" ? 16 : name == "draft-aggressiveness" ? 32 : 0;
             if (!key || (key & seen)) return false;
             seen |= key;
             q.ws();
             // Python controls admission. Validate the whole snapshot on both sides before committing.
-            if (key >= 8) {
+            if (key == 8 || key == 16) {
                 int64_t v = 0;
                 const char* p = text.data() + q.i;
                 auto r = std::from_chars(p, text.data() + text.size(), v);
@@ -38,11 +40,15 @@ struct LiveSettings {
                 q.i += (size_t) (r.ptr - p);
                 continue;
             }
-            if (text.substr(q.i, 6) == "\"auto\"") { q.i += 6; continue; }
+            if (key != 32 && text.substr(q.i, 6) == "\"auto\"") { q.i += 6; continue; }
             const char* p = text.data() + q.i;
             const char* end = text.data() + text.size();
             if (p == end || *p < '0' || *p > '9' || (*p == '0' && p + 1 != end && p[1] >= '0' && p[1] <= '9')) return false;
-            if (key == 4) {
+            if (key == 32) {
+                auto r = std::from_chars(p, end, tmp.aggression);
+                if (r.ec != std::errc{} || tmp.aggression < 0 || tmp.aggression > 100) return false;
+                q.i += (size_t) (r.ptr - p);
+            } else if (key == 4) {
                 auto r = std::from_chars(p, end, tmp.share);
                 if (r.ec != std::errc{} || !(tmp.share >= 0 && tmp.share <= 1) || r.ptr[-1] == '.') return false;
                 q.i += (size_t) (r.ptr - p);
@@ -53,7 +59,7 @@ struct LiveSettings {
                 q.i += (size_t) (r.ptr - p);
             }
         } while (q.eat(','));
-        if (seen != 31 || !q.eat('}')) return false;
+        if ((seen & 31) != 31 || !q.eat('}')) return false;
         q.ws();
         if (q.i != text.size()) return false;
         out = tmp;

@@ -505,7 +505,8 @@ public:
     GroupPolicy gpolicy{};   ///< how a round's windows are cut into groups, from the windows' measured cost
     SpecPolicy spolicy{};    ///< whether a round's slots draft, from the rounds' measured tokens a ms
     int64_t dc_rounds_ = 0;
-    DraftCost dcost{};       ///< a round's draft rows priced from the windows' calibrated cost model
+    DraftCounts dc_counts_;
+    DraftCost draft_costs_[3]{};       ///< a round's draft rows priced from the windows' calibrated cost model
     std::vector<basalt::kernels::SamplerParams> slot_sampling{};
     void slot_window_begin(int b, SlotWin& w, int limit);
     bool slot_window_finish(int b, SlotWin& w);

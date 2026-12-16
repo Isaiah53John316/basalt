@@ -252,6 +252,14 @@ bool sound(const std::vector<int>& rows, const Groups& g, int cap) {
 }  // namespace
 
 int run_batch_plan_test() {
+    {
+        Groups g{{0, 1}, {2, 3}, {4, 5}};
+        const std::vector<int64_t> h{100, 300000, 300001, 101, 10, 300002};
+        basalt::program::serve::group_local(g, {2, 1, 2, 2, 1, 1}, h);
+        check(g == Groups{{0, 1}, {2, 3}, {4, 5}}, "locality protects unequal widths and leaves odd group alone");
+        basalt::program::serve::group_local(g, {2, 1, 2, 1, 1, 1}, h);
+        check(g == Groups{{0, 3}, {2, 1}, {4, 5}}, "locality preserves leaders and bounds movement");
+    }
     prompt_windows();
     prompt_yield();
     using basalt::program::serve::batch_groups;
@@ -507,6 +515,20 @@ int run_batch_plan_test() {
     }
 
     {   // DraftCost: MoE unique-expert cost model prunes low-confidence drafts down to 1 row/slot without a floor
+        using basalt::program::serve::draft_cost_bin;
+        check(draft_cost_bin(2) == 0 && draft_cost_bin(3) == 1 && draft_cost_bin(4) == 1 &&
+              draft_cost_bin(5) == 2 && draft_cost_bin(64) == 2, "DraftCost: occupancy buckets");
+        basalt::program::serve::DraftCounts counts;
+        counts.observe(0, 0, 0);
+        counts.observe(2, 2, 2);
+        counts.observe(7, 4, 4);
+        counts.observe(7, 7, 6);
+        counts.observe(7, 7, 7);
+        counts.observe(7, 0, 3);  // replaced by lookup
+        counts.observe(1, 1, 1);
+        check(counts.width == 7 && counts.available_full == 4 && counts.tested_full == 2 && counts.accepted_full == 1 &&
+              counts.slots == 7 && counts.candidates == 31 && counts.verified == 21 && counts.accepted == 20,
+              "DraftCounts: full-block matches exclude trimmed, replaced and short proposals");
         using basalt::program::serve::feasible_drafts;
         check(feasible_drafts(7, 8, 0, 100) == 7 && feasible_drafts(7, 8, 3, 100) == 2 &&
               feasible_drafts(7, 8, 3, 1) == 0 && feasible_drafts(7, 8, 8, 3) == 2 &&
@@ -550,6 +572,20 @@ int run_batch_plan_test() {
         // All-junk slots take 0 draft rows (no kSpecMin floor)
         const Joint junk = {{0.05, 0.02, 0.01}, {0.04, 0.01, 0.005}, {0.03, 0.01, 0.005}, {0.02, 0.01, 0.002}};
         check(dc.shares(junk, 6, 64) == Rows({1, 1, 1, 1}), "DraftCost: all low-confidence slots prune to 1 row each");
+        // An optional row cannot displace an anchor. Reducing marginal price
+        // should never reduce the chosen width for the same fit and proposals.
+        const Joint mid = {{.83,.72,.51,.42,.25,.18,.08},{.65,.50,.30,.20,.15,.07,.03}};
+        int prev = 0, first = 0;
+        for (int level = 0; level <= 100; ++level) {
+            const Rows w = dc.shares(mid, 8, 13, 1.0 + (50 - level) * .015);
+            const int count = w[0] + w[1];
+            check(count >= prev && count <= 13 && w[0] >= 1 && w[1] >= 1 && w[0] <= 8 && w[1] <= 8,
+                  "DraftCost: monotone window within capacity");
+            if (!level) first = count;
+            if (level == 50) check(w == dc.shares(mid, 8, 13), "DraftCost: neutral price");
+            prev = count;
+        }
+        check(prev > first, "DraftCost: lower price admits longer viable prefixes");
         // Dense model (0 experts): uniq(R) == 0, NNLS converges without NaN or div-by-zero
         basalt::program::serve::DraftCost dense;
         dense.set_experts(0, 0);

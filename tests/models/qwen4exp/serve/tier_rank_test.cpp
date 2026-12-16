@@ -1,6 +1,7 @@
 #include "models/qwen4exp/serve/tier_rank.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -231,6 +232,11 @@ int main() {
         using basalt::models::qwen4exp::serve::cost_weighted_heat;
         cost_weighted_heat(heat, std::vector<double>{0, 100}, weighted);
         if (weighted != heat) return 1;
+        const std::vector<float> partial{10, 10, 10, 10, 10, 10};
+        cost_weighted_heat(partial, std::vector<double>{1, 0, 100}, weighted);
+        if (weighted != std::vector<float>{8.5f, 8.5f, 10, 10, 11.5f, 11.5f}) return 1;
+        cost_weighted_heat(partial, std::vector<double>{0, std::numeric_limits<double>::infinity(), 1}, weighted);
+        if (weighted != partial) return 1;
         cost_weighted_heat(heat, std::vector<double>{1, 100}, weighted);
         if (weighted != std::vector<float>{0, 1, 8.5f, 0, 1, 11.5f}) return 1;
     }

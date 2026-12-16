@@ -50,10 +50,10 @@ void Engine::tune_boundary(bool decode, int running) {
                 live.enabled = true;
                 live.bad = false;
                 live.previous = text;
-                basalt::log::info("basalt live", "spec=%s (ceiling %d) pool-workers=%s (ceiling %d) prefill-cpu-share=%s",
+                basalt::log::info("basalt live", "spec=%s (ceiling %d) pool-workers=%s (ceiling %d) prefill-cpu-share=%s draft-aggressiveness=%d",
                     next.spec ? std::to_string(next.spec).c_str() : "auto", S,
                     next.workers ? std::to_string(next.workers).c_str() : "auto", total,
-                    next.share >= 0 ? std::to_string(next.share).c_str() : "auto");
+                    next.share >= 0 ? std::to_string(next.share).c_str() : "auto", next.aggression);
             }
         }
     }
@@ -97,6 +97,10 @@ bool Engine::round_begin(int running, std::string& e) {
         bt_release += std::chrono::duration<double, std::milli>(rb0 - after_tuning).count();
     }
     if (bt_windows >= 256) {   // the engine's share of a round and the window's, over the last 256 windows
+        if (kv_budget && kv_budget->host_mapped)
+            basalt::log::info("basalt batch", "KV mapping: active=%d device=%llu host=%llu peak-host=%llu cumulative-host=%llu bytes",
+                              running, (unsigned long long) kv_budget->device, (unsigned long long) kv_budget->host,
+                              (unsigned long long) kv_budget->peak_host, (unsigned long long) kv_budget->host_mapped);
         const double w = (double) bt_windows;
         const double st0_ms = ver.ms_stage_run + (pipe_batch_on ? ver_b.ms_stage_run : 0.0);
         const double st1_ms = n_stages > 1 ? stage_ver(1).ms_stage_run + (pipe_batch_on ? stage_verb(1).ms_stage_run : 0.0) : 0.0;
@@ -122,6 +126,14 @@ bool Engine::round_begin(int running, std::string& e) {
                               (n1.jobs - bt_ds.jobs) / w, (n1.run - bt_ds.run) / w, (n1.host - bt_ds.host) / w,
                               (double) (n1.misses - bt_ds.misses) / (w * L), (double) (n1.entries - bt_ds.entries) / (w * L),
                               (double) (n1.hits - bt_ds.hits) / (w * L), (double) (n1.pcie - bt_ds.pcie) / (w * L), (double) (n1.peer - bt_ds.peer) / (w * L), link_gbps_);
+            if (!d.layer_cpu_us.empty()) {
+                const auto measured = std::count_if(d.layer_cpu_us.begin(), d.layer_cpu_us.end(),
+                                                    [](double us) { return us > 0 && std::isfinite(us); });
+                const double jobs = (double) (n1.misses - bt_ds.misses);
+                const double entries = (double) (n1.entries - bt_ds.entries);
+                basalt::log::info("basalt batch", "expert cost: measured=%d/%d CPU jobs=%.0f routed rows=%.0f rows/job=%.3f",
+                                  (int) measured, (int) d.layer_cpu_us.size(), jobs, entries, jobs > 0 ? entries / jobs : 0.0);
+            }
             bt_ds = n1;
         }
         const std::string pr = ver.profile_report();   // --profile: the window's GPU stages

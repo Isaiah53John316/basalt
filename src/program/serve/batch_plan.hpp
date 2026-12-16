@@ -16,6 +16,31 @@
 
 namespace basalt::program::serve {
 
+// Separate a policy that trims proposals from a drafter that runs out of
+// positions. Track only the longest proposal width seen in this interval.
+// An occasional short final window must not count as exhausting a full block.
+struct DraftCounts {
+    int rounds = 0, slots = 0, candidates = 0, verified = 0, accepted = 0;
+    int width = 0, available_full = 0, tested_full = 0, accepted_full = 0;
+    float price = 1.0f;
+
+    void observe(int proposed, int neural, int matched) {
+        ++slots;
+        candidates += proposed;
+        verified += neural;
+        accepted += std::clamp(matched, 0, neural);
+        if (proposed > width) {
+            width = proposed;
+            available_full = tested_full = accepted_full = 0;
+        }
+        if (!width || proposed != width) return;
+        ++available_full;
+        if (neural != width) return;
+        ++tested_full;
+        if (matched >= width) ++accepted_full;
+    }
+};
+
 // Do not spend the round's shared verification rows on drafts a live cap or context will discard.
 inline int feasible_drafts(int proposed, int most, int limit, int64_t room) {
     return (int) std::max<int64_t>(0, std::min<int64_t>({proposed, most - 1, limit > 0 ? limit - 1 : most - 1,
@@ -403,6 +428,9 @@ public:
 /// fading; the drafter's pass is a measured constant a round. Until the fit holds, rounds take full windows, every fourth
 /// one a random share so the fit sees several widths at each concurrency.
 /// Adapted from NInfer (Apache-2.0), src/models/common/speculative/cost_model.cpp and controller.cpp.
+// Keep cost fits independent across occupancy changes.
+inline int draft_cost_bin(int active) { return active <= 2 ? 0 : active <= 4 ? 1 : 2; }
+
 class DraftCost {
 public:
     void set_experts(int n_expert, int k) {
@@ -437,7 +465,7 @@ public:
     /// Every slot's rows (one at least, `most` at most) from each slot's chances that its drafts 1.. are all accepted
     /// (joint[i][j], falling in j): the drafts taken in order of their chance while the expected tokens a ms grow.
     /// rounds_: the calls so far, for the exploration rounds before the fit holds.
-    std::vector<int> shares(const std::vector<std::vector<double>>& joint, int most, int cap) {
+    std::vector<int> shares(const std::vector<std::vector<double>>& joint, int most, int cap, double price = 1.0) {
         const int n = (int) joint.size();
         std::vector<int> out((size_t) n, 1);
         ++rounds_;
@@ -450,11 +478,16 @@ public:
         if (!ok_) {
             if (rounds_ % 4 == 0 && room > 0) take = (int) (rng() % (uint32_t) (room + 1));
         } else {
-            double tok = n, best = n / (predict(n) + draft_ms_);
+            // Charge the mandatory anchors in full. Only the incremental cost of
+            // optional rows is scaled, leaving the measured fit unbiased.
+            const double base = predict(n);
+            double tok = n, best = n / (base + draft_ms_);
             take = 0;
             for (int m = 1; m <= room; ++m) {
                 tok += marg[(size_t) m - 1].first;
-                const double v = tok / (predict(n + m) + draft_ms_);
+                const double cost = predict(n + m);
+                const double priced = price == 1.0 ? cost : base + price * (cost - base);
+                const double v = tok / (priced + draft_ms_);
                 if (v > best) {
                     best = v;
                     take = m;
@@ -545,6 +578,33 @@ inline std::vector<std::vector<size_t>> split_pipeline_groups(const std::vector<
     std::sort(g[0].begin(), g[0].end());
     std::sort(g[1].begin(), g[1].end());
     return {std::move(g[0]), std::move(g[1])};
+}
+
+/// Disjoint pairs retain both leaders and every window width. A slot can move by at most one group.
+inline void group_local(std::vector<std::vector<size_t>>& groups,
+                        const std::vector<int>& rows,
+                        const std::vector<int64_t>& history) {
+    for (size_t g = 0; g + 1 < groups.size(); g += 2) {
+        auto& a = groups[g];
+        auto& b = groups[g + 1];
+        std::vector<bool> swapped(rows.size(), false);
+        for (size_t i = 1; i < a.size(); ++i) {
+            for (size_t j = 1; j < b.size(); ++j) {
+                if (rows[a[i]] == rows[b[j]] && !swapped[a[i]] && !swapped[b[j]]) {
+                    const int64_t d1 = std::abs(history[a[0]] - history[b[j]]);
+                    const int64_t d2 = std::abs(history[b[0]] - history[a[i]]);
+                    const int64_t d3 = std::abs(history[a[0]] - history[a[i]]);
+                    const int64_t d4 = std::abs(history[b[0]] - history[b[j]]);
+                    if (d1 + d2 < d3 + d4) {
+                        std::swap(a[i], b[j]);
+                        swapped[a[i]] = true;
+                        swapped[b[j]] = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }
 
 }  // namespace basalt::program::serve

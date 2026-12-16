@@ -16,6 +16,11 @@ using basalt::models::qwen4exp::serve::admission_floor_slots;
 using basalt::models::qwen4exp::serve::kSplitMinChunk;
 
 int main() {
+    using basalt::models::qwen4exp::serve::keep_prompt_workspace;
+    CHECK(keep_prompt_workspace(100, 80, 20));
+    CHECK(!keep_prompt_workspace(100, 80, 19));
+    CHECK(keep_prompt_workspace(10, 20, 0));
+    CHECK(!keep_prompt_workspace(UINT64_MAX, 100, 1));
     constexpr int64_t kFloor = 320, kSplitFloor = 762, kLong = 32768;
     CHECK(kSplitMinChunk == 4096);
     // a read of a long prompt beside slots that hold cells keeps the slots of the smallest split chunk

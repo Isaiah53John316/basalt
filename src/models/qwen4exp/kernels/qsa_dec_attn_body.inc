@@ -108,6 +108,7 @@ struct AttnArgs {
     void* xq;                  // non-null (with the gated output): the gated rows' q8_1 blocks
     int n_rows = 0;            // verify_attn without SEG: the rows (all of one sequence)
     bool rot = false;          // the pools hold rotated K/V: un-turn each head's output before the gate
+    bool prefetch_v_l2 = false;
 };
 
 // k8 of the row's dimensions [d0, d0+8) as the reference's load8 computes them
@@ -1390,6 +1391,13 @@ __global__ void __launch_bounds__(128, 3) verify_attn_nvfp4(AttnArgs a) {
             __syncwarp();
             if (tile == 0 && has_t1) stage_warp(rows1, pools.k_q4, sm.s.kr[warp]);
             cp_async_commit();
+            // load_rows duplicates each row across the two half-warps. Hint only the next live V tile.
+            if (a.prefetch_v_l2 && tile == 0 && has_t1 && rows1 >= 0) {
+                static_assert(NV4_ROWB > 128);
+                const int off = lane < 16 ? 0 : 128;
+                const uint8_t* ptr = pools.v_q4 + (size_t) rows1 * NV4_ROWB + off;
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(ptr));
+            }
 
             const bool v0 = __shfl_sync(0xffffffffu, cur_rows, gid) >= 0;
             const bool v1 = __shfl_sync(0xffffffffu, cur_rows, gid + 8) >= 0;
@@ -1568,9 +1576,17 @@ template <bool SEG, bool FP4 = false> void verify_attn_launch(AttnArgs a, int n_
     const dim3 grid((unsigned) v_spans(a.cap), (unsigned) a.n_kv_heads, (unsigned) n_rows);
     static const bool direct = [] {
         const char* v = std::getenv("BASALT_EXP_DIRECT_NVFP4");
-        return v && v[0] == '1' && !v[1];
+        const bool enabled = v && v[0] == '1' && !v[1];
+        if (FP4 && G == 8)
+            basalt::log::info("basalt verify", "%s NVFP4 attention selected (segmented=%d)", enabled ? "direct" : "standard", (int) SEG);
+        return enabled;
     }();
     if (FP4 && G == 8 && direct) {
+        static const bool prefetch_v = [] {
+            const char* v = std::getenv("BASALT_EXP_KV_PREFETCH");
+            return v && v[0] == '1' && !v[1];
+        }();
+        a.prefetch_v_l2 = prefetch_v;
         constexpr auto k = verify_attn_nvfp4<SEG>;
         constexpr size_t bytes = sizeof(VSmem4Direct);
         opt_in_merge<12 + SEG>(k, bytes);

@@ -11,6 +11,12 @@
 
 namespace basalt::models::qwen4exp::serve {
 
+// Prefer a useful prompt workspace under shared KV pressure only when RAM
+// above the operator's reserve can back all remaining pages.
+inline bool keep_prompt_workspace(uint64_t growth, uint64_t gpu, uint64_t host) {
+    return growth <= gpu || growth - gpu <= host;
+}
+
 /// The smallest chunk the prompt split reads across the cards: a part whose chunk is below it is read on CUDA0 alone.
 constexpr int64_t kSplitMinChunk = 4096;
 

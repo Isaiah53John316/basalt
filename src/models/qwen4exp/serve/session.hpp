@@ -39,6 +39,7 @@ public:
     int prompt_fold_window() const override;
     int window_limit(int64_t) const override;
     int own_window(const float* chance, int n) const override;
+    float draft_row_price() const override { return e_.live.enabled ? e_.live.settings.row_price() : 1.0f; }
     bool copy_drafts() const override { return max_window() > 1; }   // a window of one row has nothing to copy
     basalt::model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     void set_draft_launch_hook(const std::function<void()>* hook) override { e_.solo_hook_ = hook; }

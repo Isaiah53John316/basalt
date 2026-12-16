@@ -468,6 +468,9 @@ void Verifier::fold_launched(const int* slots, int S) {
     for (int sg = 0; sg < S; ++sg) f.folded += (uint64_t) f.book.fold_k(slots[sg]);
     f.book.launched(slots, f.seg_len, S);
     ++f.windows;
+    if (f.windows == 1 || (f.windows % 256) == 0)
+        basalt::log::info("basalt verify", "gdn fold launched: windows=%llu slots=%d folded=%llu",
+                          (unsigned long long) f.windows, S, (unsigned long long) f.folded);
     f.fault_hits += f.fault_staged;   // a fault counts once it is in a launched graph
     f.fault_staged = 0;
 }

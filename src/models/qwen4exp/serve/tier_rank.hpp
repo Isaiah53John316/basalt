@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -22,13 +23,20 @@ inline void cost_weighted_heat(std::span<const float> heat, std::span<const doub
     weighted.assign(heat.begin(), heat.end());
     if (costs.empty() || heat.size() % costs.size()) return;
     const size_t stride = heat.size() / costs.size();
+    // A layer with few misses can stay unsampled indefinitely. Leave it at
+    // neutral weight without suppressing the signal from all other layers.
     double sum = 0;
+    size_t seen = 0;
     for (double cost : costs) {
-        if (!(cost > 0)) return;
-        sum += cost;
+        if (cost > 0 && std::isfinite(cost)) {
+            sum += cost;
+            ++seen;
+        }
     }
+    if (seen < 2 || !std::isfinite(sum)) return;
     for (size_t l = 0; l < costs.size(); ++l) {
-        const double scale = std::clamp(costs[l] * costs.size() / sum, 0.85, 1.15);
+        if (!(costs[l] > 0) || !std::isfinite(costs[l])) continue;
+        const double scale = std::clamp(costs[l] * seen / sum, 0.85, 1.15);
         for (size_t i = l * stride; i < (l + 1) * stride; ++i)
             if (heat[i] >= 2) weighted[i] = (float) (heat[i] * scale);
     }
