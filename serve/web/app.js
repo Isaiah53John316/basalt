@@ -188,12 +188,12 @@ let mapKey = "";
 const MAP_COLS = 36, MAP_CELLS = 576;   // the engine's map: every model's experts (or a dense model's weights) over 576 cells
 function mapLayout(N, W, H, g = 2, pad = 0) {
   if (N === MAP_CELLS) {   // the full 36 x 16 block, as large as the panel allows (pad: columns kept free on the left)
-    const r = N / MAP_COLS, wW = W / (MAP_COLS + .5 + pad) - g, wH = ((H - r * g * .87) / (r * .75 + .25)) / 1.1547, w = Math.max(3, Math.min(wW, wH));
-    return { c: MAP_COLS, r, w, h: w * 1.1547 };
+    const r = N / MAP_COLS, w = Math.max(1, Math.min(W / (MAP_COLS + pad), H / r) - g);
+    return { c: MAP_COLS, r, w, h: w };
   }
   let best = null;
   for (let c = 8; c <= 90; c++) {
-    const w = W / (c + .5) - g, r = Math.ceil(N / c), h = w * 1.1547, need = r * (h * .75 + g * .87) + h * .25;
+    const w = W / c - g, r = Math.ceil(N / c), h = w, need = r * (h + g);
     if (w > 3 && need <= H && (!best || w > best.w)) best = { c, r, w, h };
   }
   return best || { c: 40, r: Math.ceil(N / 40), w: 8, h: 9.2 };
@@ -204,15 +204,15 @@ function buildMap(N, pad = 0) {
   const key = `${N}|${W}x${H}|${pad}`;
   if (key === mapKey) return true;
   mapKey = key;
-  const { c, r, w, h } = mapLayout(N, W, H, 2, pad), g = 2, sx = w + g, sy = h * .75 + g * .87;
-  const usedW = c * sx + sx / 2 - g, usedH = r * sy + h * .25, ox = (W - usedW + pad * sx) / 2, oy = (H - usedH) / 2;
-  const pts = (cx, cy) => [0, 1, 2, 3, 4, 5].map(k => { const a = Math.PI / 3 * k - Math.PI / 2; return `${(cx + Math.cos(a) * h / 2).toFixed(1)},${(cy + Math.sin(a) * h / 2).toFixed(1)}`; }).join(" ");
+  const { c, r, w, h } = mapLayout(N, W, H, 2, pad), g = 2, sx = w + g, sy = h + g;
+  const usedW = c * sx - g, usedH = r * sy - g, ox = (W - usedW + pad * sx) / 2, oy = (H - usedH) / 2;
+
   let p = "";
   const xs = new Float32Array(N), ys = new Float32Array(N);
   for (let i = 0; i < N; i++) {
     const row = Math.floor(i / c), col = i % c;
-    xs[i] = ox + w / 2 + col * sx + (row % 2 ? sx / 2 : 0); ys[i] = oy + h / 2 + row * sy;
-    p += `<polygon points="${pts(xs[i], ys[i])}"/>`;
+    xs[i] = ox + w / 2 + col * sx; ys[i] = oy + h / 2 + row * sy;
+    p += `<circle cx="${xs[i]}" cy="${ys[i]}" r="${w / 2}"/>`;
   }
   el.classList.remove("eased");     // a rebuilt map paints at once; only later changes ease
   el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" aria-hidden="true">${p}</svg><canvas class="act" aria-hidden="true"></canvas>`;
@@ -223,7 +223,7 @@ function buildMap(N, pad = 0) {
 // cls[i], op[i]: each cell's class and fill opacity ("" keeps the stylesheet's)
 function paintMap(cls, op, pad = 0) {
   if (!buildMap(cls.length, pad)) return;
-  $("#exp-map").querySelectorAll("polygon").forEach((el, i) => {
+  $("#exp-map").querySelectorAll("circle").forEach((el, i) => {
     if (el.getAttribute("class") !== cls[i]) el.setAttribute("class", cls[i]);
     if (el.style.fillOpacity !== op[i]) el.style.fillOpacity = op[i];
   });
@@ -255,7 +255,7 @@ function drawExpertMap(map) {
 /* ---- the experts at work: a canvas over the cells draws the routing in every mode, over the tier colours. Each cell's lookups a second
    (the server's map, once a second, the sum of its experts') set its heat, which rises fast and cools slowly in the ember scale of the decode
    number; between frames each cell sparks at its own measured rate (scaled down so the whole map sparks ~90 times a
-   second at most), and the busiest cells send out a hex ripple. Only drawn while there is heat, paused in a hidden tab;
+   second at most), and the busiest cells send out a circular ripple. Only drawn while there is heat, paused in a hidden tab;
    prefers-reduced-motion keeps the heat and drops the sparks and ripples, one still frame a second. ---- */
 const XA = { sweep: null, cv: null, W: 0, H: 0, xs: null, ys: null, R: 0, sx: 0, rate: null, base: 0, scale: 1, heat: null, spark: null, rip: [], raf: 0, last: 0, spr: 0 };
 function actGeom(cv, W, H, xs, ys, R, sx) {
@@ -298,9 +298,9 @@ function actLoop(now) {
   const busy = actFrame(dt);
   if (busy) XA.raf = requestAnimationFrame(actLoop);
 }
-function actHex(g, x, y, R) {
+function actDot(g, x, y, R) {
   g.beginPath();
-  for (let k = 0; k < 6; k++) { const a = Math.PI / 3 * k - Math.PI / 2, px = x + Math.cos(a) * R, py = y + Math.sin(a) * R; k ? g.lineTo(px, py) : g.moveTo(px, py); }
+  g.arc(x, y, R, 0, 2 * Math.PI);
   g.closePath();
 }
 // one frame, dt seconds after the last (0: a still frame); true while anything is left to draw
@@ -321,8 +321,8 @@ function sweepFrame(dt) {
     if (h > .01) busy = true;
     if (h < .04) continue;
     const col = heatAt(.3 + .5 * h);
-    g.globalAlpha = Math.min(1, h * 1.05); g.fillStyle = col; actHex(g, XA.xs[i], XA.ys[i], R * .96); g.fill();
-    if (h > .6) { g.globalAlpha = (h - .6) * .5; g.lineWidth = 1; g.strokeStyle = heatAt(.86); actHex(g, XA.xs[i], XA.ys[i], R * .96); g.stroke(); }
+    g.globalAlpha = Math.min(1, h * 1.05); g.fillStyle = col; actDot(g, XA.xs[i], XA.ys[i], R * .96); g.fill();
+    if (h > .6) { g.globalAlpha = (h - .6) * .5; g.lineWidth = 1; g.strokeStyle = heatAt(.86); actDot(g, XA.xs[i], XA.ys[i], R * .96); g.stroke(); }
   }
   g.globalAlpha = 1;
   return busy;
@@ -354,20 +354,20 @@ function actFrame(dt) {
     g.globalCompositeOperation = "source-over";
     g.globalAlpha = Math.min(1, v * 1.15);
     g.fillStyle = col;
-    actHex(g, XA.xs[i], XA.ys[i], R * .96); g.fill();
+    actDot(g, XA.xs[i], XA.ys[i], R * .96); g.fill();
     g.globalCompositeOperation = "lighter";
-    if (s > .3) { g.globalAlpha = (s - .3) * .8; g.fillStyle = heatAt(.9); actHex(g, XA.xs[i], XA.ys[i], R * .5); g.fill(); }
-    // the glow: a wider, faint hex around the hot ones
-    if (v > .5) { g.globalAlpha = (v - .5) * .3; g.fillStyle = col; actHex(g, XA.xs[i], XA.ys[i], R * 2); g.fill(); }
+    if (s > .3) { g.globalAlpha = (s - .3) * .8; g.fillStyle = heatAt(.9); actDot(g, XA.xs[i], XA.ys[i], R * .5); g.fill(); }
+    // the glow: a wider, faint circular around the hot ones
+    if (v > .5) { g.globalAlpha = (v - .5) * .3; g.fillStyle = col; actDot(g, XA.xs[i], XA.ys[i], R * 2); g.fill(); }
   }
   g.globalCompositeOperation = "lighter";
-  // the ripples: an ember hex outline that widens and fades over ~0.9 s
+  // the ripples: an ember circular outline that widens and fades over ~0.9 s
   g.lineWidth = 1;
   XA.rip = XA.rip.filter(r => (r.a += dt / .9) < 1);
   for (const r of XA.rip) {
     g.globalAlpha = .28 * (1 - r.a) * (1 - r.a);
     g.strokeStyle = heatAt(.7 + .16 * (1 - r.a));
-    actHex(g, XA.xs[r.i], XA.ys[r.i], R * (1.1 + r.a * 2.4)); g.stroke();
+    actDot(g, XA.xs[r.i], XA.ys[r.i], R * (1.1 + r.a * 2.4)); g.stroke();
   }
   g.globalAlpha = 1; g.globalCompositeOperation = "source-over";
   return busy || XA.rip.length > 0 || (rate != null && XA.spr > 0);
@@ -557,18 +557,18 @@ function slotSections(slot, series, reqs, size) {
   const history = `<section><h4>${esc(BTI18N.t('slots.recent'))}</h4>${H.length ? `<table class="mini"><thead><tr><th>${esc(BTI18N.t('slots.thTime'))}</th><th>${esc(BTI18N.t('slots.thEndpoint'))}</th><th class="r">${esc(BTI18N.t('slots.thOut'))}</th><th class="r">${esc(BTI18N.t('slots.tokS'))}</th></tr></thead><tbody>${H.map(r => `<tr><td>${clock(r.time * 1000)}</td><td class="dim">${esc(ep(r.path))}</td><td class="r">${fmt(r.output_tokens)}</td><td class="r">${num(r.decode_tok_s) ? r.decode_tok_s.toFixed(1) : "-"}</td></tr>`).join("")}</tbody></table>` : `<div class="dim">${esc(BTI18N.t('slots.noneYet'))}</div>`}</section>`;
   return { request, context, drafting, experts, history, where };
 }
-// a small block of hex cells in the tier colours, echoing the hero map: 60 cells, one per 1/60 of this slot's lookups
+// a small block of circular cells in the tier colours, echoing the hero map: 60 cells, one per 1/60 of this slot's lookups
 function cellBlock(parts) {
   const C = 15, R = 4, n = C * R, tot = parts.reduce((a, p) => a + p[1], 0) || 1;
   const k = parts.map(p => Math.round(p[1] / tot * n)); k[0] += n - k.reduce((a, b) => a + b, 0);
   const col = []; parts.forEach((p, i) => { for (let j = 0; j < k[i]; j++) col.push(p[0]); });
-  const w = 10, h = w * 1.1547, sx = w + 1.6, sy = h * .75 + 1.4;
+  const w = 10, h = w, sx = w + 1.6, sy = h + 1.6;
   let g = "";
   for (let r = 0, i = 0; r < R; r++) for (let c = 0; c < C; c++, i++) {
-    const cx = w / 2 + c * sx + (r % 2 ? sx / 2 : 0), cy = h / 2 + r * sy;
-    g += `<polygon points="${[0, 1, 2, 3, 4, 5].map(q => { const a = Math.PI / 3 * q - Math.PI / 2; return `${(cx + Math.cos(a) * h / 2).toFixed(1)},${(cy + Math.sin(a) * h / 2).toFixed(1)}`; }).join(" ")}" fill="${col[i]}"/>`;
+    const cx = w / 2 + c * sx, cy = h / 2 + r * sy;
+    g += `<circle cx="${cx}" cy="${cy}" r="${w / 2}" fill="${col[i]}"/>`;
   }
-  return `<svg class="cb" viewBox="0 0 ${(C * sx + sx / 2).toFixed(1)} ${((R - 1) * sy + h).toFixed(1)}" preserveAspectRatio="xMinYMax meet" aria-hidden="true">${g}</svg>`;
+  return `<svg class="cb" viewBox="0 0 ${(C * sx).toFixed(1)} ${((R - 1) * sy + h).toFixed(1)}" preserveAspectRatio="xMinYMax meet" aria-hidden="true">${g}</svg>`;
 }
 // the one chart that spans a card: the slot's decode rate over 60 s; tokens accepted per window as faint ticks under it (PENDING)
 function slotStrip(s, series, max) {
@@ -808,19 +808,19 @@ function saverLayout() {
   const c = $("#ss"), r = c.getBoundingClientRect(), dpr = Math.min(2, devicePixelRatio || 1);
   SS.W = r.width; SS.H = r.height; c.width = Math.round(r.width * dpr); c.height = Math.round(r.height * dpr);
   c.getContext("2d").setTransform(dpr, 0, 0, dpr, 0, 0);
-  const R = SS.R, w = R * Math.sqrt(3), sy = R * 1.5;
+  const R = SS.R, w = R * 2, sy = w;
   SS.cells = [];
   for (let y = 0, row = 0; y < SS.H + R; y += sy, row++)
-    for (let x = row % 2 ? w / 2 : 0; x < SS.W + w; x += w) SS.cells.push({ x, y, base: STONE[(row * 7 + Math.round(x / w) * 13) % STONE.length] });
+    for (let x = 0; x < SS.W + w; x += w) SS.cells.push({ x, y, base: STONE[(row * 7 + Math.round(x / w) * 13) % STONE.length] });
   if (!SS.cells.length) return;
-  // the mark: the cell nearest the centre and its six neighbours
+  // the mark: the cell nearest the centre and its four neighbours
   const near = (px, py) => SS.cells.reduce((b, c, i) => Math.hypot(c.x - px, c.y - py) < Math.hypot(SS.cells[b].x - px, SS.cells[b].y - py) ? i : b, 0);
   const m = SS.cells[near(SS.W / 2, SS.H * .44)];
-  SS.mark = [near(m.x, m.y)].concat([0, 1, 2, 3, 4, 5].map(k => near(m.x + Math.cos(Math.PI / 3 * k) * w, m.y + Math.sin(Math.PI / 3 * k) * w)));
+  SS.mark = [near(m.x, m.y), near(m.x - w, m.y), near(m.x + w, m.y), near(m.x, m.y - w), near(m.x, m.y + w)];
 }
-function hexPath(g, x, y, R) {
+function dotPath(g, x, y, R) {
   g.beginPath();
-  for (let k = 0; k < 6; k++) { const a = Math.PI / 3 * k - Math.PI / 2, px = x + Math.cos(a) * (R - 1.2), py = y + Math.sin(a) * (R - 1.2); k ? g.lineTo(px, py) : g.moveTo(px, py); }
+  g.arc(x, y, Math.max(0, R - 1.2), 0, 2 * Math.PI);
   g.closePath();
 }
 function saverFrame(still) {
@@ -841,7 +841,7 @@ function saverFrame(still) {
     const h = heat.get(i);
     if (h != null) col = h > .7 ? mix([242, 102, 43], [255, 181, 71], (h - .7) / .3) : mix(col, h > .35 ? [242, 102, 43] : [184, 64, 26], Math.min(1, h / .35));
     if (i === SS.mark[0]) col = [242, 102, 43];
-    hexPath(g, c.x, c.y, SS.R); g.fillStyle = `rgb(${col})`; g.fill();
+    dotPath(g, c.x, c.y, SS.R); g.fillStyle = `rgb(${col})`; g.fill();
   });
 }
 const still = () => matchMedia("(prefers-reduced-motion: reduce)").matches;

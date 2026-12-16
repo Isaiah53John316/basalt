@@ -42,6 +42,22 @@ class LiveAdmissionTests(unittest.TestCase):
         self.assertTrue(e.slot_busy[0])
         self.assertEqual(e.slot_held[0], 200000)
 
+    def test_draft_aggressiveness(self):
+        live = self.engine.live_limits
+        for v in (0, 50, 73, 100):
+            self.put({**self.data, "max-running": 4, "draft-aggressiveness": v})
+            self.assertEqual(live.read(), (4, 131072))
+            self.assertFalse(live.invalid)
+        for v in (101, -1, 1.5, True, 'auto', None):
+            self.put({**self.data, "draft-aggressiveness": v})
+            self.assertEqual(live.read(), (4, 131072))
+            self.assertTrue(live.invalid)
+        for extra in ('"draft-aggression": 1', '"spec": 1'):
+            self.path.write_text(json.dumps(self.data)[:-1] + ', ' + extra + '}')
+            live.after = 0
+            self.assertEqual(live.read(), (4, 131072))
+            self.assertTrue(live.invalid)
+
     def test_retain_last_valid_document(self):
         live = self.engine.live_limits
         self.assertEqual(live.read(), (1, 131072))

@@ -291,7 +291,7 @@ function makeEl(tag = "div") {
     },
     querySelectorAll() { return []; },
     addEventListener() {}, focus() {}, getBoundingClientRect: () => ({ width: 0, height: 0 }),
-    getContext: () => ({ setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, closePath() {}, fill() {} }),
+    getContext: () => ({ setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, arc() {}, closePath() {}, fill() {} }),
   };
   return node;
 }

@@ -309,9 +309,14 @@ class LiveLimits:
                 if len(raw) > 1024:
                     raise ValueError
                 pairs = json.loads(raw.decode('utf-8-sig'), object_pairs_hook=list)
-                if not raw.decode('utf-8-sig').lstrip().startswith('{') or len(pairs) != 5:
+                if not raw.decode('utf-8-sig').lstrip().startswith('{') or len(pairs) not in (5, 6):
                     raise ValueError
                 data = dict(pairs)
+                if len(data) != len(pairs) or (len(data) == 6 and 'draft-aggressiveness' not in data):
+                    raise ValueError
+                level = data.get('draft-aggressiveness', 50)
+                if type(level) is not int or not 0 <= level <= 100:
+                    raise ValueError
                 for key, lo, hi in (('spec', 1, self.spec), ('pool-workers', 1, self.workers),
                                     ('max-running', 1, self.slots), ('max-context', 128, self.ctx),
                                     ('prefill-cpu-share', 0, 1)):

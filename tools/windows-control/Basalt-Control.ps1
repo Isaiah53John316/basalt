@@ -78,7 +78,7 @@ function Set-Note($message, $color='#9FADBF') {
     (Find-Control Message).Foreground = $color
 }
 $pages = @(
- @('Live tuning','Live tuning','Change limits without reloading Qwen4. Use auto for any of the first three fields.','New admissions respect the running and context limits. Work in progress keeps its budget.'),
+ @('Live tuning','Live tuning','Change limits without reloading Qwen4. Auto is available for window size, workers and CPU share.','New admissions respect the running and context limits. Work in progress keeps its budget.'),
  @('Model','Model and capacity','Allocate enough capacity when loading the model. Live limits cannot exceed these settings.','DFlash2 uses the existing checkpoint. Raising capacity may require more GPU or system memory.'),
  @('Memory & CPU','Memory and CPU','The KV cap is shared by all slots. Weights, experts and scratch buffers are separate.','Auto worker count and CPU share use these values as the ceiling and starting point respectively.'),
  @('Routing','Expert routing','Optional speed experiments. Both settings change which experts contribute to the answer.','Keep both off for the original routing. Try one change at a time and check actual code quality.'),
@@ -177,6 +177,7 @@ function Add-Setting($section,$key,$title,$desc,$kind,$lo=0,$hi=1,$quick=''){
     [void]$panels[$section].Children.Add($row)
 }
 Add-Setting 0 'live.spec' 'Verification window' '1 to 8 rows including the anchor. Auto follows draft acceptance per slot.' 'aint' 1 8 auto
+Add-Setting 0 'live.draft-aggressiveness' 'Draft aggressiveness' '0 to 100. 50 keeps the original policy. Higher values try more draft rows within the window. Try 65, then compare elapsed time.' 'int' 0 100 '50'
 Add-Setting 0 'live.pool-workers' 'Expert workers' 'Auto learns separate worker counts for 1, 2-3 and 4+ active slots.' 'aint' 1 128 auto
 Add-Setting 0 'live.prefill-cpu-share' 'Prefill CPU share' 'Auto balances CPU and GPU time and adjusts prompt chunks during shared decode. A fixed share is 0 to 1.' 'afloat' 0 1 auto
 Add-Setting 0 'live.max-running' 'Concurrent requests' 'Queue extra requests. All slots remain available for prefix reuse.' 'int' 1 256
@@ -273,11 +274,18 @@ function Read-Field($key) {
     if($kind -eq 'gpu'){return [string]$n}
     return $n
 }
+function Read-LiveSettings {
+    $settings=$rawLive|ConvertFrom-Json
+    if($null -eq $settings.PSObject.Properties['draft-aggressiveness']){
+        $settings|Add-Member -NotePropertyName 'draft-aggressiveness' -NotePropertyValue 50
+    }
+    return $settings
+}
 function Read-Panel {
     $script:rawMain=[IO.File]::ReadAllText($mainFile)
     $script:rawLive=[IO.File]::ReadAllText($liveFile)
     $cfg=$rawMain|ConvertFrom-Json
-    $limits=$rawLive|ConvertFrom-Json
+    $limits=Read-LiveSettings
     if($cfg.models.Count -ne 1 -or $cfg.version -ne 2){ throw 'This panel needs a single Qwen4 profile in version 2 format.' }
     $rows=@{live=$limits;engine=$cfg.engine;model=$cfg.models[0];server=$cfg.server}
     foreach($key in $rules.Keys) {
@@ -305,7 +313,7 @@ function Test-Limits($limits,$cfg) {
 }
 function Get-Changes([bool]$isLive) {
     $cfg=$rawMain|ConvertFrom-Json
-    $limits=$rawLive|ConvertFrom-Json
+    $limits=Read-LiveSettings
     $rows=@{live=$limits;engine=$cfg.engine;model=$cfg.models[0];server=$cfg.server}
     foreach($key in $rules.Keys) {
         if($key -in $experiments){continue}
@@ -372,13 +380,18 @@ if($Preview){
         $buttons[$i].RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
         if($script:tab -ne $i){throw 'Navigation did not switch pages'}
     }
+    $boxes['live.draft-aggressiveness'].Text='101'
+    $blocked=$false
+    try{[void](Get-Changes $true)}catch{$blocked=$true}
+    if(!$blocked){throw 'Invalid aggressiveness accepted'}
+    $boxes['live.draft-aggressiveness'].Text='73'
     $boxes['live.spec'].Text='3'
     $boxes['live.pool-workers'].Text='8'
     $boxes['live.prefill-cpu-share'].Text='0.25'
     $boxes['live.max-running'].Text='2'
     $boxes['live.max-context'].Text='131072'
     $test=Get-Changes $true | ConvertFrom-Json
-    if($test.spec -ne 3 -or $test.'pool-workers' -ne 8 -or $test.'prefill-cpu-share' -ne 0.25 -or $test.'max-running' -ne 2 -or $test.'max-context' -ne 131072){throw 'Numeric fields did not round trip'}
+    if($test.'draft-aggressiveness' -ne 73 -or $test.spec -ne 3 -or $test.'pool-workers' -ne 8 -or $test.'prefill-cpu-share' -ne 0.25 -or $test.'max-running' -ne 2 -or $test.'max-context' -ne 131072){throw 'Numeric fields did not round trip'}
     $boxes['engine.route-prior'].Text='0.05'
     $boxes['engine.route-tail-skip'].Text='7'
     $test=Get-Changes $false | ConvertFrom-Json
@@ -402,7 +415,7 @@ if($Preview){
     Save-Experiments $probe
     if($probe.engine.exp -ne 'other=9,draft_cost=0,expert_cost=1,gdn_fold=1,direct_nvfp4=1'){throw 'Experiment round trip failed'}
     Read-Panel
-    Show-Section 4
+    Show-Section 0
     $root=$window.Content
     $root.Background='#10151C'
     $root.Margin='0'

@@ -29,17 +29,26 @@ Create basalt_config.json alongside the scripts. This example targets one Qwen4 
 }
 ```
 
-Create basalt_tuning.json in the same directory. Include exactly these five keys.
+Create basalt_tuning.json in the same directory. The draft aggressiveness field is optional. Existing five-field files retain level 50.
 
 ```json
 {
   "spec": "auto",
+  "draft-aggressiveness": 50,
   "pool-workers": "auto",
   "prefill-cpu-share": "auto",
   "max-running": 6,
   "max-context": 262144
 }
 ```
+
+## Draft aggressiveness
+
+With the matching Integration build and server, open Live tuning and enter a whole number from 0 through 100. Choose **Apply live**. The **50** button resets the field to the original policy. Lower values favor shorter verification windows. Higher values admit lower-confidence prefixes and discount the estimated time for additional rows. A value of 0 still permits speculation. Use a live window of 1 to verify only anchors.
+
+At 50 the price multiplier is 1. Each point above 50 reduces it by 0.015. Each point below 50 increases it by the same amount. The per-slot confidence threshold uses this multiplier. When cost-aware drafting is enabled, the multi-slot scheduler also applies it to incremental row time and excludes candidates beyond each tuned slot's own window before allocating rows. Sampling and the target verification rule are unchanged. This control cannot widen the pack's learned draft block.
+
+Check the engine log for **draft-aggressiveness** after a request starts. With cost-aware drafting enabled, the **draft funnel** line counts available candidates, verified neural rows and accepted neural rows over 128 eligible multi-slot rounds at one price. It excludes prompt reads. The full-block counters show how often the widest observed proposal was available, fully checked and fully matched. Compare all-agent elapsed time, tokens per second and p95 response gaps on matched runs. See the [performance investigation](../../docs/qwen4-draft-roadmap.md).
 
 ## Operation
 

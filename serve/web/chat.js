@@ -282,13 +282,13 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     const open = res && res.open, p = toolParts(c), o = toolOutcome(c, res);
     return `<div class="tc${open ? " open" : ""}"><button type="button" class="tch" data-tl="${ri}" aria-expanded="${!!open}"${res ? "" : " disabled"}>`
       + `<span class="ti">${TICON[c.function.name] || TICON.other}</span><span class="tv">${chatEsc(p.verb)}</span>`
-      + (p.arg ? `<span class="ta">${chatEsc(p.arg)}</span>` : "") + (o ? (o.cls === "run" ? HEXRUN() : `<span class="to ${o.cls}">${chatEsc(o.text)}</span>`) : "") + `</button>`
+      + (p.arg ? `<span class="ta">${chatEsc(p.arg)}</span>` : "") + (o ? (o.cls === "run" ? DOTRUN() : `<span class="to ${o.cls}">${chatEsc(o.text)}</span>`) : "") + `</button>`
       + (open ? `<pre class="tr">${chatEsc(chatClip(res.content, TOOL_VIEW))}</pre>` : "") + `</div>`;
   }
   // a turn is the run of assistant and tool messages between two user messages, drawn as one assistant bubble
-  // three small hexagons in a wave: the one progress mark for a live step (the word stays for screen readers)
-  const HEXRUN = () => `<span class="hx" role="img" aria-label="${chatEsc(t("chat.tsRunning"))}">`
-    + `<svg viewBox="0 0 10 10" aria-hidden="true"><path d="M5 .8l3.6 2.1v4.2L5 9.2 1.4 7.1V2.9z"/></svg>`.repeat(3) + `</span>`;
+  // three small dots in a wave: the one progress mark for a live step (the word stays for screen readers)
+  const DOTRUN = () => `<span class="hx" role="img" aria-label="${chatEsc(t("chat.tsRunning"))}">`
+    + `<svg viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="4"/></svg>`.repeat(3) + `</span>`;
   function msgHtml(g) {
     const first = S.msgs[g[0]];
     if (first.role === "user") return `<div class="cm u"><div class="bb">${chatRender(first.content, t("chat.copyCode"))}</div></div>`;
@@ -307,11 +307,11 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       const verb = t({ think: "chat.tpThink", live_state: "chat.tpState", search_docs: "chat.tpSearch", read_doc: "chat.tpRead" }[name] || "chat.tpThink");
       const err = m && m.error ? `<p class="er">${chatEsc(m.error)}</p>` : "";
       return `<div class="cm a"><div class="bb"><div class="tch wkl"><span class="ti">${TICON[name] || TICON.think}</span>`
-        + `<span class="tv">${chatEsc(verb)}</span>${HEXRUN()}</div>${err}</div></div>`;
+        + `<span class="tv">${chatEsc(verb)}</span>${DOTRUN()}</div>${err}</div></div>`;
     }
     const thinkRow = (i, m, sp, run) => `<div class="tc${m.open ? " open" : ""}"><button type="button" class="tch" data-th="${i}" aria-expanded="${!!m.open}">`
       + `<span class="ti">${TICON.think}</span><span class="tv">${chatEsc(t("chat.thinking"))}</span>`
-      + (run ? HEXRUN() : "") + `</button>`
+      + (run ? DOTRUN() : "") + `</button>`
       + (m.open ? `<div class="tb">${chatRender(sp.think, t("chat.copyCode"))}</div>` : "") + `</div>`;
     for (const i of asst) {
       const m = S.msgs[i], sp = chatSplit(m), isAns = i === ans;
