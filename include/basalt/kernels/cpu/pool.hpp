@@ -292,6 +292,8 @@ private:
     static void warm_work(void* ctx, int worker, int workers, const std::atomic<bool>& stop);
     // Permute only indices. Retain the original jobs, output addresses and accumulation order.
     int task_order_[kMaxSplitMulti]{};
+    int heavy_prefix_ = 0;  // leading indices with twice the ordinary number of row slices
+    int native_slice(int task, int parts, int rows, int gran, int& lo, int& hi) const;
     int fused_n_ = 0, fused_gu_parts_ = 1, fused_d_parts_ = 1, fused_tail_ = 1;
     int fused_gu_gran_ = 1, fused_d_gran_ = 1;
     /// The first row of `part` of `parts` over `rows` rows (`part == parts` gives `rows`): equal parts, then

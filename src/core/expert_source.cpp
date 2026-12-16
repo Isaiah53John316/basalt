@@ -1523,6 +1523,10 @@ struct FileExpertSource::AdviseWorker {
     }
     void run() {
         std::vector<std::pair<int32_t, int32_t>> batch;
+        const char* flag = std::getenv("BASALT_TRACE_EXPERT_CPU");
+        const bool trace = flag && *flag == '1' && !flag[1];
+        uint64_t drains = 0, entries = 0;
+        std::chrono::steady_clock::duration elapsed{};
         for (;;) {
             {
                 std::unique_lock<std::mutex> g(mu);
@@ -1530,7 +1534,17 @@ struct FileExpertSource::AdviseWorker {
                 if (q.empty()) return;
                 batch.swap(q);
             }
+            using namespace std::chrono;
+            const auto start = trace ? steady_clock::now() : steady_clock::time_point{};
             (void) src->advise_pairs(batch.data(), (int64_t) batch.size());
+            if (trace) {
+                elapsed += steady_clock::now() - start;
+                entries += batch.size();
+                if (++drains == 1 || drains % 1024 == 0)
+                    basalt::log::info("expert read-ahead", "drains=%llu queued=%llu wall_us=%lld",
+                                      (unsigned long long) drains, (unsigned long long) entries,
+                                      (long long) duration_cast<microseconds>(elapsed).count());
+            }
             batch.clear();
         }
     }
@@ -1545,6 +1559,11 @@ struct FileExpertSource::AdviseWorker {
 
 void FileExpertSource::advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const {
     if (base_ == nullptr || ids == nullptr || n <= 0 || !basalt::platform::read_ahead_enabled()) return;
+    // Avoid waking the read-ahead worker just to discard a fully resident batch.
+    // Mixed batches still go through its per-expert check.
+    if (complement_ready_ && std::all_of(ids, ids + n, [this, layer](int32_t e) {
+            return has_resident(layer, e);
+        })) return;
     std::call_once(advise_once_, [this] { advise_worker_.reset(new AdviseWorker(this)); });
     AdviseWorker& w = *advise_worker_;
     {

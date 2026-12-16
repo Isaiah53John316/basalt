@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -80,6 +81,45 @@ int main(int argc, char** argv) {
     };
 
     cpu::ExpertPool pool(8);
+    // A skewed NVFP4 layer must match individual expert calls, including
+    // jobs after the expanded prefix and both forms of pool dispatch.
+    {
+        cpu::NativeFmt fp;
+        if (!cpu::native_fmt(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, kWidth, kFF, fp, err)) return 1;
+        std::vector<uint8_t> w(fp.bytes, 0x21);
+        const float scales[] = {0.25f, 0.25f, 0.25f, 0.f};
+        std::memcpy(w.data() + fp.bytes - sizeof(scales), scales, sizeof(scales));
+        std::vector<uint8_t> in(4 * cpu::kNativeActBytes);
+        for (int t = 0; t < 4; ++t) {
+            std::vector<float> a(kWidth, (float) (t + 1) / 32);
+            cpu::native_quant_act(fp, a.data(), in.data() + t * cpu::kNativeActBytes);
+        }
+        for (int n : {12, 4, 17}) {
+            std::vector<cpu::ExpertJobMulti> jobs(n);
+            std::vector<float> ref(n * 4 * kWidth), got(ref.size());
+            for (int i = 0; i < n; ++i) {
+                auto& j = jobs[i];
+                j.nt = i == n - 1 ? 4 : i == 1 ? 3 : 1;
+                j.blob = w.data();
+                for (int t = 0; t < j.nt; ++t) {
+                    j.nact[t] = in.data() + ((t + i) % 4) * cpu::kNativeActBytes;
+                    j.out[t] = ref.data() + (i * 4 + t) * kWidth;
+                }
+                pool.run_split_multi_native(fp, &j, 1);
+                for (int t = 0; t < j.nt; ++t) {
+                    for (int r = 0; r < kWidth; ++r)
+                        if (!std::isfinite(j.out[t][r]) || j.out[t][r] == 0.f) return 1;
+                    j.out[t] = got.data() + (i * 4 + t) * kWidth;
+                }
+            }
+            pool.run_split_multi_native(fp, jobs.data(), n);
+            if (got != ref) return 1;
+            std::fill(got.begin(), got.end(), 0.f);
+            if (pool.start_split_multi_native(fp, jobs.data(), n)) pool.finish_split_multi_native();
+            if (got != ref) return 1;
+        }
+        std::printf("PASS skewed NVFP4 layer matches individual calls\n");
+    }
     std::printf("pool_shared_test: %d workers + host, %d iterations per driver\n", pool.workers(), iters);
 
     std::atomic<long long> beat{0};

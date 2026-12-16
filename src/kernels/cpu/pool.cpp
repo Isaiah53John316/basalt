@@ -462,11 +462,48 @@ void ExpertPool::help_until_ready(int e, uint32_t epoch, const uint8_t* down, si
     }
 }
 
+// Split output rows only. Each slice still reuses each loaded weight across
+// all the routed tokens and performs the original reductions in order.
+inline int ExpertPool::native_slice(int task, int parts, int rows, int gran, int& lo, int& hi) const {
+    if (heavy_prefix_) {
+        const int extra = heavy_prefix_ * parts;
+        if (task < 2 * extra) {
+            const int slices = 2 * parts;
+            const int part = task % slices;
+            // Equal slices avoid the large leading task of the tapered partition.
+            lo = (int) ((int64_t) rows * part / slices);
+            hi = (int) ((int64_t) rows * (part + 1) / slices);
+            return task_order_[task / slices];
+        }
+        task -= extra;
+    }
+    if (parts == 1) {
+        lo = 0;
+        hi = rows;
+        return task_order_[task];
+    }
+    const int part = task % parts;
+    lo = part_row_gran(part, parts, rows, gran);
+    hi = part_row_gran(part + 1, parts, rows, gran);
+    return task_order_[task / parts];
+}
+
+static bool trace_cpu_epoch(uint32_t epoch) {
+    static const bool enabled = [] {
+        const char* p = std::getenv("BASALT_TRACE_EXPERT_CPU");
+        return p && *p == '1' && !p[1];
+    }();
+    return enabled && epoch % 1021 == 0;
+}
+
 void ExpertPool::drain(int id, uint32_t epoch) {
     if (mode_ == 9) {
         drain_groups(id, epoch);
         return;
     }
+    const bool trace = trace_cpu_epoch(epoch);
+    int slices = 0;
+    std::chrono::steady_clock::time_point first, last;
     for (;;) {
         const int ci = claim(epoch);
         if (ci < 0) break;
@@ -477,31 +514,19 @@ void ExpertPool::drain(int id, uint32_t epoch) {
             idle_fn_(idle_ctx_, (int) i, active_.load(std::memory_order_relaxed), idle_halt_);
         } else {
             // a native layer in one batch: gate/up parts, then down parts, each down part after its expert's quantize
-            const int n = fused_n_, pg = fused_gu_parts_, pd = fused_d_parts_;
-            if ((int) i < n * pg) {
-                // With many cold experts one task can own the entire projection.
-                // Keep the same ready protocol, but skip division and row partitioning.
-                const int e = task_order_[pg == 1 ? (int) i : (int) i / pg];
-                if (pg == 1) {
-                    native_gu_range(e, 0, (int) nfmt_->n_ff);
-                } else {
-                    const int part = (int) i % pg;
-                    native_gu_range(e, part_row_gran(part, pg, (int) nfmt_->n_ff, fused_gu_gran_),
-                                    part_row_gran(part + 1, pg, (int) nfmt_->n_ff, fused_gu_gran_));
-                }
+            if (trace && !slices) first = std::chrono::steady_clock::now();
+            const int gu_tasks = (fused_n_ + heavy_prefix_) * fused_gu_parts_;
+            int r0, r1;
+            if ((int) i < gu_tasks) {
+                const int e = native_slice((int) i, fused_gu_parts_, (int) nfmt_->n_ff, fused_gu_gran_, r0, r1);
+                native_gu_range(e, r0, r1);
                 FusedExpert& fe = fused_[(size_t) e];
                 if (fe.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                     native_quantize(e);
                     fe.ready.store(1, std::memory_order_release);
                 }
             } else {
-                const int k = (int) i - n * pg, e = task_order_[pd == 1 ? k : k / pd];
-                int r0 = 0, r1 = (int) nfmt_->n_embd;
-                if (pd != 1) {
-                    const int part = k % pd;
-                    r0 = part_row_gran(part, pd, (int) nfmt_->n_embd, fused_d_gran_);
-                    r1 = part_row_gran(part + 1, pd, (int) nfmt_->n_embd, fused_d_gran_);
-                }
+                const int e = native_slice((int) i - gu_tasks, fused_d_parts_, (int) nfmt_->n_embd, fused_d_gran_, r0, r1);
                 // every gate/up task is claimed before any down task, so this waits only for tasks already running;
                 // the wait would leave the memory bus idle, so it first pulls this part's down rows into the cache
                 const NativeFmt& jf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
@@ -512,8 +537,19 @@ void ExpertPool::drain(int id, uint32_t epoch) {
                 }
                 native_down_range(e, r0, r1);
             }
+            if (trace) {
+                ++slices;
+                last = std::chrono::steady_clock::now();
+            }
         }
         done_.fetch_add(1, std::memory_order_release);
+    }
+    // Only use local state after publishing completion. A new batch can already own the pool.
+    if (slices) {
+        using namespace std::chrono;
+        basalt::log::info("expert CPU", "epoch=%u worker=%d slices=%d first_us=%lld last_us=%lld", epoch, id, slices,
+                          (long long) duration_cast<microseconds>(first.time_since_epoch()).count(),
+                          (long long) duration_cast<microseconds>(last.time_since_epoch()).count());
     }
 }
 
@@ -821,11 +857,37 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
             }
         }
     }
-    for (int e = 0; e < nb; ++e) {
-        fused_[(size_t) e].gu_left.store(fused_gu_parts_, std::memory_order_relaxed);
+    heavy_prefix_ = 0;
+    // Only the sorted single-pool AVX2 path can split a hot prefix. Avoid
+    // tiny slices, mixed formats and overflowing the packed task counter.
+    if (nb >= 4 && threads > 1 && !any_exl3 && !cpu_avx512_ok() && cpu_avx2_ok() &&
+        n_groups_ == 0 && f.tail == kNvfp4Tail && f.n_ff >= 32 * fused_gu_parts_ &&
+        f.n_embd >= 32 * fused_d_parts_ && 2 * nb * (fused_gu_parts_ + fused_d_parts_) <= 0xffff) {
+        const int threshold = (std::max)(3, 2 * jobs[task_order_[nb / 2]].nt);
+        while (heavy_prefix_ < nb / 2 && jobs[task_order_[heavy_prefix_]].nt >= threshold) {
+            const auto* fmt = jobs[task_order_[heavy_prefix_]].fmt;
+            if (fmt && fmt->tail != kNvfp4Tail) break;
+            ++heavy_prefix_;
+        }
+    }
+    for (int rank = 0; rank < nb; ++rank) {
+        const int e = task_order_[rank];
+        const int parts = rank < heavy_prefix_ ? 2 * fused_gu_parts_ : fused_gu_parts_;
+        fused_[(size_t) e].gu_left.store(parts, std::memory_order_relaxed);
         fused_[(size_t) e].ready.store(0, std::memory_order_relaxed);
     }
-    return nb * (fused_gu_parts_ + fused_d_parts_);
+    const auto epoch = epoch_.load(std::memory_order_relaxed) + 1;
+    if (n_groups_ == 0 && trace_cpu_epoch(epoch)) {
+        int rows = 0;
+        uint64_t bytes = 0;
+        for (int e = 0; e < nb; ++e) {
+            rows += jobs[e].nt;
+            bytes += jobs[e].fmt ? jobs[e].fmt->bytes : f.bytes;
+        }
+        basalt::log::info("expert CPU", "epoch=%u jobs=%d routed_rows=%d split=%d weight_bytes=%llu",
+                          epoch, nb, rows, heavy_prefix_, (unsigned long long) bytes);
+    }
+    return (nb + heavy_prefix_) * (fused_gu_parts_ + fused_d_parts_);
 }
 
 bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
