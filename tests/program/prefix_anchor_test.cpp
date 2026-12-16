@@ -41,6 +41,19 @@ int64_t cover(const Ids& prompt, const Ids& held, bool respell = true) {
 }  // namespace
 
 int run_prefix_anchor_test() {
+    {
+        check(shared_start(nullptr, 0, nullptr, 0) == 0, "empty prefix");
+        Ids a(1025, 1), b(1026, 1);
+        bool exact = true;
+        for (int i = 0; i < 1025; ++i) {
+            b[i] = -1;
+            exact &= shared_start(a.data(), 1025, b.data(), 1026) == i;
+            b[i] = 1;
+        }
+        check(exact, "first edit at every offset across four comparison blocks");
+        check(meet_held(b.data(), 1026, a.data(), 1025, false, bytes).held == 1025, "exact continuation");
+        check(meet_held(b.data(), 1025, a.data(), 1025, false, bytes).held == 0, "retry needs a fresh final token");
+    }
     {   // the model wrote a, b; the prompt reads ab: the slot's ids stand for the prompt's
         const Ids held = {10, 11, 1, 2}, prompt = {10, 11, 3, 4, 5, 6};
         const HeldMeet m = meet(prompt, held);

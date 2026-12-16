@@ -9,11 +9,25 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace basalt::program::serve {
+
+/// The ids two sequences share from the start.
+inline int64_t shared_start(const int32_t* a, int64_t an, const int32_t* b, int64_t bn) {
+    const int64_t lim = std::min(an, bn);
+    if (lim <= 0) return 0;
+    int64_t i = 0;
+    while (lim - i >= 256) {
+        if (std::memcmp(a + i, b + i, 256 * sizeof(int32_t)) != 0) break;
+        i += 256;
+    }
+    while (i < lim && a[i] == b[i]) ++i;
+    return i;
+}
 
 /// How a held sequence meets a prompt.
 struct HeldMeet {
@@ -37,7 +51,7 @@ constexpr int64_t kRespellMax = 1 << 17;
 template <class Bytes>
 HeldMeet meet_held(const int32_t* prompt, int64_t n, const int32_t* held, int64_t h, bool respell, Bytes bytes) {
     if (h < 1 || n < 1) return {};
-    const int64_t k = std::mismatch(held, held + std::min(h, n), prompt).first - held;
+    const int64_t k = shared_start(held, h, prompt, n);
     if (k == h) return h < n ? HeldMeet{h, h, true} : HeldMeet{};
     if (!respell || k == 0 || h - k > kRespellMax) return {};
     int64_t i = k, j = k;
@@ -76,12 +90,6 @@ HeldMeet meet_held(const int32_t* prompt, int64_t n, const int32_t* held, int64_
 /// (the engine keeps 8 free). A prompt that does not grow always fits: the request was admitted with it.
 inline bool respell_fits(int64_t grown, int64_t n, int64_t want, int64_t ctx) {
     return grown <= n || (ctx >= 8 && grown <= ctx - 8 && want <= ctx - 8 - grown);
-}
-
-/// The ids two sequences share from the start.
-inline int64_t shared_start(const int32_t* a, int64_t an, const int32_t* b, int64_t bn) {
-    const int64_t lim = std::min(an, bn);
-    return lim > 0 ? std::mismatch(a, a + lim, b).first - a : 0;
 }
 
 /// Whether the held ids from `k` on spell the bytes of the prompt's tokens from `k` on: the model wrote the start of

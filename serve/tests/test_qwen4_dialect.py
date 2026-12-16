@@ -245,6 +245,20 @@ class RealTemplateTest(unittest.TestCase):
     def render(self, messages, tools=None, **kw):
         return self.t.render(frontend.openai_to_messages({"messages": messages})[0], tools=tools, **kw)
 
+    def test_tool_schema_edit_changes_prompt_before_user_turn(self):
+        messages = [{"role": "user", "content": "unique-user-turn"}]
+
+        def render(kind):
+            schema = {"type": "object", "properties": {"key": {"type": kind}}}
+            tool = {"type": "function", "function": {"name": "lookup", "parameters": schema}}
+            tools = frontend.openai_to_messages({"messages": messages, "tools": [tool]})[1]
+            return self.t.render(messages, tools=tools)
+
+        original = render("string")
+        self.assertEqual(original, render("string"))
+        self.assertIn("unique-user-turn", original)
+        self.assertNotEqual(original.split("unique-user-turn")[0], render("number").split("unique-user-turn")[0])
+
     def test_tool_schemas_use_python_json_spacing(self):
         tools = frontend.openai_to_messages({"messages": [{"role": "user", "content": "hello"}], "tools": [
             {"type": "function", "function": {"name": "lookup", "description": "Look up \u6771\u4eac", "parameters": {"type": "object"}}}]})[1]
