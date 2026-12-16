@@ -68,7 +68,9 @@ Select the highlighted choices and click **Save startup**. **Restart** uses the 
 | Cost-weighted expert caching | Off | Adjusts placement priority on compatible same-size expert tiers. |
 | Deferred GDN updates | Off | On defers recurrent work. Check also compares state and costs extra time. |
 | Direct NVFP4 attention | Off | Selects the experimental attention path. Requires NVFP4 KV. |
+| KV prefetch | Off | Hints the next value tile to L2. Requires Direct NVFP4 attention and NVFP4 KV. |
+| KV batch locality | Off | Swaps equal-width slots between neighboring decode groups to bring similar histories together. Has no effect when all slots fit in one group. |
 
-The single-model panel stores these choices together in the engine.exp string, preserving unrelated experiment entries. Use the supplied Start-Basalt.ps1 script to apply them. It maps draft_cost, expert_cost and direct_nvfp4 to process environment switches. Basalt reads gdn_fold directly. Explicit saved choices override inherited switches. Run Start-Basalt.ps1 -CheckSettings to inspect the selected executable directory and switches without starting the server.
+The single-model panel stores these choices together in the engine.exp string, preserving unrelated experiment entries. Use the supplied Start-Basalt.ps1 script to apply them. It maps draft_cost, expert_cost, direct_nvfp4, kv_prefetch and kv_locality to process environment switches. Basalt reads gdn_fold directly. Explicit saved choices override inherited switches. Run Start-Basalt.ps1 -CheckSettings to inspect the selected executable directory and switches without starting the server.
 
 Auto workers and adaptive prefill remain on the Live tuning page. Timing and KV mapping counters are diagnostics and require no switches.

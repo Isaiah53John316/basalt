@@ -210,7 +210,9 @@ Add-Setting 4 'draft_cost' 'Cost-aware drafting' 'Adjust how many draft tokens t
 Add-Setting 4 'expert_cost' 'Cost-weighted expert caching' 'Give costly CPU layers more cache priority when expert slots are interchangeable.' 'choice' 'Off|On' 0
 Add-Setting 4 'gdn_fold' 'Deferred GDN updates' 'Apply pending state during the next window. Check compares state for debugging.' 'choice' 'Off|On|Check' 0
 Add-Setting 4 'direct_nvfp4' 'Direct NVFP4 attention' 'Requires NVFP4 KV on Qwen4. Results may differ slightly from standard attention.' 'choice' 'Off|On' 0
-$experiments=@('draft_cost','expert_cost','gdn_fold','direct_nvfp4')
+Add-Setting 4 'kv_prefetch' 'KV prefetch' 'Fetch the next value tile early. Requires Direct NVFP4 attention and nvfp4 KV.' 'choice' 'Off|On' 0
+Add-Setting 4 'kv_locality' 'KV batch locality' 'Group similar history lengths across adjacent decode batches. No effect with a single batch.' 'choice' 'Off|On' 0
+$experiments=@('draft_cost','expert_cost','gdn_fold','direct_nvfp4','kv_prefetch','kv_locality')
 function Read-Experiments($cfg) {
     if($null -ne $cfg.models[0].exp){throw 'Move model.exp into engine.exp before editing this single-model profile.'}
     $values=@{}
@@ -230,6 +232,9 @@ function Save-Experiments($cfg) {
         $value=Read-Field $k
         if($k -eq 'direct_nvfp4' -and $value -and $cfg.models[0].kv -ne 'nvfp4'){
             throw 'Choose nvfp4 on Memory & CPU or switch off Direct NVFP4 attention.'
+        }
+        if($k -eq 'kv_prefetch' -and $value -and !(Read-Field direct_nvfp4)){
+            throw 'Turn on Direct NVFP4 attention or switch off KV prefetch.'
         }
         $parts+="$k=$value"
     }
@@ -405,15 +410,23 @@ if($Preview){
     $probe.engine|Add-Member -Force -NotePropertyName exp -NotePropertyValue 'other=9,gdn_fold=2'
     Read-Experiments $probe
     if((Read-Field gdn_fold) -ne 2){throw 'GDN check mode was not loaded'}
+    if((Read-Field kv_prefetch) -or (Read-Field kv_locality)){throw 'KV experiments must default to off'}
     foreach($k in $experiments){$boxes[$k].Children[1].IsChecked=$true}
     $probe.models[0].kv='int8'
     $blocked=$false
     try{Save-Experiments $probe}catch{$blocked=$true}
     if(!$blocked){throw 'Direct attention accepted incompatible KV'}
     $probe.models[0].kv='nvfp4'
+    $boxes['direct_nvfp4'].Children[0].IsChecked=$true
+    $blocked=$false
+    try{Save-Experiments $probe}catch{$blocked=$true}
+    if(!$blocked){throw 'KV prefetch accepted without direct attention'}
+    $boxes['direct_nvfp4'].Children[1].IsChecked=$true
     $boxes['draft_cost'].Children[0].IsChecked=$true
     Save-Experiments $probe
-    if($probe.engine.exp -ne 'other=9,draft_cost=0,expert_cost=1,gdn_fold=1,direct_nvfp4=1'){throw 'Experiment round trip failed'}
+    if($probe.engine.exp -ne 'other=9,draft_cost=0,expert_cost=1,gdn_fold=1,direct_nvfp4=1,kv_prefetch=1,kv_locality=1'){throw 'Experiment round trip failed'}
+    Read-Experiments $probe
+    if(!(Read-Field kv_prefetch) -or !(Read-Field kv_locality)){throw 'KV experiment reload failed'}
     Read-Panel
     Show-Section 0
     $root=$window.Content

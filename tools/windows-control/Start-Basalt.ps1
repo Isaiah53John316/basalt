@@ -17,7 +17,7 @@ if ($Integration -or (($runtime -like '*-live') -and (Test-Path -LiteralPath "$c
 }
 # The engine reads gdn_fold through --exp. Map the other panel choices to its process environment.
 if ($runtime -notlike '*-windows-x64') {
-    $switches = @{draft_cost='BASALT_EXP_DRAFT_COST'; expert_cost='BASALT_EXP_EXPERT_COST'; direct_nvfp4='BASALT_EXP_DIRECT_NVFP4'}
+    $switches = @{draft_cost='BASALT_EXP_DRAFT_COST'; expert_cost='BASALT_EXP_EXPERT_COST'; direct_nvfp4='BASALT_EXP_DIRECT_NVFP4'; kv_prefetch='BASALT_EXP_KV_PREFETCH'; kv_locality='BASALT_EXP_KV_LOCALITY'}
     $selected = @{}
     foreach ($part in ([string]$config.engine.exp).Split(',')) {
         $key,$value = $part -split '=',2
@@ -36,7 +36,7 @@ if ($runtime -notlike '*-windows-x64') {
 }
 if ($CheckSettings) {
     if (!(Test-Path -LiteralPath "$runtime/bin/basalt.exe")) {throw "Engine unavailable in $runtime"}
-    [pscustomobject]@{Runtime=$runtime; Draft=$env:BASALT_EXP_DRAFT_COST; Experts=$env:BASALT_EXP_EXPERT_COST; Direct=$env:BASALT_EXP_DIRECT_NVFP4; Exp=$config.engine.exp}
+    [pscustomobject]@{Runtime=$runtime; Draft=$env:BASALT_EXP_DRAFT_COST; Experts=$env:BASALT_EXP_EXPERT_COST; Direct=$env:BASALT_EXP_DIRECT_NVFP4; KVPrefetch=$env:BASALT_EXP_KV_PREFETCH; KVLocality=$env:BASALT_EXP_KV_LOCALITY; Exp=$config.engine.exp}
     return
 }
 $cuda = Join-Path $PSScriptRoot 'cuda13'
