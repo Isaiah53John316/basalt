@@ -162,11 +162,20 @@ void KvArena::close() {
             cudaFree(a.base);
             continue;
         }
-        for (const Extent& x : a.extents) {
+        for (size_t j = a.extents.size(); j > 0; --j) {   // from the back: a res extent's pages are the last of res_handles
+            const Extent& x = a.extents[j - 1];
             bool ok;
-            if (x.res && reservoir_) {   // the page goes back to the reservoir; its mapping alone is released
+            if (x.res) {   // the pages go back to the reservoir (to the driver when it is gone); the mappings alone are released
                 ok = vmm::unmap_only(a.base + x.off, x.bytes);
-                if (ok) reservoir_->give(x.handle);
+                if (ok) {
+                    for (uint64_t q = 0; q < x.bytes / gran_; ++q) {
+                        if (a.res_handles.empty()) break;
+                        const unsigned long long h = a.res_handles.back();
+                        a.res_handles.pop_back();
+                        if (reservoir_) reservoir_->give(h);
+                        else (void) vmm::release(h);
+                    }
+                }
             } else {
                 ok = vmm::unmap(a.base + x.off, x.bytes, x.handle);
             }
@@ -245,7 +254,8 @@ bool KvArena::map(int64_t cells, std::string& err) {
             const bool from_res = !flat_ && !host && reservoir_ && reservoir_->active() && (a.extents.empty() || a.res_paged);
             if (from_res) {
                 bool oom = false;
-                const size_t first = a.extents.size();
+                unsigned long long first_h = 0;
+                uint64_t done = at;   // the granules of [at, end) mapped so far
                 for (uint64_t g = at; g < end; g += gran_) {
                     const unsigned long long p = reservoir_->take(&oom);
                     if (p == 0 || !vmm::map_handle(a.base + g, gran_, p)) {
@@ -253,11 +263,12 @@ bool KvArena::map(int64_t cells, std::string& err) {
                             (void) vmm::unmap_only(a.base + g, gran_);
                             reservoir_->give(p);
                         }
-                        while (a.extents.size() > first) {   // the granules of this extent already mapped go back
-                            const Extent x = a.extents.back();
-                            (void) vmm::unmap_only(a.base + x.off, x.bytes);
-                            reservoir_->give(x.handle);
-                            a.extents.pop_back();
+                        for (uint64_t g2 = at; g2 < done; g2 += gran_) (void) vmm::unmap_only(a.base + g2, gran_);
+                        for (uint64_t q = 0; q < (done - at) / gran_; ++q) {
+                            if (a.res_handles.empty()) break;
+                            const unsigned long long h = a.res_handles.back();
+                            a.res_handles.pop_back();
+                            reservoir_->give(h);
                         }
                         recount();
                         (void) cudaGetLastError();
@@ -265,8 +276,13 @@ bool KvArena::map(int64_t cells, std::string& err) {
                                   : "the card's KV page could not be mapped";
                         return false;
                     }
-                    a.extents.push_back({g, gran_, p, false, true});
+                    if (first_h == 0) first_h = p;
+                    a.res_handles.push_back(p);
+                    done = g + gran_;
                 }
+                // one extent for the whole grid line, as the mappings without a reservoir make; its pages are
+                // the granule handles just appended to res_handles
+                a.extents.push_back({at, end - at, first_h, false, true});
                 a.res_paged = true;
             } else {
                 const unsigned long long h = flat_ ? 1ull : host ? vmm::map_host(a.base + at, end - at)
@@ -328,9 +344,17 @@ bool KvArena::unmap(int64_t cells, std::string& err) {
             const Extent x = a.extents.back();
             bool ok = true;
             if (!flat_) {
-                if (x.res && reservoir_) {   // the page goes back to the reservoir; its mapping alone is released
+                if (x.res) {   // the pages go back to the reservoir (to the driver when it is gone); the mappings alone are released
                     ok = vmm::unmap_only(a.base + x.off, x.bytes);
-                    if (ok) reservoir_->give(x.handle);
+                    if (ok) {
+                        for (uint64_t q = 0; q < x.bytes / gran_; ++q) {
+                            if (a.res_handles.empty()) break;
+                            const unsigned long long h = a.res_handles.back();
+                            a.res_handles.pop_back();
+                            if (reservoir_) reservoir_->give(h);
+                            else (void) vmm::release(h);
+                        }
+                    }
                 } else {
                     ok = vmm::unmap(a.base + x.off, x.bytes, x.handle);
                 }

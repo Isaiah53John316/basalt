@@ -135,6 +135,8 @@ private:
         uint64_t reserved = 0;
         std::vector<uint8_t> contents;
         std::vector<Extent> extents;   // back to back from offset 0
+        std::vector<unsigned long long> res_handles;   // the reservoir pages behind the res extents, in order:
+                                                        // a res extent of `bytes` holds bytes / gran_ of them
         bool res_paged = false;   // its device extents come from the card's reservoir until it holds none again
         uint64_t mapped() const { return extents.empty() ? 0 : extents.back().off + extents.back().bytes; }
     };
