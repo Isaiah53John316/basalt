@@ -129,6 +129,7 @@ private:
     void refund(const Extent& x);
     struct Array {
         uint8_t* base = nullptr;   // the reserved address range (or the whole allocation when flat)
+        bool borrowed = false;     // open_at: the range is another arena's reservation; close leaves its address alone
         uint64_t page_bytes = 0;
         uint64_t tail_bytes = 0;
         uint64_t reserved = 0;

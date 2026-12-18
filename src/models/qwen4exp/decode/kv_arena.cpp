@@ -145,6 +145,7 @@ bool KvArena::open_at(const std::vector<uint8_t*>& bases, const std::vector<uint
             return false;
         }
         a.base = bases[i];
+        a.borrowed = true;
         arrays_.push_back(a);
     }
     return true;
@@ -171,7 +172,7 @@ void KvArena::close() {
             }
             if (ok) refund(x);
         }
-        vmm::release_range(a.base, a.reserved);
+        if (!a.borrowed) vmm::release_range(a.base, a.reserved);   // a borrowed range's address belongs to its owner
     }
     arrays_.clear();
     budget_.reset();
