@@ -186,8 +186,8 @@ ends with the mapping. It does not move existing pages.
 
 The Python queue estimates work for text continuations by matching one prefix digest per idle slot. The hint
 only affects scheduling. PMATCH still determines actual reuse and admission still checks the full request.
-A deferred waiter cannot block the grant needed for its own resume. After two grants a waiter stops offering
-priority to shorter prompts.
+A deferred waiter cannot block the grant needed for its own resume: a request
+that retries after the control epoch moved takes its turn even with a shorter one waiting.
 
 A model whose cost a row is not smooth in a window's rows has its rounds shaped by what they measured (`measured_rounds`,
 `batch_plan.hpp`); every other model keeps one group up to its row limit and drafts every round. When the model also reports
