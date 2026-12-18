@@ -404,8 +404,6 @@ Result Session::encode_patches(const std::vector<float>& patches, int w, int h, 
 
 void Session::images_done() {
     e_.vis_detach();
-void Session::images_done() {
-    e_.vis_detach();
     e_.vis_kv_holds.clear();
     std::string e;
     if (!e_.vis_fold_back(e))
