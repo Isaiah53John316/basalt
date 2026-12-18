@@ -51,7 +51,6 @@ uint64_t Verifier::slots_arena_bytes(const ModelGeometry& g, int64_t k, int slot
     const int64_t rows = plan_rows(g, k, max_t);
     return SlotsArena(g, slots, rows).bytes + fold_bytes(g, slots, (int) rows, (int) exp_flag("gdn_fold", 0));
 }
-}
 
 bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& err) {
     const OnDevice on_device(device_);
