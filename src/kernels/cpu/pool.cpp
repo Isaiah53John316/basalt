@@ -1,5 +1,6 @@
 // src/kernels/cpu/pool.cpp - the CPU expert pool.  Read pool.hpp first; it explains the protocol.
 #include "basalt/kernels/cpu/pool.hpp"
+#include "nvfp4_activation.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/kernels/cpu/cpu_quota.hpp"
@@ -526,6 +527,7 @@ void ExpertPool::drain(int id, uint32_t epoch) {
         drain_groups(id, epoch);
         return;
     }
+    ActivationScope inputs;
     const bool trace = trace_cpu_epoch(epoch);
     int slices = 0;
     std::chrono::steady_clock::time_point first, last;
@@ -922,7 +924,9 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     if (nb >= 4 && threads > 1 && !any_exl3 && !cpu_avx512_ok() && cpu_avx2_ok() &&
         n_groups_ == 0 && f.tail == kNvfp4Tail && f.n_ff >= 32 * fused_gu_parts_ &&
         f.n_embd >= 32 * fused_d_parts_ && 2 * nb * (fused_gu_parts_ + fused_d_parts_) <= 0xffff) {
-        const int threshold = (std::max)(3, 2 * jobs[task_order_[nb / 2]].nt);
+        // A sparse layer has too few independent jobs to fill the pool.
+        // Split pairs there too, but keep the coarser threshold for busy layers.
+        const int threshold = (std::max)(nb < threads ? 2 : 3, 2 * jobs[task_order_[nb / 2]].nt);
         while (heavy_prefix_ < nb / 2 && jobs[task_order_[heavy_prefix_]].nt >= threshold) {
             const auto* fmt = jobs[task_order_[heavy_prefix_]].fmt;
             if (fmt && fmt->tail != kNvfp4Tail) break;

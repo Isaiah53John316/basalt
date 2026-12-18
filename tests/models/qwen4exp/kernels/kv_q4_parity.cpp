@@ -368,17 +368,24 @@ int main() {
         uint8_t* d_vs_ref = dalloc<uint8_t>(pool_bytes);
         uint8_t* d_ks_new = dalloc<uint8_t>(pool_bytes);
         uint8_t* d_vs_new = dalloc<uint8_t>(pool_bytes);
-        std::vector<uint8_t> h_kh_ref(pool_bytes, 0), h_vh_ref(pool_bytes, 0);
-        std::vector<uint8_t> h_kh_new(pool_bytes, 0), h_vh_new(pool_bytes, 0);
+        // Host destinations must be accessible to the kernel even without pageable memory access.
+        uint8_t* mapped[4]{};
+        uint8_t* device[4]{};
+        for (int i = 0; i < 4; ++i) {
+            ck(cudaHostAlloc(&mapped[i], pool_bytes, cudaHostAllocMapped), "allocate mapped host pool");
+            std::memset(mapped[i], 0, pool_bytes);
+            ck(cudaHostGetDevicePointer(&device[i], mapped[i], 0), "map host pool");
+        }
         k::KvHostPools host_ref{}, host_new{}, stage_ref{}, stage_new{};
-        host_ref.k_q4 = h_kh_ref.data(); host_ref.v_q4 = h_vh_ref.data();
-        host_new.k_q4 = h_kh_new.data(); host_new.v_q4 = h_vh_new.data();
+        host_ref.k_q4 = device[0]; host_ref.v_q4 = device[1];
+        host_new.k_q4 = device[2]; host_new.v_q4 = device[3];
         stage_ref.k_q4 = d_ks_ref; stage_ref.v_q4 = d_vs_ref;
         stage_new.k_q4 = d_ks_new; stage_new.v_q4 = d_vs_new;
 
         k::fwht256_inplace_cuda(d_kf, T * H, nullptr);
         k::fwht256_inplace_cuda(d_vf, T * H, nullptr);
         k::kv_append_q4(d_k_ref, d_v_ref, d_table, pos0, T, d_kf, d_vf, s, nullptr, &host_ref, &stage_ref, true);
+        ck(cudaDeviceSynchronize(), "reference append");
         k::kv_append_fp4_bf16(d_k_new, d_v_new, d_table, pos0, T, d_kb, d_vb, s, nullptr, &host_new, &stage_new);
         ck(cudaDeviceSynchronize(), "kv_append_fp4_bf16");
 
@@ -396,7 +403,9 @@ int main() {
         ck(cudaMemcpy(stg_v_new.data(), d_vs_new, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
 
         const bool eq_vram = vram_k_ref == vram_k_new && vram_v_ref == vram_v_new;
-        const bool eq_host = h_kh_ref == h_kh_new && h_vh_ref == h_vh_new;
+        const bool eq_host = std::memcmp(mapped[0], mapped[2], pool_bytes) == 0 &&
+                             std::memcmp(mapped[1], mapped[3], pool_bytes) == 0;
+        for (auto* ptr : mapped) ck(cudaFreeHost(ptr), "free host pool");
         const bool eq_stg = stg_k_ref == stg_k_new && stg_v_ref == stg_v_new;
         if (!eq_vram || !eq_host || !eq_stg) {
             std::fprintf(stderr, "FAIL: kv_append_fp4_bf16 differs from fwht256 + kv_append_q4 (vram=%d host=%d stage=%d)\n",

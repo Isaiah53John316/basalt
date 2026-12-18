@@ -62,8 +62,9 @@ void Engine::tune_boundary(bool decode, int running) {
     if (live.settings.workers) want = live.settings.workers;
     else if (decode && !reset) {
         want = live.learner.next(total, want, slots_running_, running, d.ms_run - live.last_ms, (double) d.multi_misses - (double) live.last_misses,
-                                 (double) d.multi_entries - (double) live.last_rows);
+                                 (double) d.multi_entries - (double) live.last_rows, ver.ms_wait - live.last_wait);
     }
+    live.last_wait = ver.ms_wait;
     live.last_ms = d.ms_run;
     live.last_misses = d.multi_misses;
     live.last_rows = d.multi_entries;

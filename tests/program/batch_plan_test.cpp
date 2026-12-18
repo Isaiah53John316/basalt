@@ -543,6 +543,12 @@ int run_batch_plan_test() {
 
     {   // DraftCost: MoE unique-expert cost model prunes low-confidence drafts down to 1 row/slot without a floor
         using basalt::program::serve::draft_cost_bin;
+        using basalt::program::serve::reuse_window_width;
+        check(draft_cost_bin(6, 32767) == 2 && draft_cost_bin(6, 32768) == 5 &&
+              draft_cost_bin(6, 131072) == 8, "draft cost separates long histories at the same occupancy");
+        check(reuse_window_width(15, 14, .997, 1) && !reuse_window_width(15, 14, .98, 1) &&
+              !reuse_window_width(15, 13, 1, 1) && !reuse_window_width(1, 0, 1, 1),
+              "prefer only a near-tied one-row trim");
         check(draft_cost_bin(2) == 0 && draft_cost_bin(3) == 1 && draft_cost_bin(4) == 1 &&
               draft_cost_bin(5) == 2 && draft_cost_bin(64) == 2, "DraftCost: occupancy buckets");
         basalt::program::serve::DraftCounts counts;

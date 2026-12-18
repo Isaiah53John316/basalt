@@ -241,6 +241,14 @@ bool Runtime::batch_round() {
         if (s.full_draft_windows()) return draft_cost_on();
         return s.measured_rounds() && s.routed_experts().first > 0;
     };
+    const auto cost_bin = [&](const std::vector<int>& batch, int active) {
+        int64_t history = 0;
+        if (!batch.empty() && slot_session(batch.front()).full_draft_windows()) {
+            for (int slot : batch) history += bs[(size_t) slot].p;
+            history /= (int64_t) batch.size();
+        }
+        return draft_cost_bin(active, history);
+    };
     const auto plan_windows = [&](const std::vector<int>& slots_in, int total_act, int cap, std::vector<SlotWin>& wins,
                                   std::vector<int>& rows, int& spec_cap, int& per_slot_cap, bool& confident, int share_slots) {
         constexpr int kShortSpecCap = 16;
@@ -272,7 +280,8 @@ bool Runtime::batch_round() {
                 double all = 1.0;
                 for (int k = 0; k < feasible; ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
             }
-            const std::vector<int> share = draft_costs_[draft_cost_bin(total_act)].shares(joint, most, cap, price);
+            const std::vector<int> share = draft_costs_[cost_bin(slots_in, total_act)].shares(
+                joint, most, cap, price, slot_session(slots_in.front()).full_draft_windows());
             per_slot_cap = most;
             for (int i = 0; i < n_local; ++i) {
                 wins[(size_t) i].confident = true;
@@ -579,7 +588,8 @@ bool Runtime::batch_round() {
     // the rounds measured more without drafts; the groups take up to batch_cap rows, so a slot reading its prompt's forced
     // rows is not held to a draft share
     const bool measured = slot_session(act[0]).measured_rounds() && !o.reproducible;   // --reproducible: the fixed rules
-    auto& dcost = draft_costs_[draft_cost_bin(n_act)];
+    const int cost_index = cost_bin(act, n_act);
+    auto& dcost = draft_costs_[cost_index];
     const bool dcost_on = use_draft_cost(slot_session(act[0]));
     if (dcost_on) {
         const std::pair<int, int> ex = slot_session(act[0]).routed_experts();
@@ -672,7 +682,7 @@ bool Runtime::batch_round() {
         basalt::log::info("basalt batch", "round groups: %s; tokens a ms by slot class with drafts and without:%s",
                           gpolicy.describe().c_str(), spolicy.describe().c_str());
     if (dcost_on && n_act > 1 && ++dc_rounds_ % 256 == 0)
-        basalt::log::info("basalt batch", "draft cost: active=%d %s", n_act, dcost.describe().c_str());
+        basalt::log::info("basalt batch", "draft cost: active=%d depth_bin=%d %s", n_act, cost_index / 3, dcost.describe().c_str());
     // Count actual candidates handed to the scheduler, not anchors, prompt
     // rows, suffix substitutions or grammar extensions. Ignore split pipelines.
     const bool count_drafts = dcost_on && n_act > 1 && !any_reading && slot_session(act[0]).full_draft_windows();

@@ -92,6 +92,20 @@ struct LiveDraft {
 struct LivePool {
     int step = 0, n = 0, hold = 0;
     int requested = 0;
+    int stable = 0, incumbent = 0, drift = 0;
+    double reference = 0;
+    // Recheck a settled choice against its nearest challengers. Periodic full
+    // sweeps still cover distant optima, including changes in memory contention.
+    bool probe(int total, int i) const {
+        if (!unique(total, i)) return false;
+        if (stable < 2 || stable % 4 == 0) return true;
+        const int k = candidate(total, i);
+        for (int j = 0; j < 7; ++j) {
+            const int between = candidate(total, j);
+            if (between > std::min(k, incumbent) && between < std::max(k, incumbent)) return false;
+        }
+        return true;
+    }
     // The host drains jobs too. Try physical cores minus one and leave one SMT thread free.
     static int candidate(int total, int i) {
         const int probes[] = {total, (2 * total + 1) / 3, (5 * total + 3) / 6, total / 2 - 1,
@@ -109,8 +123,17 @@ struct LivePool {
     int winner = 0;
     int next(int total, int active, double run_ms, double misses, double rows) {
         if (total < 4 || misses < 64 || rows <= 0 || !(run_ms > 0)) return active;
-        if (hold > 0) return --hold ? active : total;
-        cost[n++] = run_ms / (misses + 0.5 * rows);
+        const double sample = run_ms / (misses + 0.5 * rows);
+        if (!std::isfinite(sample)) return active;
+        if (hold > 0) {
+            drift = sample > 1.35 * reference || sample < 0.65 * reference ? drift + 1 : 0;
+            if (drift >= 18) {
+                stable = hold = drift = 0;
+                return total;
+            }
+            return --hold ? active : total;
+        }
+        cost[n++] = sample;
         if (n < (int) cost.size()) return active;
         std::sort(cost.begin(), cost.end());
         n = 0;
@@ -122,23 +145,28 @@ struct LivePool {
             winner = active;
             best = score;
         }
-        do { ++step; } while (step < 7 && !unique(total, step));
+        do { ++step; } while (step < 7 && !probe(total, step));
         if (step < 7) return candidate(total, step);
         if (step == 7) return total;
         step = 0;
-        hold = 384;
-        if (std::abs(score - first) > 0.25 * first) return total;
-        return best < 0.97 * std::min(first, score) ? winner : total;
+        drift = 0;
+        const bool reliable = std::abs(score - first) <= 0.25 * first;
+        const int pick = reliable && best < 0.97 * std::min(first, score) ? winner : total;
+        stable = !reliable ? 0 : pick == incumbent ? stable + 1 : 1;
+        incumbent = pick;
+        reference = pick == total ? score : best;
+        hold = 384 << std::clamp(stable - 1, 0, 3);
+        return pick;
     }
 };
 
 struct WorkerPolicy {
     std::array<LivePool, 3> pools{};
     static int index(int slots) { return slots <= 1 ? 0 : slots <= 3 ? 1 : 2; }
-    int next(int total, int active, int previous, int running, double ms, double misses, double rows) {
+    int next(int total, int active, int previous, int running, double ms, double misses, double rows, double wait = 0) {
         auto& old = pools[index(previous)];
         if (active == (old.requested ? old.requested : total))
-            old.requested = old.next(total, active, ms, misses, rows);
+            old.requested = old.next(total, active, ms + std::clamp(wait, 0.0, ms > 0 ? 0.25 * ms : 0.0), misses, rows);
         const int want = pools[index(running)].requested;
         return want ? want : total;
     }
@@ -148,11 +176,15 @@ struct PromptBudget {
     int rows = 12288;
     int fast = 0;
     void observe(int64_t count, double ms) {
-        if (count < 2048 || !(ms > 0)) return;
+        // A constrained workspace can yield 1024-1792 rows. Keep learning
+        // from those chunks while ignoring small tails and invalid samples.
+        if (count < 1024 || !(ms > 0) || !std::isfinite(ms)) return;
         // Hysteresis keeps a single fast tail chunk from immediately reversing a cut.
         const double predicted = ms * rows / count;
         if (predicted > 1500) {
-            rows = std::max(2048, rows / 2 / 2048 * 2048);
+            // Under contention, target roughly one second between decode opportunities.
+            const int target = (int) std::clamp(1000.0 * count / ms, 2048.0, 12288.0);
+            rows = std::max(2048, target / 2048 * 2048);
             fast = 0;
         } else if (predicted < 750 && ++fast >= 3) {
             rows = std::min(12288, rows + 2048);
@@ -165,7 +197,7 @@ struct LiveTuning {
     LiveSettings settings;
     WorkerPolicy learner;
     PromptBudget prompt;
-    double last_ms = 0;
+    double last_ms = 0, last_wait = 0;
     int64_t last_misses = 0, last_rows = 0;
     std::chrono::steady_clock::time_point poll_after{};
     std::string previous;

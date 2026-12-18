@@ -113,15 +113,18 @@ int main(int argc, char** argv) {
             std::vector<float> a(kWidth, (float) (t + 1) / 32);
             cpu::native_quant_act(fp, a.data(), in.data() + t * cpu::kNativeActBytes);
         }
-        for (int n : {12, 4, 17}) {
+        for (int n : {12, 4, 17, 4}) {
+            // Reuse the address with changed contents across successive drains.
+            std::vector<float> updated(kWidth, (float) n / 32);
+            cpu::native_quant_act(fp, updated.data(), in.data());
             std::vector<cpu::ExpertJobMulti> jobs(n);
             std::vector<float> ref(n * 4 * kWidth), got(ref.size());
             for (int i = 0; i < n; ++i) {
                 auto& j = jobs[i];
-                j.nt = i == n - 1 ? 4 : i == 1 ? 3 : 1;
+                j.nt = i == n - 1 ? (n == 4 ? 2 : 4) : i == 1 ? 3 : 1;
                 j.blob = w.data();
                 for (int t = 0; t < j.nt; ++t) {
-                    j.nact[t] = in.data() + ((t + i) % 4) * cpu::kNativeActBytes;
+                    j.nact[t] = in.data() + (j.nt == 1 ? 0 : (t + i) % 4) * cpu::kNativeActBytes;
                     j.out[t] = ref.data() + (i * 4 + t) * kWidth;
                 }
                 pool.run_split_multi_native(fp, &j, 1);

@@ -60,6 +60,13 @@ int main() {
         CHECK(policy.next(16, k, 1, 5, 8, 80, 100) == 16);
         CHECK(policy.next(16, 16, 5, 1, 8, 80, 100) == target);
     }
+    for (int i = 0; i < 384 + 72; ++i) active = pool.next(12, active, active == 10 ? 7 : 9, 80, 100);
+    CHECK(active == 10 && pool.hold == 768 && !pool.probe(12, 3));
+    for (int i = 0; i < 18; ++i) active = pool.next(12, active, 24, 80, 100);
+    CHECK(active == 12 && pool.hold == 0 && pool.stable == 0);
+    PromptBudget constrained;
+    constrained.observe(1792, 2100);
+    CHECK(constrained.rows == 2048);
     PromptBudget budget;
     for (int i=0; i<8; ++i) budget.observe(2048, 2200);
     CHECK(budget.rows == 2048);

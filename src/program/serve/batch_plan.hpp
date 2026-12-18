@@ -429,7 +429,16 @@ public:
 /// one a random share so the fit sees several widths at each concurrency.
 /// Adapted from NInfer (Apache-2.0), src/models/common/speculative/cost_model.cpp and controller.cpp.
 // Keep cost fits independent across occupancy changes.
-inline int draft_cost_bin(int active) { return active <= 2 ? 0 : active <= 4 ? 1 : 2; }
+inline int draft_cost_bin(int active, int64_t mean_history = 0) {
+    const int depth = mean_history < 32768 ? 0 : mean_history < 131072 ? 1 : 2;
+    return 3 * depth + (active <= 2 ? 0 : active <= 4 ? 1 : 2);
+}
+
+// A one-row trim may avoid a new graph shape. Never pad or take a mandatory
+// anchor away. Prefer a familiar width only within 0.5% of predicted throughput.
+inline bool reuse_window_width(int rows, int familiar, double smaller, double best) {
+    return rows > 1 && familiar == rows - 1 && smaller >= best * 0.995;
+}
 
 class DraftCost {
 public:
@@ -444,6 +453,7 @@ public:
     /// A window of `rows` rows took `ms`.
     void observe(int rows, double ms) {
         if (rows < 1 || !(ms > 0.0) || !std::isfinite(ms)) return;
+        last_rows_ = rows;
         // relative rows (features / ms against 1): every window weighs the same whatever its cost
         const double f[3] = {1.0 / ms, (double) rows / ms, uniq(rows) / ms};
         for (int i = 0; i < 3; ++i) {
@@ -465,7 +475,7 @@ public:
     /// Every slot's rows (one at least, `most` at most) from each slot's chances that its drafts 1.. are all accepted
     /// (joint[i][j], falling in j): the drafts taken in order of their chance while the expected tokens a ms grow.
     /// rounds_: the calls so far, for the exploration rounds before the fit holds.
-    std::vector<int> shares(const std::vector<std::vector<double>>& joint, int most, int cap, double price = 1.0) {
+    std::vector<int> shares(const std::vector<std::vector<double>>& joint, int most, int cap, double price = 1.0, bool reuse = false) {
         const int n = (int) joint.size();
         std::vector<int> out((size_t) n, 1);
         ++rounds_;
@@ -482,6 +492,7 @@ public:
             // optional rows is scaled, leaving the measured fit unbiased.
             const double base = predict(n);
             double tok = n, best = n / (base + draft_ms_);
+            double previous = best, smaller = 0;
             take = 0;
             for (int m = 1; m <= room; ++m) {
                 tok += marg[(size_t) m - 1].first;
@@ -489,10 +500,13 @@ public:
                 const double priced = price == 1.0 ? cost : base + price * (cost - base);
                 const double v = tok / (priced + draft_ms_);
                 if (v > best) {
+                    smaller = previous;
                     best = v;
                     take = m;
                 }
+                previous = v;
             }
+            if (reuse && take > 0 && reuse_window_width(n + take, last_rows_, smaller, best)) --take;
         }
         for (int m = 0; m < take; ++m) ++out[(size_t) marg[(size_t) m].second];
         return out;
@@ -537,7 +551,7 @@ private:
         ok_ = true;
     }
     static constexpr int64_t kMinWindows = 24;
-    int e_ = 0, k_ = 0;
+    int e_ = 0, k_ = 0, last_rows_ = 0;
     double m_[3][3] = {}, v_[3] = {}, p_[3] = {}, w_ = 0.0;
     double draft_ms_ = 0.0;
     int64_t n_ = 0, nd_ = 0, rounds_ = 0;
