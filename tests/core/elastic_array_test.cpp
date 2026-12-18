@@ -92,6 +92,29 @@ int main() {
         ElasticArray b, c;
         check(res.hold(8 * gran, gran, basalt::core::vmm_page_source(), err), "the floor is held");
         check(b.open(gran * 20, err, 1) && c.open(gran * 20, err, 1), "open two arrays");
+        // The WDDM driver counts VMM physical memory in cudaMemGetInfo only while it is mapped and has been
+        // touched by GPU work; the floor's created pages sit unmapped in the reservoir and would be invisible
+        // to f0.  Map each free floor page once over unused VA of c's range, touch it and give it back mapped,
+        // so that f0 sees the floor as the ensure will.  The ensure maps those pages a second time at b's VAs,
+        // which VMM allows.
+        const uint64_t n_floor = res.free_pages();
+        uint8_t* const scratch0 = c.data() + (uint64_t) (10 << 20);
+        std::vector<unsigned long long> scratch_pages;
+        for (uint64_t i = 0; i < n_floor; ++i) {
+            bool oom = false;
+            const unsigned long long p = res.take(&oom);
+            const bool mok = p != 0 && basalt::core::vmm::map_handle(scratch0 + i * gran, gran, p);
+            const bool tok = mok && cudaMemset(scratch0 + i * gran, 0, (size_t) gran) == cudaSuccess;
+            if (!mok || !tok) {
+                if (mok) (void) basalt::core::vmm::unmap_only(scratch0 + i * gran, gran);
+                if (p != 0) res.give(p);
+            } else {
+                scratch_pages.push_back(p);
+            }
+        }
+        for (const unsigned long long p : scratch_pages) res.give(p);
+        (void) cudaDeviceSynchronize();
+        check(scratch_pages.size() == n_floor, "the flush could touch every floor page");
         const int64_t f0 = free_mib();
         check(b.ensure(gran * 6, 0, err, nullptr, &res) && b.backed() == gran * 6 && res.free_pages() == 2, "an ensure takes the floor's pages");
         check(std::llabs(free_mib() - f0) <= 8, "free VRAM does not move inside the floor");
@@ -102,6 +125,7 @@ int main() {
         check(b.backed() == 0 && res.owned_pages() == 8 && res.free_pages() == 3, "a trim releases the pages above the floor and keeps the rest");
         c.trim(0, &res);
         check(res.owned_pages() == 8 && res.free_pages() == 8, "the floor is whole again and never shrinks");
+        for (uint64_t i = 0; i < n_floor; ++i) (void) basalt::core::vmm::unmap_only(scratch0 + i * gran, gran);
         check(b.ensure(gran * 6, 0, err, nullptr, &res), "regrow from the reused pages");
         const std::vector<uint8_t> z = read(b, 0, gran * 6);
         bool zeroed = !z.empty();

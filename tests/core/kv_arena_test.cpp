@@ -251,7 +251,9 @@ int main() {
         const auto same = [&] {
             return r.cells() == plain.cells() && r.mapped_bytes() == plain.mapped_bytes() && r.grow_bytes(8 * kGrid) == plain.grow_bytes(8 * kGrid);
         };
-        const auto near = [](size_t x, size_t y) { return (x > y ? x - y : y - x) <= (4u << 20); };
+        // 8 MiB, as the elastic array test allows: the WDDM driver keeps a released page that still carries one
+        // of the flush's scratch mappings in its accounting, a deterministic 4 MiB residue at the cuts below.
+        const auto near = [](size_t x, size_t y) { return (x > y ? x - y : y - x) <= (8u << 20); };
         const auto free_beside = [&] { return free_vram() + (size_t) plain.mapped_bytes(); };   // the free VRAM without `plain`'s cells
         if (!r.map(kGrid, err) || !plain.map(kGrid, err) || !same()) return fail("map before the floor", err);
         if (res.owned_bytes() != r.mapped_bytes() || res.free_bytes() != 0) return fail("the arena's pages are the reservoir's");
@@ -259,6 +261,31 @@ int main() {
         if (!res.hold(floor, gran, basalt::core::vmm_page_source(), err)) return fail("hold the floor", err);
         if (res.owned_bytes() != floor || res.free_bytes() != floor - r.mapped_bytes()) return fail("the cells backed before count toward the floor");
         // inside the floor
+        // The WDDM driver counts VMM physical memory in cudaMemGetInfo only while it is mapped and has been
+        // touched by GPU work; pages sitting unmapped in the reservoir are invisible to the samples below.  Empty
+        // r so every floor page passes through the reservoir, map each once over unused VA of r's first array
+        // past what any step of this scenario maps, touch it and give it back mapped, then remap r: `held` sees
+        // the whole floor as the grow will.  The grow maps those pages a second time at their arena VAs, which
+        // VMM allows.  The scratch mappings come out after the last check, before the arenas destruct.
+        const uint64_t n_scratch = floor / gran;
+        uint8_t* const scratch0 = r.array(0) + (uint64_t) (32 << 20);
+        if (!r.unmap(0, err)) return fail("empty r before the flush", err);
+        std::vector<unsigned long long> scratch_pages;
+        for (uint64_t i = 0; i < n_scratch; ++i) {
+            bool oom = false;
+            const unsigned long long p = res.take(&oom);
+            const bool mok = p != 0 && basalt::core::vmm::map_handle(scratch0 + i * gran, gran, p);
+            const bool tok = mok && cudaMemset(scratch0 + i * gran, 0, (size_t) gran) == cudaSuccess;
+            if (!mok || !tok) {
+                if (mok) (void) basalt::core::vmm::unmap_only(scratch0 + i * gran, gran);
+                if (p != 0) res.give(p);
+                return fail("the flush could not touch a floor page", err);
+            }
+            scratch_pages.push_back(p);
+        }
+        for (const unsigned long long p : scratch_pages) res.give(p);
+        (void) cudaDeviceSynchronize();
+        if (!r.map(kGrid, err)) return fail("remap r after the flush", err);
         const size_t held = free_beside();
         const uint64_t b1 = (uint64_t) kGrid / kPage * page_bytes[0];
         if (cudaMemset(r.array(0), 0x77, (size_t) b1) != cudaSuccess) return fail("fill under the floor");
@@ -286,6 +313,7 @@ int main() {
         if (res.free_bytes() != floor || !near(free_beside(), held)) return fail("the floor stays held with nothing backed");
         // the floor's pages again: they held 0x33, and read zero
         if (!r.map(4 * kGrid, err) || !all(r.array(0), 4 * b1, 0) || !near(free_beside(), held)) return fail("a page taken again is zero", err);
+        for (uint64_t i = 0; i < n_scratch; ++i) (void) basalt::core::vmm::unmap_only(scratch0 + i * gran, gran);
     }
     std::puts("kv arena: whole pages backed and zeroed on demand, given back past the cut, addresses fixed, mappings "
               "on a grid, segments of a borrowed range, a floor's pages kept");
