@@ -55,6 +55,33 @@ void KvArena::refund(const Extent& x) {
     } else budget_->device -= x.bytes;
 }
 
+namespace {
+// the cards' reservoirs by device (set while a start makes its sessions, on its one thread)
+std::vector<KvReservoir*>& card_reservoirs() {
+    static std::vector<KvReservoir*> by_device;
+    return by_device;
+}
+}  // namespace
+
+void KvArena::set_card_reservoir(int device, KvReservoir* reservoir) {
+    if (device < 0) return;
+    std::vector<KvReservoir*>& r = card_reservoirs();
+    if ((size_t) device >= r.size()) r.resize((size_t) device + 1, nullptr);
+    r[(size_t) device] = reservoir;
+}
+
+namespace {
+// the current device's reservoir, as set_card_reservoir left it (null: none)
+KvReservoir* current_card_reservoir() {
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        dev = -1;
+    }
+    return dev >= 0 && (size_t) dev < card_reservoirs().size() ? card_reservoirs()[(size_t) dev] : nullptr;
+}
+}  // namespace
+
 KvArena::~KvArena() { close(); }
 
 bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64_t page_cells, std::string& err,
@@ -64,8 +91,9 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
         err = "KvArena: empty layout";
         return false;
     }
-    flat_ = !vmm::supported() || (gran_ = vmm::granularity()) == 0;
-    if (flat_) gran_ = 2ull << 20;   // the same rounding as a typical VMM granularity
+    flat_ = !vmm::supported() || vmm::granularity() == 0;
+    gran_ = map_granularity();
+    reservoir_ = current_card_reservoir();
     pages_ = pages;
     page_cells_ = page_cells;
     for (size_t i = 0; i < page_bytes.size(); ++i) {
@@ -93,6 +121,35 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
     return true;
 }
 
+bool KvArena::open_at(const std::vector<uint8_t*>& bases, const std::vector<uint64_t>& page_bytes, int64_t pages,
+                      int64_t page_cells, std::string& err) {
+    close();
+    if (pages <= 0 || page_cells <= 0 || page_bytes.empty() || bases.size() != page_bytes.size() ||
+        std::find(page_bytes.begin(), page_bytes.end(), 0ull) != page_bytes.end()) {
+        err = "KvArena: empty layout";
+        return false;
+    }
+    flat_ = false;
+    gran_ = vmm::supported() ? vmm::granularity() : 0;
+    if (gran_ == 0) { err = "KvArena: a borrowed range needs virtual memory management"; return false; }
+    reservoir_ = current_card_reservoir();
+    pages_ = pages;
+    page_cells_ = page_cells;
+    for (size_t i = 0; i < page_bytes.size(); ++i) {
+        Array a;
+        a.page_bytes = page_bytes[i];
+        a.reserved = (page_bytes[i] * (uint64_t) pages + gran_ - 1) / gran_ * gran_;
+        if (bases[i] == nullptr || (uint64_t) (uintptr_t) bases[i] % gran_ != 0) {
+            err = "KvArena: a borrowed range does not start on a granule";
+            close();
+            return false;
+        }
+        a.base = bases[i];
+        arrays_.push_back(a);
+    }
+    return true;
+}
+
 void KvArena::set_contents(size_t i, std::vector<uint8_t> bytes) {
     if (i < arrays_.size()) arrays_[i].contents = std::move(bytes);
 }
@@ -104,22 +161,42 @@ void KvArena::close() {
             cudaFree(a.base);
             continue;
         }
-        for (const Extent& x : a.extents)
-            if (vmm::unmap(a.base + x.off, x.bytes, x.handle)) refund(x);
+        for (const Extent& x : a.extents) {
+            bool ok;
+            if (x.res && reservoir_) {   // the page goes back to the reservoir; its mapping alone is released
+                ok = vmm::unmap_only(a.base + x.off, x.bytes);
+                if (ok) reservoir_->give(x.handle);
+            } else {
+                ok = vmm::unmap(a.base + x.off, x.bytes, x.handle);
+            }
+            if (ok) refund(x);
+        }
         vmm::release_range(a.base, a.reserved);
     }
     arrays_.clear();
     budget_.reset();
     host_bytes_ = 0;
+    reservoir_ = nullptr;
     cells_ = 0;
     pages_ = 0;
 }
 
+uint64_t KvArena::map_granularity() {
+    const uint64_t g = vmm::supported() ? vmm::granularity() : 0;
+    return g != 0 ? g : 2ull << 20;   // a flat arena: the same rounding as a typical VMM granularity
+}
+
+uint64_t KvArena::array_bytes(uint64_t page_bytes, uint64_t tail_bytes, int64_t pages, int64_t page_cells, int64_t margin_cells,
+                              uint64_t gran, int64_t cells) {
+    const auto whole = [gran](uint64_t b) { return (b + gran - 1) / gran * gran; };
+    const int64_t want = cells > 0 ? cells + margin_cells : 0;
+    const int64_t n = std::min<int64_t>(pages, (want + page_cells - 1) / page_cells);
+    if (n == 0) return 0;
+    return std::min(whole(page_bytes * (uint64_t) pages + tail_bytes), whole((uint64_t) n * page_bytes + tail_bytes));
+}
+
 uint64_t KvArena::need(const Array& a, int64_t cells) const {
-    const int64_t want = cells > 0 ? cells + margin_ : 0;
-    const int64_t pages = std::min<int64_t>(pages_, (want + page_cells_ - 1) / page_cells_);
-    if (pages == 0) return 0;
-    return std::min(a.reserved, ((uint64_t) pages * a.page_bytes + a.tail_bytes + gran_ - 1) / gran_ * gran_);
+    return array_bytes(a.page_bytes, a.tail_bytes, pages_, page_cells_, margin_, gran_, cells);
 }
 
 void KvArena::recount() {
@@ -161,23 +238,54 @@ bool KvArena::map(int64_t cells, std::string& err) {
             // Split an extent exactly at the shared cap. The address range and cell format remain unchanged.
             const bool host = budget_ && !budget_->room();
             if (budget_ && !host) end = at + budget_->gpu_charge(end - at);
-            const unsigned long long h = flat_ ? 1ull : host ? vmm::map_host(a.base + at, end - at)
-                                                              : vmm::map(a.base + at, end - at);
-            if (h == 0) {
-                (void) cudaGetLastError();
-                recount();
-                if (host) {
-                    err = "cannot pin " + std::to_string((end - at) >> 20) + " MiB of system RAM for elastic KV" +
-                          platform::commit_headroom_note();
+            // A card's reservoir backs the device pages, one granule at a time, once an array's first device extent
+            // took one from it: those pages go back to the reservoir on `unmap`, not to the driver.  A host extent
+            // (past the shared cap) is pinned RAM and never touches it.
+            const bool from_res = !flat_ && !host && reservoir_ && reservoir_->active() && (a.extents.empty() || a.res_paged);
+            if (from_res) {
+                bool oom = false;
+                const size_t first = a.extents.size();
+                for (uint64_t g = at; g < end; g += gran_) {
+                    const unsigned long long p = reservoir_->take(&oom);
+                    if (p == 0 || !vmm::map_handle(a.base + g, gran_, p)) {
+                        if (p != 0) {
+                            (void) vmm::unmap_only(a.base + g, gran_);
+                            reservoir_->give(p);
+                        }
+                        while (a.extents.size() > first) {   // the granules of this extent already mapped go back
+                            const Extent x = a.extents.back();
+                            (void) vmm::unmap_only(a.base + x.off, x.bytes);
+                            reservoir_->give(x.handle);
+                            a.extents.pop_back();
+                        }
+                        recount();
+                        (void) cudaGetLastError();
+                        err = oom ? std::string(kKvNoVram) + " (the card gave no page for the KV pools)"
+                                  : "the card's KV page could not be mapped";
+                        return false;
+                    }
+                    a.extents.push_back({g, gran_, p, false, true});
+                }
+                a.res_paged = true;
+            } else {
+                const unsigned long long h = flat_ ? 1ull : host ? vmm::map_host(a.base + at, end - at)
+                                                                 : vmm::map(a.base + at, end - at);
+                if (h == 0) {
+                    (void) cudaGetLastError();
+                    recount();
+                    if (host) {
+                        err = "cannot pin " + std::to_string((end - at) >> 20) + " MiB of system RAM for elastic KV" +
+                              platform::commit_headroom_note();
+                        return false;
+                    }
+                    size_t fb = 0, tb = 0;
+                    (void) basalt::core::gpu_mem_info(&fb, &tb);
+                    err = std::string(kKvNoVram) + " (" + std::to_string(fb >> 20) + " MiB free, " +
+                          std::to_string((end - at) >> 20) + " MiB wanted)";
                     return false;
                 }
-                size_t fb = 0, tb = 0;
-                (void) basalt::core::gpu_mem_info(&fb, &tb);
-                err = std::string(kKvNoVram) + " (" + std::to_string(fb >> 20) + " MiB free, " +
-                      std::to_string((end - at) >> 20) + " MiB wanted)";
-                return false;
+                a.extents.push_back({at, end - at, h, host});
             }
-            a.extents.push_back({at, end - at, h, host});
             if (host) {
                 budget_->host += end - at;
                 budget_->peak_host = std::max(budget_->peak_host, budget_->host);
@@ -217,13 +325,23 @@ bool KvArena::unmap(int64_t cells, std::string& err) {
                 synced = true;
             }
             const Extent x = a.extents.back();
-            if (!flat_ && !vmm::unmap(a.base + x.off, x.bytes, x.handle)) {
-                recount();
-                err = "the driver refused to release a KV pool mapping";
-                return false;
+            bool ok = true;
+            if (!flat_) {
+                if (x.res && reservoir_) {   // the page goes back to the reservoir; its mapping alone is released
+                    ok = vmm::unmap_only(a.base + x.off, x.bytes);
+                    if (ok) reservoir_->give(x.handle);
+                } else {
+                    ok = vmm::unmap(a.base + x.off, x.bytes, x.handle);
+                }
+                if (!ok) {
+                    recount();
+                    err = "the driver refused to release a KV pool mapping";
+                    return false;
+                }
             }
             refund(x);
             a.extents.pop_back();
+            if (a.extents.empty()) a.res_paged = false;   // the next device extent decides again where the pages come from
         }
     }
     recount();
@@ -241,3 +359,5 @@ uint64_t KvArena::unmap_bytes(int64_t cells) const {
 }
 
 }  // namespace basalt::core
+
+

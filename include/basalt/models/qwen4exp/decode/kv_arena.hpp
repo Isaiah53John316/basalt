@@ -4,7 +4,13 @@
 // pages in use are backed by VRAM or pinned RAM.  The addresses never move, so the captured graphs and every kernel argument that
 // points into a pool stay valid; mapping more pages or giving the tail back changes only the backing.  The pools'
 // layout is page-major ([page][kv_head][page_size][...]), so the first `n` pages of every array are a prefix of it.
+//
+// The arena is the layout: which bytes of each array a count of cells needs, and where a mapping starts and ends.  It maps
+// and gives back the pages itself: from the driver, or with a KV floor held (--kv-pool full|N) from the card's
+// core::KvReservoir.  Under a shared budget (--kv-vram-mib) the bytes past the cap are pinned system RAM instead.
 #pragma once
+
+#include "basalt/core/kv_reservoir.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -49,12 +55,23 @@ public:
     KvArena(const KvArena&) = delete;
     KvArena& operator=(const KvArena&) = delete;
 
+    /// The reservoir of a card's KV pages (a KV floor, --kv-pool full|N): every arena opened on `device` while one is set
+    /// takes its pages from it and gives them back to it, the same cells at the same cuts as without one, so the card's
+    /// sessions share one floor.  Null clears it: the arenas opened from then on map their own.  The reservoir outlives
+    /// the arenas opened with it.
+    static void set_card_reservoir(int device, KvReservoir* reservoir);
+
     /// Reserves one range per array, `page_bytes[i] * pages + tail_bytes[i]` bytes each (rounded up to the
     /// granularity).  The tail is a few rows past the last page that an array keeps once it has any page (the
     /// indexer's spare rows).  Nothing is backed yet.  Without the driver's virtual memory management each range is
     /// allocated whole instead (flat): `map` then only zeroes, `unmap` gives nothing back, and `grow_bytes` is 0.
     bool open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64_t page_cells, std::string& err,
               const std::vector<uint64_t>& tail_bytes = {});
+    /// The same arrays on ranges another (not flat) arena reserved (`bases`, each `page_bytes[i] * pages` bytes rounded up
+    /// to the granularity, starting on a granule): this arena backs and gives back pages there, and never releases the
+    /// ranges.  The owner outlives it; no two arenas back the same bytes.
+    bool open_at(const std::vector<uint8_t*>& bases, const std::vector<uint64_t>& page_bytes, int64_t pages,
+                 int64_t page_cells, std::string& err);
     /// Array `i` is a table, not a cache: every byte `map` backs is filled from `bytes` (from the same offset)
     /// instead of zeroed, as far as `bytes` reaches.
     void set_contents(size_t i, std::vector<uint8_t> bytes);
@@ -79,8 +96,18 @@ public:
     int64_t max_cells() const { return pages_ * page_cells_; }
     /// The cells every array has backed now (a whole number of pages).
     int64_t cells() const { return cells_; }
+    /// What an array of `pages` pages of `page_bytes` (`page_cells` cells each) and a tail of `tail_bytes` maps to back the
+    /// first `cells` cells and `margin_cells` past them: whole pages and whole granules of `gran` bytes, at most the array.
+    static uint64_t array_bytes(uint64_t page_bytes, uint64_t tail_bytes, int64_t pages, int64_t page_cells, int64_t margin_cells,
+                                uint64_t gran, int64_t cells);
+    /// The granule an arena on the current device maps in: the VMM granularity, or 2 MiB where an arena is allocated whole.
+    static uint64_t map_granularity();
     /// Total backing across tiers now, and what backing the first `cells` cells takes.
     uint64_t mapped_bytes() const;
+    /// The bytes array `i` has backed now.
+    uint64_t mapped_bytes(size_t i) const { return i < arrays_.size() ? arrays_[i].mapped() : 0; }
+    /// The address granularity ranges are reserved and backed in.
+    uint64_t granularity() const { return gran_; }
     uint64_t bytes_for(int64_t cells) const;
     /// The bytes `map(cells)` would add across tiers (0 when already covered).
     uint64_t grow_bytes(int64_t cells) const;
@@ -96,17 +123,18 @@ public:
     uint64_t unmap_bytes(int64_t cells) const;
 
 private:
-    struct Extent { uint64_t off, bytes; unsigned long long handle; bool host = false; };
+    struct Extent { uint64_t off, bytes; unsigned long long handle; bool host = false, res = false; };
     std::shared_ptr<KvBudget> budget_;
     uint64_t host_bytes_ = 0;
     void refund(const Extent& x);
     struct Array {
-        uint8_t* base = nullptr;
+        uint8_t* base = nullptr;   // the reserved address range (or the whole allocation when flat)
         uint64_t page_bytes = 0;
         uint64_t tail_bytes = 0;
         uint64_t reserved = 0;
         std::vector<uint8_t> contents;
         std::vector<Extent> extents;   // back to back from offset 0
+        bool res_paged = false;   // its device extents come from the card's reservoir until it holds none again
         uint64_t mapped() const { return extents.empty() ? 0 : extents.back().off + extents.back().bytes; }
     };
     uint64_t need(const Array& a, int64_t cells) const;
@@ -119,7 +147,8 @@ private:
     bool ring_ = false;
     int64_t margin_ = 0;
     uint64_t gran_ = 0;
-    bool flat_ = false;   // no virtual memory management: every range is one cudaMalloc, backed from the start
+    bool flat_ = false;   // no virtual memory management: every range is one allocation, backed from the start
+    KvReservoir* reservoir_ = nullptr;   // the card's, as set when the arena was opened
 };
 
 }  // namespace basalt::core

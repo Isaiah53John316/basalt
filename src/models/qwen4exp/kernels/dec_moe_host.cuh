@@ -10,7 +10,8 @@ void dec_moe_route(const DmRouteArgs& a, void* stream) {
         basalt::log::error("basalt", "dec_moe_route: %d entries / n_embd %d", a.n_tok * a.k, a.n_embd);
         std::exit(1);
     }
-    const dim3 grid((unsigned) dec_moe_route_blocks(a.n_tok, a.n_embd));
+    const int blocks = (a.mode == 1 && a.xq == nullptr && a.sh_gw == nullptr) ? 1 : dec_moe_route_blocks(a.n_tok, a.n_embd);
+    const dim3 grid((unsigned) blocks);
     dm_route_kernel<<<grid, kDmThreads, 0, (cudaStream_t) stream>>>(a);
     check("dec_moe_route");
 }
@@ -35,7 +36,8 @@ bool dec_moe_glue_ok(const NativeExpertLayout& L) {
         default: break;
     }
     const bool t1 = L.gu_type == 8 || L.gu_type == 40 || L.gu_type == 13 || L.gu_type == 14;   // gate/up without gu2 row pairs: dm_glue_gu1_kernel
-    const bool width = L.n_ff == 640 || (L.n_ff == 512 && L.n_embd == 2048 && L.gu_type == 40 && L.d_type == 40 && L.up_type == L.gu_type);
+    const bool width = native_expert_supported(L.gu_type, L.d_type, L.n_embd, L.n_ff, L.up_type) &&
+                       (L.n_ff == 640 || (L.n_ff == 512 && L.n_embd == 2048 && L.gu_type == 40 && L.d_type == 40 && L.up_type == L.gu_type));
     return (tg || t1) && td && (t1 || gu2_usable(L)) && width && native_grouped_gu2() >= 2 && !iq_old_kernels() && !native_grouped_v1() &&
            native_expert_phase() == 0;
 }
@@ -275,8 +277,7 @@ bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, i
     // the peer's persistent kernel takes experts up to 640 wide in 32-value steps (s_hq holds 20 blocks an entry;
     // dm_down_item runs widths other than 640 a warp a row); CUDA0's own share
     // runs the grouped kernels, which take the widths native_expert_supported names
-    const bool width = peer ? n_ff == 640 || (n_ff < 640 && n_ff % 32 == 0 && native_expert_supported(gu_type, d_type, n_embd, n_ff))
-                            : native_expert_supported(gu_type, d_type, n_embd, n_ff);
+    const bool width = native_expert_supported(gu_type, d_type, n_embd, n_ff) && (!peer || (n_ff <= 640 && n_ff % 32 == 0));
     return pair && gu && d && width && n_embd % 256 == 0 && !iq_old_kernels() && !native_grouped_v1();
 }
 
