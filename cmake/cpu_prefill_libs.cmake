@@ -55,6 +55,7 @@ if(BUILD_TESTING)
 endif()
 
 add_library(kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu/pool.cpp
+            src/kernels/cpu/pool_tune.cpp
             src/kernels/cpu/cpu_quota.cpp src/kernels/cpu/expert_layout.cpp src/kernels/cpu/q2_avx2.cpp
             src/kernels/cpu/q2_avx2_vnni.cpp)
 target_include_directories(kernels_cpu PUBLIC include)
