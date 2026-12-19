@@ -200,6 +200,19 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream, bool chain = 
     }
     std::memcpy(L.tm, maps, sizeof L.tm);
     L.nu = a.xq != nullptr && a.w_router == nullptr ? CN_MIN_NU : 0;   // whole q8_1 blocks
+#ifdef HC_FUSED_VARIANT
+    // two CTAs an SM in the compact 48 KB form (int8-row, no router): the 35-SM class's card fills with them
+    const int hc2_mode = (int) basalt::core::exp_flag("hc_2cta", 2);
+    const int hc2_max_t = hc2_mode >= 2 ? MAXT : (hc2_mode == 1 ? 4 : 0);
+    const bool use_2cta = a.i8_down != nullptr && a.w_router == nullptr && g_dbg == nullptr &&
+                          a.T >= 1 && a.T <= hc2_max_t;
+    if (use_2cta) {
+        L.nb = d.sms * 2;
+        if (L.nu == 0) L.nu = CN_MIN_NU;
+        launch_pdl(kKernels2Cta[a.T - 1], dim3((unsigned) L.nb), dim3(THREADS), (size_t) SMEM_2CTA,
+                   (cudaStream_t) stream, L);
+    } else
+#endif
     launch_pdl(kKernels[a.i8_down != nullptr ? 1 : 0][g_dbg != nullptr ? 1 : 0][a.T - 1], dim3((unsigned) L.nb), dim3(THREADS), (size_t) SMEM,
                (cudaStream_t) stream, L);
     const cudaError_t e = cudaGetLastError();
@@ -367,12 +380,6 @@ void HC_FUSED_READ(const HcFusedArgs& a, void* stream) {
             std::exit(1);
         }
         return;
-    }
-#endif
-#ifdef HC_FUSED_VARIANT
-    if (a.w_router != nullptr) {
-        basalt::log::error("basalt", "hc_fused_read: the router part is built at Flash-Next's width only");
-        std::exit(1);
     }
 #endif
     if (a.n_embd != N) {

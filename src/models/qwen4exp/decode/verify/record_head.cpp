@@ -53,7 +53,7 @@ bool Verifier::WindowRecorder::head() {
                 h.T = T; h.R = Rt(0); h.R_out = Rt(0); h.apply = true; h.bo_prev = v_.bo_; h.inj_prev = v_.inj2_;
                 h.w_norm = (const float*) hn->data; h.w_down = (const uint16_t*) hd->data; h.w_up = (const uint16_t*) hu->data;
                 h.eps = EPS; h.lo = v_.lo_; h.rs = v_.rs_; h.mixed = v_.head_mixed_; h.xn = v_.xn_;
-                const bool head_i8 = v_.head_ != nullptr && v_.head_->loaded() && v_.head_->i8() != nullptr &&
+                const bool head_i8 = v_.head_ != nullptr && v_.head_->loaded() && v_.head_->i8p() != nullptr &&
                                      !v_.hs_two_ && v_.hs_rows_ <= 0;
                 if (head_i8) {
                     head_q8 = true;   // w8a8_quantize immediately overwrites v_.xq_ from head_mixed_

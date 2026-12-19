@@ -387,6 +387,10 @@ const DevInfo& dev_info() {
                 d.ok = d.ok && cudaFuncSetAttribute(kWideX[t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
                 d.ok = d.ok && cudaFuncSetAttribute(kWideX8[t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
             }
+#ifdef HC_FUSED_VARIANT
+            for (int t = 0; t < MAXT && d.ok; ++t)
+                d.ok = cudaFuncSetAttribute(kKernels2Cta[t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_2CTA) == cudaSuccess;
+#endif
             cudaGetLastError();
             d.checked.store(true, std::memory_order_release);
         }

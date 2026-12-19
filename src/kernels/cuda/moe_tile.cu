@@ -8,6 +8,7 @@
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
+#include "basalt/core/diag.hpp"
 #include "kernels/cuda/expert_tma.cuh"
 
 #include <cuda_bf16.h>
@@ -72,6 +73,15 @@ using Down = xt::TmaCfg<kFf, 4, 8, 2, false, 256, 4>;
 using DownBulk = xt::TmaCfg<kFf, 2, 8, 2, false, kFf, 1>;
 using DownWide = xt::TmaCfg<kFf, 8, 16, 2>;
 constexpr int kWideDown = 1024;
+// The 5060 Ti class's tuned tile shapes (huimengya's turbo fork, moe_cfg 1..5; 0 keeps the shapes above): the S shapes
+// carry the small windows' few experts at two or three blocks an SM, S5 with 512-value stages (288-byte bursts).
+using GateUpS1 = xt::TmaCfg<kHidden, 4, 8, 2, true, 256, 4>;    // 40.0 KB -> 2 blk/SM
+using GateUpS2 = xt::TmaCfg<kHidden, 4, 8, 3, false, 256, 4>;   // 40.4 KB -> 2 blk/SM (f16 act)
+using GateUpS3 = xt::TmaCfg<kHidden, 4, 8, 2, false, 256, 2>;   // 26.9 KB -> 3 blk/SM (f16 act)
+using GateUpS4 = xt::TmaCfg<kHidden, 2, 8, 3, false, 256, 2>;   // 26.6 KB -> 3 blk/SM, CW=2 finer tiles
+using GateUpS5 = xt::TmaCfg<kHidden, 2, 8, 2, false, 512, 4>;   // 35.1 KB -> 2 blk/SM, KS=512 (288B bursts)
+using DownS3 = xt::TmaCfg<kFf, 4, 8, 2, false, 256, 2>;
+using DownS4 = xt::TmaCfg<kFf, 2, 8, 2, false, 256, 2>;
 // Integrated GPUs up to this SM count stream full-K weight slices via persistent bulk CTA copies with evict-first L2 hint.
 constexpr int kCompactSmMax = 64;
 
@@ -237,8 +247,20 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
         check("moe gate_up_tile");
         return;
     }
+    const int moe_cfg = (int) basalt::core::exp_flag("moe_cfg", 0);
     const bool small_bulk = p.pairs < kWideGateUp && compact_sm();
-    if (p.pairs < kWideGateUp && !small_bulk) {
+    if (moe_cfg >= 1 && moe_cfg <= 5 && p.pairs < kWideGateUp) {
+        if (moe_cfg == 1) {
+            gate_up_one<GateUpS1>(e, p, x, h, s);
+        } else {
+            const int words = rows * kHidden / 2;
+            launch_pdl(rows_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words, reinterpret_cast<uint32_t*>(xh));
+            if (moe_cfg == 2) gate_up_one<GateUpS2>(e, p, xh, h, s);
+            else if (moe_cfg == 3) gate_up_one<GateUpS3>(e, p, xh, h, s);
+            else if (moe_cfg == 4) gate_up_one<GateUpS4>(e, p, xh, h, s);
+            else gate_up_one<GateUpS5>(e, p, xh, h, s);
+        }
+    } else if (p.pairs < kWideGateUp && !small_bulk) {
         gate_up_one<GateUpSmall>(e, p, x, h, s);
     } else {
         const int words = rows * kHidden / 2;
@@ -274,8 +296,11 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
         return;
     }
     const cudaStream_t s = (cudaStream_t) stream;
+    const int moe_cfg = (int) basalt::core::exp_flag("moe_cfg", 0);
     if (p.pairs < kWideDown) {
-        if (compact_sm()) down_one<DownBulk>(e, p, h, y, s);
+        if (moe_cfg == 3 || moe_cfg == 5) down_one<DownS3>(e, p, h, y, s);
+        else if (moe_cfg == 4) down_one<DownS4>(e, p, h, y, s);
+        else if (compact_sm()) down_one<DownBulk>(e, p, h, y, s);
         else down_one<Down>(e, p, h, y, s);
     } else {
         down_one<DownWide>(e, p, h, y, s);

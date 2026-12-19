@@ -21,7 +21,7 @@ namespace {
 // against every token's q8_1 x. Lane (h, r, c) = (lane / 16, lane / 4 % 4, lane % 4) runs chain c (blocks c, c + 4, ..)
 // of row 4 w + r for tokens h, h + 2, ..: each block's exact integer dot, then acc = fmaf(d_x, dot, acc); the
 // chains end as ((c0 + c1) + (c2 + c3)) times the row's scale (native_mmvq's int8-row chain).
-template <int T>
+template <int T, bool COMPACT = false>
 __device__ void cn_dot_i8(const HcFusedArgs& a, const CnRows& w, int tid, const char* smem, uint64_t* bars, unsigned ph,
                           float* cnp, const float* s_dw) {
     constexpr int TH = (T + 1) / 2;
@@ -30,8 +30,8 @@ __device__ void cn_dot_i8(const HcFusedArgs& a, const CnRows& w, int tid, const 
     const int row = w.row0 + 4 * warp + r;
     const float dw = s_dw != nullptr ? s_dw[row - w.row0] : __ldg(reinterpret_cast<const float*>(a.i8_down + (size_t) LR * D) + row);
     mbar_wait(&bars[warp], ph);
-    const int8_t* qs = reinterpret_cast<const int8_t*>(smem + CN_XQOFF);
-    const float* xd = reinterpret_cast<const float*>(smem + CN_XDOFF);
+    const int8_t* qs = reinterpret_cast<const int8_t*>(smem + (COMPACT ? CN_WB : CN_XQOFF));
+    const float* xd = reinterpret_cast<const float*>(smem + (COMPACT ? (CN_WB + T * CN_W) : CN_XDOFF));
     const char* wr = smem + (4 * warp + r) * CN_W;
     float acc[TH];
 #pragma unroll
@@ -141,13 +141,20 @@ constexpr int UPCM_SL = 32;                    // row slots per stream
 constexpr int UPCM_CH = HC * UPCM_SL * 16;     // bytes per k-chunk
 constexpr int UPCM = LR / 16 * UPCM_CH;        // the slice's bytes
 __device__ __forceinline__ int up_w8_bytes(int nc) { return nc * UPGB8 > UPCM ? nc * UPGB8 : UPCM; }
+template <bool COMPACT = false>
 __device__ __forceinline__ UpSmem up_smem(char* smem, int nc, int T) {
     UpSmem u;
     u.lo = reinterpret_cast<float*>(smem + (size_t) up_w8_bytes(nc));
     u.rp = u.lo + T * LOS;
-    u.px = u.rp + T * HC * nc;
-    u.g = u.px + T * HC * nc;
-    u.sc = reinterpret_cast<uint16_t*>((reinterpret_cast<uintptr_t>(u.g + T * HC * nc) + 127) & ~(uintptr_t) 127);
+    if constexpr (COMPACT) {
+        u.px = nullptr;
+        u.g = u.lo;
+        u.sc = reinterpret_cast<uint16_t*>((reinterpret_cast<uintptr_t>(u.rp + T * HC * nc) + 15) & ~(uintptr_t) 15);
+    } else {
+        u.px = u.rp + T * HC * nc;
+        u.g = u.px + T * HC * nc;
+        u.sc = reinterpret_cast<uint16_t*>((reinterpret_cast<uintptr_t>(u.g + T * HC * nc) + 127) & ~(uintptr_t) 127);
+    }
     return u;
 }
 // An up item's shared memory at the widest slice and tile: the slice's area, UpSmem, then the scales' area (the 8-bit
@@ -166,25 +173,25 @@ __device__ void hc_up_tma(UpSlice sl, char* smem, uint16_t* sc, const CUtensorMa
 }
 
 // Before the down items are done: R' for the slice and R' * w_norm.
-template <int T>
+template <int T, bool COMPACT = false>
 __device__ void hc_up_pre(const HcFusedArgs& a, UpSlice sl, int tid, char* smem) {
     const int nc = sl.nc;
-    const UpSmem u = up_smem(smem, nc, T);
+    const UpSmem u = up_smem<COMPACT>(smem, nc, T);
     for (int idx = tid; idx < T * HC * nc; idx += THREADS) {
         const int k = idx / (HC * nc), rem = idx - k * HC * nc, c = rem / nc, dd = rem - c * nc;
         const int i = c * N + sl.c0 + dd;
         float rv = a.R[(size_t) k * D + i];
         if (a.apply) rv = fmaf(bo_at<T == 1>(a, k, sl.c0 + dd), 2.0f * sigmoidf_(a.inj_prev[k * HC + c] / (float) HC), rv);
         u.rp[idx] = rv;
-        u.px[idx] = rv * a.w_norm[i];
+        if constexpr (!COMPACT) u.px[idx] = rv * a.w_norm[i];
     }
 }
 
 // R' of the slice to the read's R.
-template <int T>
+template <int T, bool COMPACT = false>
 __device__ void hc_up_rout(const HcFusedArgs& a, UpSlice sl, int tid, char* smem) {
     const int nc = sl.nc, c0 = sl.c0;
-    const UpSmem u = up_smem(smem, nc, T);
+    const UpSmem u = up_smem<COMPACT>(smem, nc, T);
     for (int idx = tid; idx < T * HC * nc; idx += THREADS) {
         const int k = idx / (HC * nc), rem = idx - k * HC * nc, c = rem / nc, dd = rem - c * nc;
         a.R_out[(size_t) k * D + c * N + c0 + dd] = u.rp[idx];
@@ -209,16 +216,16 @@ __device__ __forceinline__ void split_f16(float a, float b, uint32_t& hi, uint32
 }
 // The up rows on tensor cores: lo and rs come from the down items' sums (cn_lo; `out`: this item writes the read's lo,
 // rs and inject), the slice from up_smem's chunk layout with warp w on slots 16 w .. 16 w + 15.  I8: the int8-row form.
-template <int T, bool DBG, bool I8>
+template <int T, bool DBG, bool I8, bool COMPACT = false>
 __device__ void hc_up_main_mma8(const HcFusedArgs& a, UpSlice sl, int tid, char* smem, unsigned long long* dbg, int b,
                                 const float* cnp, const float* cns, bool out, uint64_t* lbar, unsigned lph,
                                 uint64_t* wbar, unsigned wph, const float* s_udw) {
     static_assert(T <= 8, "one mma column per token");
     const int lane = tid & 31, warp = tid >> 5, nc = sl.nc, c0 = sl.c0, g = lane >> 2, t4 = lane & 3;
-    const UpSmem u = up_smem(smem, nc, T);
+    const UpSmem u = up_smem<COMPACT>(smem, nc, T);
     __shared__ float s_rsv8[MAXT * HC];
     cn_lo<T, DBG>(a, cnp, cns, tid, u.lo, LOS, s_rsv8, out, dbg, b, lbar, lph);
-    if (a.apply) hc_up_rout<T>(a, sl, tid, smem);   // every down item has read R (the down count is complete)
+    if (a.apply) hc_up_rout<T, COMPACT>(a, sl, tid, smem);   // every down item has read R (the down count is complete)
     mbar_wait(wbar, wph);   // the slice's 8-bit rows
     __syncthreads();
     float rsr[2][HC];
@@ -298,6 +305,7 @@ __device__ void hc_up_main_mma8(const HcFusedArgs& a, UpSlice sl, int tid, char*
         acc[3] = fmaf(s1, gh[3] + gl[3], acc[3]);
     }
     }
+    if constexpr (COMPACT) __syncthreads();   // u.lo (now reused as u.g) is dead after mma
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int k = 2 * t4 + (j & 1);
@@ -307,7 +315,8 @@ __device__ void hc_up_main_mma8(const HcFusedArgs& a, UpSlice sl, int tid, char*
         float rsc = rsr[j & 1][0];
 #pragma unroll
         for (int cc = 1; cc < HC; ++cc) rsc = c == cc ? rsr[j & 1][cc] : rsc;
-        const float x = u.px[idx] * rsc;
+        const float px = COMPACT ? (u.rp[idx] * __ldg(a.w_norm + c * N + c0 + dd)) : u.px[idx];
+        const float x = px * rsc;
         u.g[idx] = x * sigmoidf_(acc[j]);
     }
     __syncthreads();
@@ -426,31 +435,31 @@ __device__ void hc_router_rows(const HcFusedArgs& a, const uint16_t* wsm, int e0
 template <bool DBG>
 __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int lane, uint32_t* cand,
                          unsigned long long* dbg, int b, const unsigned long long* tg, unsigned tag) {
-    float values[16];
+    float values[NE_PER_LANE];
     if (tg != nullptr) {
-        unsigned long long w[16];
+        unsigned long long w[NE_PER_LANE];
 #pragma unroll
-        for (int i = 0; i < 16; ++i) w[i] = ld_tagged_raw(tg + lane + i * 32);
+        for (int i = 0; i < NE_PER_LANE; ++i) w[i] = ld_tagged_raw(tg + lane + i * 32);
         tagged_settle(w, tag, [&](int i) { return tg + lane + i * 32; });
 #pragma unroll
-        for (int i = 0; i < 16; ++i) values[i] = __uint_as_float((unsigned) w[i]);
+        for (int i = 0; i < NE_PER_LANE; ++i) values[i] = __uint_as_float((unsigned) w[i]);
     } else {
 #pragma unroll
-        for (int i = 0; i < 16; ++i) values[i] = __ldcg(logits + lane + i * 32);
+        for (int i = 0; i < NE_PER_LANE; ++i) values[i] = __ldcg(logits + lane + i * 32);
     }
     float maximum = -INFINITY;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) maximum = max_ftz(maximum, values[i]);
+    for (int i = 0; i < NE_PER_LANE; ++i) maximum = max_ftz(maximum, values[i]);
     maximum = warp_max_ftz(maximum);
     float sum = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < NE_PER_LANE; ++i) {
         values[i] = expf_fast(sub_ftz(values[i], maximum));
         sum = add_ftz(sum, values[i]);
     }
     const float reciprocal = rcp_ftz(warp_sum_ftz(sum));
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < NE_PER_LANE; ++i) {
         values[i] = mul_ftz(values[i], reciprocal);
         if (isnan(values[i])) values[i] = -FLT_MAX;
     }
@@ -461,9 +470,9 @@ __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int 
     float bv = values[0];
     int be = lane;
 #pragma unroll
-    for (int i = 1; i < 16; ++i)
+    for (int i = 1; i < NE_PER_LANE; ++i)
         if (values[i] > bv) { bv = values[i]; be = lane + 32 * i; }
-    // theta: the lane maximum with exactly nine lane maxima before it
+    // theta: the lane maximum with exactly KT-1 lane maxima before it
     int rank = 0;
 #pragma unroll
     for (int m = 0; m < 32; ++m) {
@@ -478,7 +487,7 @@ __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int 
     // the candidates (not before theta is false), compacted into shared memory as (value bits, expert)
     unsigned mine = 0;
 #pragma unroll
-    for (int i = 0; i < 16; ++i)
+    for (int i = 0; i < NE_PER_LANE; ++i)
         if (!before(tv, te, values[i], lane + 32 * i)) mine |= 1u << i;
     const int cnt = __popc(mine);
     int off = cnt;
@@ -490,7 +499,7 @@ __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int 
     const int total = __shfl_sync(0xffffffffu, off, 31);
     off -= cnt;
 #pragma unroll
-    for (int i = 0; i < 16; ++i)
+    for (int i = 0; i < NE_PER_LANE; ++i)
         if (mine >> i & 1u) {
             cand[2 * off] = __float_as_uint(values[i]);
             cand[2 * off + 1] = (uint32_t) (lane + 32 * i);

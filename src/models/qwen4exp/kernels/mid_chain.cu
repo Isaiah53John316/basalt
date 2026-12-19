@@ -34,6 +34,7 @@ using namespace basalt::kernels;
 #define mkc MID_NS
 #include "attn_chain_kernel.cuh"
 #include "basalt/log.hpp"
+#include "basalt/core/diag.hpp"
 
 namespace basalt::kernels {
 bool tmap_2d(CUtensorMap* m, const void* base, CUtensorMapDataType ty, uint64_t cols, uint64_t rows, uint64_t stride, uint32_t box_c, uint32_t box_r);
@@ -68,6 +69,7 @@ struct MP {
     int lay;                             // bench: the launch's index in the stamp buffer
     int in_place;                        // MidChainArgs::in_place
     int rflag;                           // MidChainArgs::rec_flags
+    int mid_db;                          // 2-stage double-buffered pair/out for MID_N=2048 kNativeI8Row
 };
 // per-launch-set flag words: one per qkv tile, then the alpha/beta producers' count
 constexpr int NFLG = P_NTQ + 1;
@@ -78,7 +80,7 @@ enum { ST_ENTRY, ST_WAIT, ST_TILE0, ST_PAIR_REL = ST_TILE0 + 7, ST_PZ_REL = ST_P
 static_assert(ST_N == kMidStampPts, "stamp points");
 // the CTA's shared-memory tail: barriers, the IQ3_S grid, the layer's pointers and arguments
 struct MPerm {
-    uint64_t slot[P_SLOTS], ofull, rbar;
+    uint64_t slot[P_SLOTS], ofull, ofull2, rbar;
     uint32_t grid[512];
     const uint8_t *lwq, *lwz, *lwo, *lyq;
     float* lbo;
@@ -158,7 +160,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     if (tid == 0) tk = atomicInc(&p.cnt[2 * NCTR], (unsigned) (G - 1));   // arrival ticket; wraps, never cleared
     if (tid == 0) {
         for (int s = 0; s < P_SLOTS; ++s) mbar_init(&P.slot[s], 1);
-        mbar_init(&P.ofull, 1); mbar_init(&P.rbar, 1);
+        mbar_init(&P.ofull, 1); mbar_init(&P.ofull2, 1); mbar_init(&P.rbar, 1);
     }
     {   // the layer's arguments: one batch of independent loads, issued before any bulk copy
         constexpr int NR = (int) (sizeof(DecRecArgs) / 4);
@@ -217,7 +219,28 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             for (int oj = 0; oj < n_out; ++oj) pf_l2(i8row_scale(P.lwo, O_NOUT, P.geo.orow, (b + oj * G) * 16), 64);
     }
     // the out tile `ot` (16 rows) into the tile region; the next one is prefetched to L2
+    // 2-stage double-buffered out halves for the 2048-wide int8-row form (mid_db bit 1): each row's two halves land in
+    // their own regions on their own barriers, the consumer overlaps one half's compute with the other's copy
+    constexpr bool OUT_DB = (MID_N == 2048 && O_NIN == 4096 && FO == kNativeI8Row);
+    constexpr int OH_RS = one_row_stride(O_NIN / 2);
+    const bool use_out_db = OUT_DB && (p.mid_db & 2) != 0;
+    auto out_req_h = [&](int ot, int h) {
+        pfence();
+        uint64_t* bar = h == 0 ? &P.ofull : &P.ofull2;
+        char* dst = sm + (size_t) h * (16 * OH_RS);
+        mbar_expect_tx(bar, 16 * (P.geo.orow / 2));
+        for (int r = 0; r < 16; ++r)
+            bulk_w2s(dst + (size_t) r * OH_RS, P.lwo + (size_t) (ot * 16 + r) * P.geo.orow + (size_t) h * (P.geo.orow / 2),
+                     P.geo.orow / 2, bar);
+    };
     auto out_req = [&](int ot) {
+        if (use_out_db) {
+            STP(true, ST_OUT_REQ0);
+            out_req_h(ot, 0);
+            out_req_h(ot, 1);
+            STP(true, ST_OUT_REQ1);
+            return;
+        }
         pfence();
         STP(true, ST_OUT_REQ0);
         mbar_expect_tx(&P.ofull, 16 * P.geo.orb);
@@ -455,7 +478,86 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         if (tid == 0) { STP(true, ST_R_REC); redrel(&c[C_REC]); }
     }
     // ======== out (dense_tc_one<type, 24 logical warps> on 16 warps)
-    if (out_role) {
+    if (out_role && use_out_db) {
+        const int g = lane >> 2, t = lane & 3, nb32 = O_NIN / 32;
+        const int cch0 = wp >> 2, hb = wp & 3, sbi = hb >> 1, n = hb & 1;
+        constexpr int RC = o_rc(TM);
+        constexpr int RED_OFF = ((32 * OH_RS + 127) & ~127);
+        float* red = reinterpret_cast<float*>(sm + RED_OFF);
+        if (tid == 0) spin_ge(&c[C_REC], R_HV);
+        cbar();
+        STP(tid == 0, ST_O_REC);
+        // Hoist both Half-K activation fragments into registers ONCE across all n_out tiles!
+        XFrag xf0, xf1;
+        auto load_xf = [&](XFrag& xf, int cch) {
+#pragma unroll
+            for (int k4 = 0; k4 < 4; ++k4) {
+                const int k = 16 * cch + 4 * hb + k4;
+                xf.b0[k4] = xf.b1[k4] = 0;
+                if (g < T) {
+                    const uint8_t* xb = P.lyq + ((size_t) g * nb32 + k) * kQ81;
+                    xf.b0[k4] = ldca32(xb + 4 + 4 * t);
+                    xf.b1[k4] = ldca32(xb + 20 + 4 * t);
+                }
+#pragma unroll
+                for (int e2 = 0; e2 < 2; ++e2) {
+                    const int col = 2 * t + e2;
+                    const uint8_t* xd = P.lyq + ((size_t) col * nb32 + k) * kQ81;
+                    xf.d8[k4][e2] = col < T ? __half2float(__ushort_as_half(ldca16(xd))) : 0.0f;
+                }
+            }
+        };
+        load_xf(xf0, cch0);
+        load_xf(xf1, cch0 + 4);
+#pragma unroll 1
+        for (int oj = 0; oj < n_out; ++oj) {
+            const int ot = b + oj * G;
+            float acc[4] = {0.f, 0.f, 0.f, 0.f};
+            mwait(&P.ofull, (unsigned) (oj & 1));
+            STP(tid == 0, ST_OFULL);
+            {
+                const uint8_t* sl0 = reinterpret_cast<const uint8_t*>(sm);
+                const uint8_t* const pp0[2] = {
+                    sl0 + (size_t) g * OH_RS + (size_t) (cch0 * 2 + sbi) * Fmt<kNativeI8Row>::SB,
+                    sl0 + (size_t) (g + 8) * OH_RS + (size_t) (cch0 * 2 + sbi) * Fmt<kNativeI8Row>::SB};
+                half_sb_terms<kNativeI8Row>(acc, pp0, n, t, xf0, 0u, 0u, 0u, 0u, P.grid);
+            }
+            cbar();
+            if (oj + 1 < n_out && tid == 32) out_req_h(ot + G, 0);
+            mwait(&P.ofull2, (unsigned) (oj & 1));
+            {
+                const uint8_t* sl1 = reinterpret_cast<const uint8_t*>(sm) + (size_t) 16 * OH_RS;
+                const uint8_t* const pp1[2] = {
+                    sl1 + (size_t) g * OH_RS + (size_t) (cch0 * 2 + sbi) * Fmt<kNativeI8Row>::SB,
+                    sl1 + (size_t) (g + 8) * OH_RS + (size_t) (cch0 * 2 + sbi) * Fmt<kNativeI8Row>::SB};
+                half_sb_terms<kNativeI8Row>(acc, pp1, n, t, xf1, 0u, 0u, 0u, 0u, P.grid);
+            }
+            float* rw = red + wp * 16 * RC;
+            if (2 * t + 1 < RC) {
+                rw[g * RC + 2 * t] = acc[0];
+                rw[g * RC + 2 * t + 1] = acc[1];
+                rw[(g + 8) * RC + 2 * t] = acc[2];
+                rw[(g + 8) * RC + 2 * t + 1] = acc[3];
+            }
+            cbar();
+            if (oj + 1 < n_out && tid == 32) out_req_h(ot + G, 1);
+            if (tid < 16 * RC) {
+                const int row = tid / RC, col = tid % RC;
+                if (col < T) {
+                    constexpr int WS = 16 * RC;
+                    const float* rr2 = red + row * RC + col;
+                    float h[4];
+#pragma unroll
+                    for (int q = 0; q < 4; ++q)
+                        h[q] = ((rr2[q * WS] + rr2[(4 + q) * WS]) + rr2[(8 + q) * WS]) + rr2[(12 + q) * WS];
+                    const float bov = i8row_out((h[0] + h[1]) + (h[2] + h[3]), P.lwo, O_NOUT, O_NIN, ot * 16 + row);
+                    P.lbo[(size_t) col * O_NOUT + ot * 16 + row] = bov;
+                }
+            }
+            cbar();
+        }
+        STP(tid == 0, ST_O_DONE);
+    } else if (out_role) {
         const int g = lane >> 2, t = lane & 3, nb32 = O_NIN / 32;
         const int ors = P.geo.ors, osb = sb_bytes(P.geo.to);
         constexpr int RC = o_rc(TM);
@@ -804,6 +906,7 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
     p.lay = a.ord;
     p.in_place = a.in_place ? 1 : 0;
     p.rflag = a.rec_flags ? 1 : 0;
+    p.mid_db = (int) basalt::core::exp_flag("mid_db", 2);
     CUtensorMap stm_map;
     if (!tmap_2d(&stm_map, a.rec.state, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, (uint64_t) R_HV * S, S, (uint64_t) R_HV * S * 4, S, S)) {
         basalt::log::error("basalt", "mid_chain: the state's tensor map failed");

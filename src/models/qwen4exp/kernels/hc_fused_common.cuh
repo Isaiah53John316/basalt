@@ -20,7 +20,7 @@ namespace basalt::kernels {
 namespace {
 
 // the widths: Flash-Next's, or another shape's where a translation unit defines them before including this file
-// (hc_fused_a3b.cu); the router part stays Flash-Next's (512 experts, top-10) and runs for that shape only
+// (hc_fused_a3b.cu); the router's expert count and routing likewise (HC_FUSED_NE / _KT / _NRT)
 #ifndef HC_FUSED_N
 #define HC_FUSED_N 2560
 #define HC_FUSED_LR 320
@@ -29,14 +29,22 @@ constexpr int N = HC_FUSED_N;        // n_embd
 constexpr int HC = 4;                // streams
 constexpr int D = N * HC;            // 10240 at Flash-Next's width
 constexpr int LR = HC_FUSED_LR;      // hc_lr
-constexpr int NE = 512;              // experts
-constexpr int KT = 10;               // routed per token
+#ifndef HC_FUSED_NE
+#define HC_FUSED_NE 512
+#define HC_FUSED_KT 10
+#define HC_FUSED_NRT 81
+#endif
+constexpr int NE = HC_FUSED_NE;      // experts
+constexpr int KT = HC_FUSED_KT;      // routed per token
+constexpr int NE_PER_LANE = NE / 32;
+static_assert(NE % 32 == 0, "NE must be a multiple of 32");
 constexpr int MAXT = 8;              // tokens of one read (a tile)
 constexpr int kHcMaxWindow = 256;    // tokens of a window the read tiles
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
-constexpr int NRT = 81;              // router items: the experts split over this many CTAs
+constexpr int NRT = HC_FUSED_NRT;    // router items: the experts split over this many CTAs
 constexpr int SMEM = 98 * 1024;      // dynamic shared memory per CTA
+constexpr int SMEM_2CTA = 48 * 1024; // compact SMEM for 2 CTAs/SM at T<=4 (I8, no router, N=2048)
 constexpr int RT_MAX_ROWS = (NE + NRT - 1) / NRT;   // router rows per router item
 static_assert(NE / NRT < RT_MAX_ROWS, "router item 0 has a spare row");
 
@@ -58,7 +66,7 @@ constexpr int CN_SSN = MAXT * CN_HS;              // floats of the sums of squar
 static_assert(LR % CN_RG == 0 && CN_W % 256 == 0 && CN_XOFF % 16 == 0 && CN_SWT >= CN_SWB && CN_SWT % 128 == 0 &&
               CN_WB % 128 == 0 && (4 * CN_W) % 128 == 0, "cn geometry");
 static_assert(CN_XOFF + MAXT * CN_W * 4 <= SMEM, "cn item fits");
-static_assert(32 * (4 * LR + 16) + 128 + 4 * 32 * 16 * 2 + (MAXT * (LR + 8) + 3 * MAXT * 4 * 32) * 4 + 10240 + 3 * (2 * 512 + 20) * 4 <= SMEM,
+static_assert(32 * (4 * LR + 16) + 128 + 4 * 32 * 16 * 2 + (MAXT * (LR + 8) + 3 * MAXT * 4 * 32) * 4 + 10240 + 3 * (2 * NE + 2 * KT) * 4 <= SMEM,
               "an 8-bit mma up slice of 32 columns with its B fragments and the top-10's dry run");
 
 // One q8_1 block (block_q8_1) and its q8_1_store (iq_kernels_quant.cuh): lane i holds value i of block ib.

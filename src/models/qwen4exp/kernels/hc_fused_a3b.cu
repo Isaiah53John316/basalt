@@ -3,5 +3,8 @@
 #define HC_FUSED_VARIANT 1
 #define HC_FUSED_N 2048
 #define HC_FUSED_LR 256
+#define HC_FUSED_NE 256
+#define HC_FUSED_KT 8
+#define HC_FUSED_NRT 36
 #define HC_FUSED_READ hc_fused_read_a3b
 #include "hc_fused.cu"

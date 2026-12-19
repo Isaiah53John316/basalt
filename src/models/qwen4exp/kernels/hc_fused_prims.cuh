@@ -274,6 +274,7 @@ __device__ __forceinline__ CnRows cn_rows(const HcFusedArgs& a, int d) {
 // bars[w], its scales at CN_SWT per warp; warps past the rows arrive alone.  False: no rows (no w_inject), the barriers
 // untouched.
 // dw (non-null, the int8-row form's w_down rows): the rows' scales into dw[0..nrows), read before the dependency wait
+template <bool COMPACT = false>
 __device__ bool cn_issue(const HcFusedArgs& a, int d, int tid, char* smem, uint64_t* bars, const CUtensorMap* tm,
                          float* dw = nullptr) {
     const CnRows w = cn_rows(a, d);
@@ -292,7 +293,7 @@ __device__ bool cn_issue(const HcFusedArgs& a, int d, int tid, char* smem, uint6
         const bool i8 = w.row0 < LR && a.i8_down != nullptr;   // int8-row codes: their scales are read from global memory
         mbar_expect_tx(bar, 4 * (CN_W + (i8 ? 0 : CN_SB)));
         tma_2d(smem + 4 * warp * CN_W, m, w.hs * (CN_W / 8), y, bar);
-        if (!i8) tma_2d(smem + CN_WB + warp * CN_SWT, m + 1, w.hs * (CN_W / G8), y, bar);
+        if (!i8) tma_2d(smem + (COMPACT ? (HC * CN_W) : CN_WB) + warp * CN_SWT, m + 1, w.hs * (CN_W / G8), y, bar);
     }
     return true;
 }
@@ -309,7 +310,7 @@ struct CnXq {
     HcQ81* qg = nullptr;
     int qstride = 0;
 };
-template <int T, int QM = 0>
+template <int T, int QM = 0, bool COMPACT = false>
 __device__ void cn_x(const HcFusedArgs& a, int hs, int tid, char* smem, float* part, float* cns, bool ss, CnXq xq = {}) {
     constexpr int NV = CN_W / 4 / THREADS + 1;   // float4 per thread and token: tid, then THREADS + tid when in range
     const int c = hs >> 1, lane = tid & 31, warp = tid >> 5;
@@ -328,7 +329,10 @@ __device__ void cn_x(const HcFusedArgs& a, int hs, int tid, char* smem, float* p
             bb[k][j] = in && a.apply ? bo_at4<T == 1>(a, k, (hs & 1) * CN_W + e) : make_float4(0.f, 0.f, 0.f, 0.f);
         }
     }
-    float4* X = reinterpret_cast<float4*>(smem + CN_XOFF);
+    constexpr int XOFF = COMPACT ? (HC * CN_W + WARPS * CN_SWT) : CN_XOFF;
+    constexpr int XQOFF = COMPACT ? CN_WB : CN_XQOFF;
+    constexpr int XDOFF = COMPACT ? (CN_WB + T * CN_W) : CN_XDOFF;
+    float4* X = reinterpret_cast<float4*>(smem + XOFF);
 #pragma unroll
     for (int k = 0; k < T; ++k) {
         const float gw = a.apply ? 2.0f * sigmoidf_(ip[k] / (float) HC) : 0.0f;
@@ -346,7 +350,8 @@ __device__ void cn_x(const HcFusedArgs& a, int hs, int tid, char* smem, float* p
                 }
                 sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
                 xv = make_float4(v.x * g[j].x, v.y * g[j].y, v.z * g[j].z, v.w * g[j].w);
-                X[k * (CN_W / 4) + (e4 & 1) * (CN_W / 8) + (e4 >> 1)] = xv;
+                if constexpr (!COMPACT || QM == 0)
+                    X[k * (CN_W / 4) + (e4 & 1) * (CN_W / 8) + (e4 >> 1)] = xv;
                 if constexpr (QM == 3)
                     *reinterpret_cast<float4*>(a.xn + (size_t) k * D + hs * CN_W + 4 * e4) = xv;
             }
@@ -362,8 +367,8 @@ __device__ void cn_x(const HcFusedArgs& a, int hs, int tid, char* smem, float* p
                     const int blk = e4 >> 3, sub = e4 & 7;
                     if (in) {
                         if constexpr (QM == 1) {
-                            *reinterpret_cast<uint32_t*>(smem + CN_XQOFF + k * CN_W + 4 * e4) = q;
-                            if (sub == 0) reinterpret_cast<float*>(smem + CN_XDOFF)[k * CN_XB + blk] = __low2float(q8_1_ds(d, 0.0f));
+                            *reinterpret_cast<uint32_t*>(smem + XQOFF + k * CN_W + 4 * e4) = q;
+                            if (sub == 0) reinterpret_cast<float*>(smem + XDOFF)[k * CN_XB + blk] = __low2float(q8_1_ds(d, 0.0f));
                         } else {
                             HcQ81& o = xq.qg[k * xq.qstride + blk];
                             *reinterpret_cast<uint32_t*>(o.qs + 4 * sub) = q;
@@ -387,13 +392,13 @@ __device__ void cn_x(const HcFusedArgs& a, int hs, int tid, char* smem, float* p
 }
 // Warp w: rows 4 w .. 4 w + 3 against every token, lane L taking chunks L + 32 q, q ascending (one scale per chunk's dot
 // product); the sums of all (row, token) pairs reduced 16 at a time.
-template <int T>
+template <int T, bool COMPACT = false>
 __device__ void cn_dot(const CnRows& w, int tid, const char* smem, uint64_t* bars, unsigned ph, float* cnp) {
     const int warp = tid >> 5, lane = tid & 31;
     if (4 * warp >= w.nrows) return;
     mbar_wait(&bars[warp], ph);
-    const int soff = CN_WB + warp * CN_SWT;
-    const float4* X = reinterpret_cast<const float4*>(smem + CN_XOFF);
+    const int soff = (COMPACT ? (HC * CN_W) : CN_WB) + warp * CN_SWT;
+    const float4* X = reinterpret_cast<const float4*>(smem + (COMPACT ? (HC * CN_W + WARPS * CN_SWT) : CN_XOFF));
     float acc[4 * T];
 #pragma unroll
     for (int i = 0; i < 4 * T; ++i) acc[i] = 0.0f;

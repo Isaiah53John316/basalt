@@ -34,8 +34,8 @@ constexpr int CAND_WORDS = 2 * NE + 2 * KT;   // hc_top10's shared memory per wa
 
 // I8: the int8-row form (HcFusedArgs::i8_down and i8_up), else the 8-bit copies: a kernel per form, so neither form's
 // code takes registers from the other's
-template <int T, bool DBG, bool I8>
-__global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_constant__ HcLaunch L) {
+template <int T, bool DBG, bool I8, bool COMPACT = false>
+__device__ __forceinline__ void hc_fused_body(const HcLaunch& L) {
     extern __shared__ __align__(128) char smem[];
     __shared__ __align__(8) uint64_t bars[2];   // the up slice's copy, the router rows
     __shared__ __align__(8) uint64_t dbars[WARPS];   // the down items' rows, per warp
@@ -43,7 +43,9 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
     __shared__ float s_ssp[MAXT * WARPS];   // the sums of squares per (token, warp)
     __shared__ int s_item;
     __shared__ unsigned s_tag;
-    float* const s_dw = reinterpret_cast<float*>(smem + CN_DWOFF);   // a down item's int8-row scales (read early)
+    constexpr int SMEM_CAP = COMPACT ? SMEM_2CTA : SMEM;
+    constexpr int DWOFF = COMPACT ? (CN_WB + T * CN_W + T * CN_XB * 4) : CN_DWOFF;
+    float* const s_dw = reinterpret_cast<float*>(smem + DWOFF);   // a down item's int8-row scales (read early)
     const HcFusedArgs& a = L.a;
     const int b = blockIdx.x, tid = threadIdx.x, nb = L.nb;
     unsigned long long* dbg = L.dbg;
@@ -66,7 +68,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
     unsigned qpeek = 0;    // an up item: the queue's claim count seen while it runs
     const CUtensorMap* const tms = reinterpret_cast<const CUtensorMap*>(L.tm);
     if (item < it.up) {    // the item's weights do not depend on the previous kernel
-        cn_bars = cn_issue(a, item, tid, smem, dbars, tms, s_dw);
+        cn_bars = cn_issue<COMPACT>(a, item, tid, smem, dbars, tms, s_dw);
         staged = true;
     }
     if (L.early == 1) pdl_launch_dependents();
@@ -78,17 +80,17 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
         if (item < it.up) {
             const int d = item;
             if constexpr (DBG) if (tid == 0) dbg[b * 16 + 15] = 1;
-            if (!staged) cn_bars = cn_issue(a, d, tid, smem, dbars, tms, s_dw);
+            if (!staged) cn_bars = cn_issue<COMPACT>(a, d, tid, smem, dbars, tms, s_dw);
             const CnRows w = cn_rows(a, d);
             if (w.q != nullptr) {
                 if (I8 && w.row0 < LR) {   // x and its q8_1 blocks (cn_x ends on a barrier)
-                    cn_x<T, 1>(a, w.hs, tid, smem, s_ssp, L.cns, d < CN_HS);
+                    cn_x<T, 1, COMPACT>(a, w.hs, tid, smem, s_ssp, L.cns, d < CN_HS);
                     stamp<DBG>(dbg, b, 2, tid);
-                    cn_dot_i8<T>(a, w, tid, smem, dbars, dn_ph, L.cnp, s_dw);
+                    cn_dot_i8<T, COMPACT>(a, w, tid, smem, dbars, dn_ph, L.cnp, s_dw);
                 } else {
-                    cn_x<T>(a, w.hs, tid, smem, s_ssp, L.cns, d < CN_HS);
+                    cn_x<T, 0, COMPACT>(a, w.hs, tid, smem, s_ssp, L.cns, d < CN_HS);
                     stamp<DBG>(dbg, b, 2, tid);
-                    cn_dot<T>(w, tid, smem, dbars, dn_ph, L.cnp);
+                    cn_dot<T, COMPACT>(w, tid, smem, dbars, dn_ph, L.cnp);
                 }
             }
             if (cn_bars) dn_ph ^= 1u;
@@ -97,19 +99,20 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
         } else if (item < it.rt) {
             const UpSlice sl = up_slice(item - it.up, it.nu);
             if constexpr (DBG) if (tid == 0) dbg[b * 16 + 15] = 2;
-            uint16_t* const sc8 = up_smem(smem, sl.nc, T).sc;
-            float* const s_udw = reinterpret_cast<float*>(reinterpret_cast<char*>(sc8) + UPSC_B);   // the slots' row scales
+            uint16_t* const sc8 = up_smem<COMPACT>(smem, sl.nc, T).sc;
+            constexpr int SC_STEP = COMPACT ? (((T * (LR / 32) * 36) + 15) & ~15) : UPSC_B;
+            float* const s_udw = reinterpret_cast<float*>(reinterpret_cast<char*>(sc8) + SC_STEP);   // the slots' row scales
             if (tid == 0) hc_up_tma(sl, smem, sc8, &tms[4], &bars[0], I8);   // ahead of R'
             if (I8 && tid < HC * UPCM_SL) {   // the slots' row scales, ahead of the wait
                 const int c = tid / UPCM_SL, dd = tid - c * UPCM_SL;
                 s_udw[tid] = dd < sl.nc ? __ldg(reinterpret_cast<const float*>(a.i8_up + (size_t) D * LR) + c * N + sl.c0 + dd) : 0.0f;
             }
-            hc_up_pre<T>(a, sl, tid, smem);
+            hc_up_pre<T, COMPACT>(a, sl, tid, smem);
             // the down items' sums by two bulk copies once they are all stored (past the item's shared memory), where
             // they fit; else read from global memory
             const int lst_off = (int) (((reinterpret_cast<char*>(s_udw + HC * UPCM_SL) - smem) + 127) & ~127);
             const unsigned lst_p = (unsigned) (T * CN_HS * CN_ROWS * 4), lst_s = (unsigned) (T * CN_HS * 4);
-            const bool lst = lst_off + (int) (lst_p + lst_s) <= SMEM;
+            const bool lst = lst_off + (int) (lst_p + lst_s) <= SMEM_CAP;
             float* const lsm = reinterpret_cast<float*>(smem + lst_off);
             if (tid == 0) {
                 qpeek = *reinterpret_cast<const volatile unsigned*>(&sy->q.v);
@@ -123,7 +126,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             }
             __syncthreads();
             stamp<DBG>(dbg, b, 2, tid);
-            hc_up_main_mma8<T, DBG, I8>(a, sl, tid, smem, dbg, b, lst ? lsm : L.cnp, lst ? lsm + T * CN_HS * CN_ROWS : L.cns,
+            hc_up_main_mma8<T, DBG, I8, COMPACT>(a, sl, tid, smem, dbg, b, lst ? lsm : L.cnp, lst ? lsm + T * CN_HS * CN_ROWS : L.cns,
                                     item == it.up, lst ? &lbar : nullptr, lo_ph, &bars[0], up_ph,
                                     I8 ? s_udw : nullptr);
             up_ph ^= 1u;
@@ -217,8 +220,24 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
     }
 }
 
+template <int T, bool DBG, bool I8>
+__global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_constant__ HcLaunch L) {
+    hc_fused_body<T, DBG, I8, false>(L);
+}
+#ifdef HC_FUSED_VARIANT
+template <int T>
+__global__ void __launch_bounds__(THREADS, 2) hc_fused_kernel_2cta(const __grid_constant__ HcLaunch L) {
+    hc_fused_body<T, false, true, true>(L);
+}
+#endif
+
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
 using KernelFn = void (*)(HcLaunch);
+#ifdef HC_FUSED_VARIANT
+constexpr KernelFn kKernels2Cta[MAXT] = {
+    hc_fused_kernel_2cta<1>, hc_fused_kernel_2cta<2>, hc_fused_kernel_2cta<3>, hc_fused_kernel_2cta<4>,
+    hc_fused_kernel_2cta<5>, hc_fused_kernel_2cta<6>, hc_fused_kernel_2cta<7>, hc_fused_kernel_2cta<8>};
+#endif
 // [form: the 8-bit copies, the int8-row form][bench stamps][T - 1]
 constexpr KernelFn kKernels[2][2][MAXT] = {
     {{hc_fused_kernel<1, false, false>, hc_fused_kernel<2, false, false>, hc_fused_kernel<3, false, false>, hc_fused_kernel<4, false, false>,

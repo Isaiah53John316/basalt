@@ -20,6 +20,7 @@
 // coefficients are carried raw (gate 2 sigmoid(inj / 4) applied where read), the norm gain is the FP32 (1 + w), the
 // normalized rows the epilogues read are a BF16 copy the combine writes, and the mixed rows are FP32.
 #include "basalt/log.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -297,7 +298,8 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
     Mode mode{};
     if (!prepare_read(a, r, mode)) return false;
     const Scratch s = scratch();
-    if (a.T <= kStreamColumns)
+    const int smax = (int) basalt::core::exp_flag("hc_stream_max", kStreamColumns);
+    if (a.T <= smax)
         launch_stream(r, mode, s, stream);
     else
         launch_encoded(r, mode, s, stream, true);
