@@ -44,6 +44,7 @@ basalt::program::KvCeiling Engine::kv_ceiling_side(const KvSide& sd, int64_t cap
                             [&](int64_t keep) { return sd.cache->slots_after_shrink(keep); });
     }
     spare = std::max<int64_t>(0, spare);
+    if (vram_pool_on && sd.idx == 0) spare += (int64_t) vram_pool->bytes();   // pooled VRAM is reclaimable room for the elastic KV
     if (kv_budget) {
         // The scheduler needs total capacity. Only the device part competes with the expert tier.
         const uint64_t host = kv_budget->host_room() / (256ull << 20) * (256ull << 20);
@@ -550,6 +551,18 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
     for (int shrink_pass = 0;; ++shrink_pass) {
         if (total_growth(cells) == 0) break;
         add = gpu_growth(cells);
+        if (vram_pool_on && shrink && sd.idx == 0 && &s == &ss) {
+            // as the live conversation grows past the pool's budget, the oldest pooled conversations leave first
+            const size_t held = basalt::core::conversation_device_bytes(ss, g, mtp_kv, cells);
+            const size_t pool_bytes = vram_pool->bytes() + held;
+            const size_t over = pool_bytes > (size_t) vram_pool_cap ? pool_bytes - (size_t) vram_pool_cap : 0;
+            if (over) {
+                const size_t evicted = vram_pool->evict_for(over);
+                if (evicted) basalt::log::info("basalt serve",
+                                               "conversation VRAM pool: %zu conversation%s evicted as the live one grows past --max-context",
+                                               evicted, evicted == 1 ? "" : "s");
+            }
+        }
         const std::string card = !stages.empty() ? " on CUDA" + std::to_string(sd.idx > 0 ? sd.dev : home_dev()) : std::string();   // a split names the card
         auto fail_room = [&] {
             const int64_t left_now = std::max<int64_t>(0, room);
@@ -631,6 +644,14 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
                 basalt::log::warn("basalt serve", "reproducible elastic KV: driver refused a planned grow, reclaiming more cache");
             driver_oom = true;
             room = std::min<int64_t>(room, 0);
+        }
+        if (vram_pool_on && !vram_pool->empty()) {
+            // evict pooled conversations before the request is refused: the pool's VRAM is the elastic KV's to take
+            const size_t freed = vram_pool->evict_for((size_t) std::max<int64_t>(0, add));
+            if ((size_t) add <= freed) {
+                room = read_kv_vram_room(sd.idx, reserve_b);
+                continue;
+            }
         }
         if (!shrink || !xc.segmented() || shrink_pass >= 16) return fail_room();
         // new cells map beside the work in flight; only a cache that gives its tail waits for it (the exchanges write the tail)

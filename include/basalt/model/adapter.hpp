@@ -5,6 +5,8 @@
 // never includes a model's headers, and models never include each other (tools/check_model_layering.sh).
 #pragma once
 
+#include "basalt/core/conversation_cache.hpp"
+namespace basalt::core { struct ConversationView; }   // defined in qwen4exp's conversation_snapshot.hpp; the pool takes it by reference
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/core/decode_host_timing.hpp"
@@ -484,6 +486,29 @@ public:
     /// grows reaches the whole context while the pool has room. Backs the cells of `positions` positions: Refused, with
     /// nothing changed, when the pool is short. A session whose caches are its own, sized at start, has them already.
     virtual Result kv_back(int64_t positions) { (void) positions; return {}; }
+    /// --conversation-vram: park the outgoing conversation in VRAM (oldest out first, within --max-context together
+    /// with the live one). True when the pool took it; false when it is off or refused, and the caller continues with
+    /// its other tiers. `view` is the outgoing conversation; `held_bytes` the VRAM the live conversation itself uses.
+    virtual bool vram_pool_park(const basalt::core::ConversationView& view, size_t held_bytes, std::string& error) {
+        (void) view; (void) held_bytes; (void) error; return false;
+    }
+    /// --conversation-vram: the best pooled match for a request's tokens, pictures and cvec (the longest prefix,
+    /// checkpoints included): its tokens and the conversation state it restores to. `tokens` 0 when nothing qualifies.
+    struct VramPoolMatch { bool found = false; int64_t tokens = 0; basalt::core::ConversationCheckpoint live;
+                           std::vector<basalt::core::ConversationCheckpoint> checks; bool cvec = true; };
+    virtual VramPoolMatch vram_pool_best(const std::vector<int32_t>& prompt,
+                                         const std::vector<basalt::core::ConversationImageKey>& images, bool cvec) {
+        (void) prompt; (void) images; (void) cvec; return {};
+    }
+    /// --conversation-vram: restore `match` into the session and hand back the conversation state the request goes on
+    /// from: its live checkpoint, and its checks (those below the match are the session's own, joined with the image's).
+    /// False on failure, with `error` saying why; the caller then reads the prompt from the start.
+    virtual bool vram_pool_restore(const VramPoolMatch& match, basalt::core::ConversationCheckpoint& live,
+                                   std::vector<basalt::core::ConversationCheckpoint>& checks, std::string& error) {
+        (void) match; (void) live; (void) checks; (void) error; return false;
+    }
+    /// --conversation-vram: drop pooled conversations oldest-first until at least `need` bytes are free; returns what left.
+    virtual uint64_t vram_pool_evict(uint64_t need) { (void) need; return 0; }
     /// Gives the pool back the cells past `positions` (0: the conversation left the card).
     virtual void kv_trim(int64_t positions) { (void) positions; }
     /// The pool's figures for the log, empty without a pool: its bytes, what is free and what this session backs.

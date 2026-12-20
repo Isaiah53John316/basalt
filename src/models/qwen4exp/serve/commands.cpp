@@ -70,6 +70,104 @@ bool Engine::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector
     return true;
 }
 
+bool Engine::init_vram_pool(std::string& err) {
+    if (!o.conversation_vram) return true;
+    if (o.batch > 1) {
+        basalt::log::info("basalt serve", "conversation VRAM pool off: --batch does not mix with it");
+        return true;
+    }
+    if (!stages.empty()) {
+        basalt::log::info("basalt serve", "conversation VRAM pool off: a layer split does not mix with it");
+        return true;
+    }
+    if (o.prompt_cache <= 0) {
+        basalt::log::info("basalt serve", "conversation VRAM pool off: the prompt cache is off (--prompt-cache)");
+        return true;
+    }
+    if (kv_floor <= 0 || !xcache.segmented()) {
+        basalt::log::info("basalt serve", "conversation VRAM pool off: no elastic KV (--kv-resident, --vram-elastic)");
+        return true;
+    }
+    vram_pool_cap = basalt::core::conversation_device_bytes(ss, g, mtp_kv, ss.max_cells);
+    if (!vram_pool_cap) {
+        err = "the session is unsuitable for a VRAM pool";
+        return false;
+    }
+    vram_pool.emplace((size_t) vram_pool_cap);
+    vram_pool_on = true;
+    basalt::log::info("basalt serve",
+                      "conversation VRAM pool: on, %.0f MiB for the live and the parked conversations together "
+                      "(--conversation-vram)", (double)(vram_pool_cap >> 20));
+    return true;
+}
+
+bool Engine::vram_pool_park_current(const basalt::core::ConversationView& view, size_t held_bytes, std::string& err) {
+    if (!vram_pool_on || !vram_pool) return false;
+    if (view.ids.empty()) return false;
+    const size_t need = basalt::core::conversation_device_bytes(ss, g, mtp_kv, (int64_t) view.ids.size());
+    if (!need) return false;
+    if (need + held_bytes > (size_t) vram_pool_cap) {
+        err = "the live conversation's own bytes already use the budget";
+        return false;
+    }
+    basalt::core::DeviceConversation image;
+    if (!basalt::core::conversation_device_save(image, view, ss, g, mtp_kv, err)) return false;
+    size_t evicted = 0;
+    if (!vram_pool->put(std::move(image), held_bytes, evicted)) {
+        err = "the pool cannot make room beside the live conversation";
+        return false;
+    }
+    if (evicted)
+        basalt::log::info("basalt serve", "conversation VRAM pool: %zu conversation%s evicted for the new park",
+                          evicted, evicted == 1 ? "" : "s");
+    return true;
+}
+
+Engine::VramSwapResult Engine::vram_pool_swap_in(const std::vector<int32_t>& ids,
+                                                 const std::vector<basalt::core::ConversationImageKey>& imgs,
+                                                 bool cvec) {
+    VramSwapResult out;
+    if (!vram_pool_on || !vram_pool) return out;
+    const auto m = vram_pool->best(ids, imgs, cvec);
+    if (!m.entry) return out;
+    // the pool's match must be deeper than the session's own chain and than the tiers: the caller compares with
+    // conversations->best and disk.best (session_park/request_restore) and calls vram_pool_restore when it wins.
+    out.done = true;
+    out.tokens = m.tokens;
+    out.live = m.entry->live;
+    out.checks = m.entry->checkpoints;
+    out.cvec = m.entry->cvec;
+    return out;
+}
+
+size_t Engine::vram_pool_evict_bytes(size_t need) {
+    if (!vram_pool_on || !vram_pool) return 0;
+    const size_t freed = vram_pool->evict_for(need);
+    if (freed) basalt::log::info("basalt serve", "conversation VRAM pool: %zu conversation%s evicted for room",
+                                  freed, freed == 1 ? "" : "s");
+    return freed;
+}
+
+bool Engine::vram_pool_restore_to(const basalt::model::ModelSession::VramPoolMatch& match,
+                                  basalt::core::ConversationCheckpoint& live,
+                                  std::vector<basalt::core::ConversationCheckpoint>& checks, std::string& err) {
+    if (!vram_pool_on || !vram_pool || match.tokens <= 0) return false;
+    const basalt::core::DeviceConversation* img = nullptr;
+    const basalt::core::ConversationCheckpoint* src = nullptr;
+    for (const auto& e : vram_pool->entries()) {
+        if ((int64_t) e.live.ids.size() == match.tokens) { img = &e; src = &e.live; break; }
+        for (const auto& c : e.checkpoints)
+            if ((int64_t) c.ids.size() == match.tokens) { img = &e; src = &c; break; }
+        if (img) break;
+    }
+    if (!img) return false;
+    const auto r = basalt::core::conversation_device_restore(*img, ss, g, mtp_kv, err);
+    if (r != basalt::core::ConversationRestore::restored) return false;
+    live = *src;
+    checks = img->checkpoints;
+    return true;
+}
+
 bool Engine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
     // Every peer card's tier goes too.  SLEEP then drops the RAM copy's registration with the driver (a process
     // checkpoint would map the copy into every context again on restore), once every card is idle: nothing queued
@@ -77,6 +175,10 @@ bool Engine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
     // registers the copy again while all caches refill from the ranges already back.  A tier or a registration
     // that cannot come back fails WAKE: the server then starts the engine again.
     if (!finish_loan_return(true, verr)) return false;
+    if (down && vram_pool_on && vram_pool && !vram_pool->empty()) {
+        basalt::log::info("basalt serve", "SLEEP: %zu pooled conversations dropped", vram_pool->size());
+        vram_pool->clear();
+    }
     std::string reply, uerr;
     const auto tp = Clock::now();
     const bool repin = !down && src.complement_unpinned();
@@ -307,6 +409,10 @@ int Engine::init() {
     if (const int code = init_verify()) return code;
     if (const int code = init_tiers()) return code;
     if (const int code = init_memory()) return code;
+    {   // the conversation VRAM pool is optional: a refusal does not stop the engine, it just parks nothing
+        std::string perr;
+        if (!init_vram_pool(perr)) basalt::log::warn("basalt serve", "conversation VRAM pool: %s", perr.c_str());
+    }
     if (const int code = capture_windows()) return code;
     return init_slots();   // (it reads what the tiers and the windows set: the adaptive tier, the window width)
 }

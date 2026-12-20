@@ -186,6 +186,36 @@ Flow Request::restore() {
     // every source checks its own control-vector state: a parked conversation may hold the wanted one when the live
     // conversation does not
     if (runtime_.o.prompt_cache > 0) respell_prompt();
+    // --conversation-vram: a conversation parked in VRAM may be deeper than the live one and than the tiers
+    if (runtime_.o.conversation_vram) {
+        const auto pool_match = runtime_.slot_session(0).vram_pool_best(ids32, runtime_.req_imgs, want_cvec);
+        int64_t own_resume = 0;
+        if (runtime_.live_ok && starts_with(runtime_.live, runtime_.live_imgs))
+            own_resume = std::max<int64_t>(own_resume, (int64_t) runtime_.live.size());
+        for (const ConvCheckpoint& c : runtime_.checks)
+            if (starts_with(c.ids, c.imgs)) own_resume = std::max<int64_t>(own_resume, (int64_t) c.ids.size());
+        own_resume = std::max<int64_t>(own_resume, runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec).tokens);
+        if (pool_match.found && pool_match.tokens > own_resume) {
+            ConvCheckpoint live;
+            std::vector<ConvCheckpoint> checks;
+            std::string pool_err;
+            if (runtime_.slot_session(0).vram_pool_restore(pool_match, live, checks, pool_err)) {
+                for (const ConvCheckpoint& c : runtime_.checks)   // the session's own checkpoints leading into the request stay
+                    if ((int64_t) c.ids.size() <= pool_match.tokens && starts_with(c.ids, c.imgs))
+                        checks.push_back(c);
+                runtime_.live = pool_match.live.ids;
+                runtime_.live_imgs = pool_match.live.imgs;
+                runtime_.checks = std::move(checks);
+                runtime_.cvec_cached = pool_match.cvec;
+                runtime_.live_ok = true;
+                basalt::log::info("basalt serve", "conversation VRAM pool: restored %lld tokens in place",
+                                  (long long) pool_match.tokens);
+            } else {
+                basalt::log::info("basalt serve", "conversation VRAM pool: restoring %lld tokens failed (%s)",
+                                  (long long) pool_match.tokens, pool_err.c_str());
+            }
+        }
+    }
     if (runtime_.o.prompt_cache > 0 && want_cvec == runtime_.cvec_cached) {
         if (runtime_.live_ok && starts_with(runtime_.live, runtime_.live_imgs)) { resume = (int64_t) runtime_.live.size(); from_live = true; }
         for (const ConvCheckpoint& c : runtime_.checks)

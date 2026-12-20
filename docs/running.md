@@ -277,6 +277,16 @@ first: the K/V kept for the next park is dropped, the queued images are written,
 parked first, until there is room. Of those, one at most is written to disk for the step; the others leave only when the disk tier holds
 them already. A step that still finds no room is refused.
 
+## Conversations in VRAM: `--conversation-vram`
+
+Off by default. Qwen3.8-Flash-Next on one card, with elastic KV and without `--parallel`. A conversation the session switches away from
+stays in VRAM, beside the live one, until their tokens together would pass `--max-context` (each pooled one also counts its running state);
+then the oldest leaves first. A prompt that continues a pooled conversation goes on from where it ended, without reading it again, and
+needs no free RAM. The pool takes its VRAM from the expert cache, never below the slots a prompt chunk needs, and gives way when the
+live conversation grows past the budget; when even the pool cannot make room, the request is refused as usual. Each pooled conversation
+keeps its deepest checkpoint in RAM (the system prompt's stays with the session). `SLEEP` drops the pool. The log lines start with
+`conversation VRAM pool:`.
+
 ## Sleep: `--idle-sleep`
 
 After the given seconds without requests, the engine frees its VRAM (the driver moves the GPU state to host memory). The process and its

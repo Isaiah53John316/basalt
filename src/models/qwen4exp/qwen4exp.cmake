@@ -141,7 +141,8 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
   src/models/qwen4exp/decode/mtp/batching.cpp
   src/models/qwen4exp/decode/mtp/slots.cpp
   src/models/qwen4exp/conversation/conversation_snapshot.cpp
-  src/models/qwen4exp/conversation/conversation_state.cpp)
+  src/models/qwen4exp/conversation/conversation_state.cpp
+   src/models/qwen4exp/serve/vram_pool.cpp)
 if(BUILD_TESTING)
   option(BASALT_MTP_SLOT_CHECKS "Build the MTP slot comparison and fault-injection engine" OFF)
   if(BASALT_MTP_SLOT_CHECKS)

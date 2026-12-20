@@ -670,6 +670,32 @@ uint64_t Session::prompt_room_wanted(int64_t tokens) { return e_.read_room_wante
 void Session::kv_room_take() { e_.room_take(); }
 
 int64_t Session::kv_ceiling() { return e_.kv_ceiling(); }
+
+bool Session::vram_pool_park(const basalt::core::ConversationView& view, size_t held_bytes, std::string& error) {
+    return e_.vram_pool_park_current(view, held_bytes, error);
+}
+
+basalt::model::ModelSession::VramPoolMatch Session::vram_pool_best(const std::vector<int32_t>& prompt,
+                                                            const std::vector<basalt::core::ConversationImageKey>& images,
+                                                            bool cvec) {
+    const auto r = e_.vram_pool_swap_in(prompt, images, cvec);
+    basalt::model::ModelSession::VramPoolMatch out;
+    out.found = r.done;
+    out.tokens = r.tokens;
+    out.live = r.live;
+    out.checks = r.checks;
+    out.cvec = r.cvec;
+    return out;
+}
+
+bool Session::vram_pool_restore(const basalt::model::ModelSession::VramPoolMatch& match,
+                                basalt::core::ConversationCheckpoint& live,
+                                std::vector<basalt::core::ConversationCheckpoint>& checks, std::string& error) {
+    return e_.vram_pool_restore_to(match, live, checks, error);
+}
+
+uint64_t Session::vram_pool_evict(uint64_t need) { return e_.vram_pool_evict_bytes((size_t) need); }
+
 std::string Session::take_vram_line() { return std::exchange(e_.vram_line_, std::string()); }
 
 size_t Session::running_bytes() const { return e_.running_bytes(b_); }

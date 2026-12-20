@@ -81,6 +81,14 @@ public:
     uint64_t prompt_room_wanted(int64_t tokens) override;
     void kv_room_take() override;
     int64_t kv_ceiling() override;
+    bool vram_pool_park(const basalt::core::ConversationView& view, size_t held_bytes, std::string& error) override;
+    basalt::model::ModelSession::VramPoolMatch vram_pool_best(const std::vector<int32_t>& prompt,
+                                                       const std::vector<basalt::core::ConversationImageKey>& images,
+                                                       bool cvec) override;
+    bool vram_pool_restore(const basalt::model::ModelSession::VramPoolMatch& match,
+                           basalt::core::ConversationCheckpoint& live,
+                           std::vector<basalt::core::ConversationCheckpoint>& checks, std::string& error) override;
+    uint64_t vram_pool_evict(uint64_t need) override;
     std::string take_vram_line() override;
     size_t running_bytes() const override;
     basalt::model::Result running_state(int64_t pos, bool save, basalt::core::RunningState& s) override;

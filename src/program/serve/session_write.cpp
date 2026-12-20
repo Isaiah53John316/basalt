@@ -2,6 +2,7 @@
 // and the one beside the slots' windows, parking, the slots' copies and the checkpoints.
 #include "card_kv.hpp"
 #include "session_runtime.hpp"
+#include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 
 #include <cstdint>
 #include <vector>
@@ -228,6 +229,22 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     if (!live_ok || live.empty()) return true;
     if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;
     if (basalt::core::conversation_keeps_latest_turn(checks, kept)) return true;
+    // --conversation-vram: before any RAM or disk tier, the pool takes the conversation whole (device to device)
+    if (o.conversation_vram) {
+        std::string pool_err;
+        const basalt::core::ConversationView view{live, live_imgs, checks, cvec_cached};
+        if (session().vram_pool_park(view, session().running_bytes(), pool_err)) {
+            basalt::log::info("basalt serve", "conversation cache: parked in VRAM (%zu tokens, %.0f MiB)",
+                              live.size(), session().running_bytes() / (1024.0 * 1024.0));
+            live.clear();
+            checks.clear();
+            live_ok = false;
+            cvec_cached = false;
+            return true;
+        }
+        basalt::log::info("basalt serve", "conversation cache: not parked in VRAM (%s); the tiers take it",
+                          pool_err.c_str());
+    }
     const bool ram_on = conversations->enabled();
     if (!ram_on && !disk.enabled()) return park_untiered();
     const auto t0 = ram_on ? Clock::now() : Clock::time_point{};

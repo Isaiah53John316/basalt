@@ -101,6 +101,7 @@
 #include <tuple>
 #include <vector>
 #include "basalt/log.hpp"
+#include "vram_pool.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 namespace serve_loans = basalt::models::qwen4exp::serve;
@@ -429,6 +430,23 @@ private:
     std::shared_ptr<basalt::core::KvBudget> kv_budget;
     int64_t kv_ceiling_sent = -1;   // the elastic KV's ceiling the server was last told (INFO elastic_kv_ceiling)
     std::string kv_room_info;       // the elastic KV's ceiling as the start stated it (state_kv_ceiling), for the INFO facts
+    // --conversation-vram: conversations the session switches away from stay in VRAM, oldest out first, within
+    // --max-context together with the live one (the pool's budget); off without the flag, or when the model cannot
+    // park them (batched, layer-split, no prompt cache, no elastic KV).
+    std::optional<VramConversationPool> vram_pool;
+    int64_t vram_pool_cap = 0;
+    bool vram_pool_on = false;
+    bool init_vram_pool(std::string& err);
+    bool vram_pool_park_current(const basalt::core::ConversationView& view, size_t held_bytes, std::string& err);
+    struct VramSwapResult { bool done = false; int64_t tokens = 0; basalt::core::ConversationCheckpoint live;
+                            std::vector<basalt::core::ConversationCheckpoint> checks; bool cvec = true;
+                            std::string error; };
+    VramSwapResult vram_pool_swap_in(const std::vector<int32_t>& ids,
+                                     const std::vector<basalt::core::ConversationImageKey>& imgs, bool cvec);
+    bool vram_pool_restore_to(const basalt::model::ModelSession::VramPoolMatch& match,
+                              basalt::core::ConversationCheckpoint& live,
+                              std::vector<basalt::core::ConversationCheckpoint>& checks, std::string& err);
+    size_t vram_pool_evict_bytes(size_t need);
     /// the last kv_fit, graph_room or df_rings refused for want of room (it waits or is refused), not for an error
     bool kv_short{};
     bool kv_keep_routed{};   // an admission while slots decode: a shrink keeps their routed experts
