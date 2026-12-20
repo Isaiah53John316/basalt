@@ -414,8 +414,11 @@ Flow Request::restore() {
             from_live = resume == (int64_t) runtime_.live.size() && starts_with(runtime_.live, runtime_.live_imgs);
             basalt::log::info("basalt serve", "conversation VRAM pool: restored %lld tokens in place", (long long) resume);
         } else {
-            // Parking may have evicted the selected chain. A partial transfer also requires a full reset.
+            // Parking may have evicted the selected chain. A partial transfer also requires a full reset: the
+            // outgoing conversation is gone from the session too, so its positional state must not linger.
             runtime_.live_ok = false;
+            runtime_.live.clear();
+            runtime_.live_imgs.clear();
             runtime_.checks.clear();
             resume = 0;
             from_live = false;
