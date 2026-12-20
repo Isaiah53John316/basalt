@@ -130,6 +130,20 @@ void prompt_windows() {
                 }
                 check(reads == (rows + cap - 1) / cap && pos == end, "balanced reads cover exactly the uncached suffix");
             }
+        // Change the window after each turn, including at a cached prefix near a grid edge.
+        for (int64_t start : {100095, 200191, 299999}) {
+            int64_t pos = start;
+            const int64_t stop = start + 16383;
+            constexpr int caps[] = {2048, 1024, 1536, 3072, 4096};
+            int i = 0;
+            while (pos < stop && i < 32) {
+                const int cap = caps[i++ % 5];
+                const auto cut = plan_prompt_grid(pos, stop, true, true, cap, 0, kInf, false, true);
+                if (!cut.between || cut.end <= pos || cut.end > stop || cut.end - pos > cap) break;
+                pos = cut.end;
+            }
+            check(pos == stop && i > 1, "changing windows yield without missing or crossing a long-context checkpoint");
+        }
         check(plan_prompt_grid(7318, 40000, true, true, 8192, 0, kInf).end == 8192,
               "canonical grid is unchanged by default");
         check(plan_prompt_grid(7318, 40000, true, false, 8192, 0, kInf, false, true).end == 40000,
@@ -226,6 +240,13 @@ void prompt_yield() {
     windows = 0;
     check(prompt_first_windows(slots, [] { return false; }, ready, [&] { ++windows; ++slots[2].produced; return true; }) && windows == 64,
           "a KV-stalled admitted slot cannot monopolize control while an older decoder advances");
+    windows = 0;
+    check(prompt_first_windows<TestClock>(slots, [] { return false; }, ready, [&] {
+              ++windows;
+              TestClock::time += std::chrono::milliseconds(130);
+              return true;
+          }, std::chrono::milliseconds(250)) && windows == 2,
+          "slow initial rounds yield to the pending read at the next safe boundary");
     commands = {"BSTOP 1"};
     windows = 0;
     check(prompt_first_windows(slots, [] { return false; }, [&] { return basalt::program::serve::prompt_window_queue(commands, slots); },

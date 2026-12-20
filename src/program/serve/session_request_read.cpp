@@ -126,7 +126,9 @@ Flow SessionRequest::read_to(int64_t to) {
         mark_first_phase(FirstTokenTiming::Other);
         if (!prompt_first_windows(rt_.bs, [&] { return runtime_.halted(); },
                                   [&] { return first_turn_fresh ? rt_.read_window_ready() : rt_.prompt_window_ready(); },
-                                  [&] { return rt_.next_batch_window(); })) return Flow::error;
+                                  [&] { return rt_.next_batch_window(); },
+                                  std::chrono::milliseconds(rt_.session().balance_between_windows() ? 250 : 0)))
+            return Flow::error;
         if (!rt_.drain_split_pipeline()) return Flow::error;
         mark_first_phase(FirstTokenTiming::Slots);
         if (runtime_.halted()) { cancelled = true; return Flow::quit; }

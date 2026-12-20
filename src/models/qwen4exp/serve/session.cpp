@@ -863,9 +863,8 @@ Result Session::set_history(const int32_t* tokens, int64_t n) {
 
 // While other slots decode, a prompt reads in chunks on the serving thread and their windows run between the chunks (as
 // deepseek41's past its grid), each chunk's loan going back before them (read_pause). The prompt path lends the expert
-// cache's tail and the CPU pool the windows use, so a chunk never reads beside them on another thread. A read of two
-// chunks or less stays one part (prefill_between_min_rows): its stall is about a split read's longest anyway (measured:
-// 1.3 s against ~1.8 s for 16K). With a layer split or a K/V format whose windows run solo (turns), read_pause returns
+// cache's tail and the CPU pool the windows use, so a chunk never reads beside them on another thread. Auto prefill yields after one window, while fixed reads keep
+// the original two-window threshold. With a layer split or a K/V format whose windows run solo (turns), read_pause returns
 // every stage's loan and commit_settle/solo_leave settle the windows between chunks.
 // With one non-exclusive peer card whose start left the prompt split off, chunks of kBetweenRowsPeer read on CUDA0 (as
 // every read there does) and the windows run between them. With the split on, a read stays one part across the cards:
@@ -873,6 +872,7 @@ Result Session::set_history(const int32_t* tokens, int64_t n) {
 int Session::prefill_window_rows() const {
     if (e_.o.batch <= 1) return 0;
     if (!e_.peer.valid()) {
+        if (adaptive_prompt()) return e_.live.prompt.window(e_.slots_running_);
         if (!balance_between_windows()) return kBetweenRows;
         // Limit the stall of decoding slots even when the prompt path allows much bigger solo reads.
         const int ceiling = (int) std::clamp<int64_t>(e_.o.prefill_chunk, kBetweenRows, 12288);
@@ -897,6 +897,9 @@ int Session::prefill_alone_rows() const {
 // Positions [pos, pos + n) read into the slot, on the main card (or across the cards): the prompt path's buffers are
 // lent from the expert cache for the part and stay lent until end_prompt, while the read goes on in more parts.
 Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
+    using Timer = std::chrono::steady_clock;
+    const bool timed = r.others && !r.beside && adaptive_prompt();
+    const auto start = timed ? Timer::now() : Timer::time_point{};
     clear_drawn();
     std::string err;
     if (r.beside && e_.ver.fold_on()) return {Status::Error, "gdn fold: a prompt read beside the windows"};   // reads run between rounds
@@ -908,10 +911,26 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
     else if (!e_.gdn_current(b_, "prompt", true, err)) return {Status::Error, err};
     if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed
     reading_ = true;
+    const auto ready = timed ? Timer::now() : Timer::time_point{};
     const int64_t stopped = e_.slot_read(b_, r, err, this);
     if (stopped == 0) {
         // windows run before the next chunk on the whole expert cache: the loan goes back
+        const auto done = timed ? Timer::now() : Timer::time_point{};
         if (r.between && r.rows_after > 0 && !e_.read_pause(err)) return {Status::Error, err};
+        if (timed) {
+            // Count the whole successful read, including setup, internal splits and loan return.
+            using Ms = std::chrono::duration<double, std::milli>;
+            const auto end = Timer::now();
+            const double ms = Ms(end - start).count();
+            const int before = prefill_window_rows();
+            e_.live.prompt.observe(r.n_tokens, ms, true);
+            const int after = prefill_window_rows();
+            if (ms >= 1500 || before != after)
+                basalt::log::info("basalt serve", "prefill turn slot=%d pos=%lld rows=%d last_batch=%d "
+                                  "ms=%.1f setup=%.1f read=%.1f pause=%.1f window=%d->%d",
+                                  b_, (long long) r.pos, (int) r.n_tokens, e_.slots_running_, ms,
+                                  Ms(ready - start).count(), Ms(done - ready).count(), Ms(end - done).count(), before, after);
+        }
         return {};
     }
     if (stopped == 2) return {Status::Refused, err};

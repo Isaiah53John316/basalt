@@ -25,11 +25,16 @@ inline bool prompt_yield_queue(std::deque<std::string>& lines, int slot) {
 }
 
 /// Admission can defer a short prompt's tail. Newly admitted slots get a bounded turn before a parked read resumes.
-template <class Slots, class Halted, class Ready, class Next>
-bool prompt_first_windows(Slots& slots, Halted halted, Ready ready, Next next) {
+template <class Clock = std::chrono::steady_clock, class Slots, class Halted, class Ready, class Next>
+bool prompt_first_windows(Slots& slots, Halted halted, Ready ready, Next next,
+                          std::chrono::milliseconds budget = std::chrono::milliseconds::zero()) {
+    const bool bounded = budget.count() > 0;
+    const auto start = bounded ? Clock::now() : typename Clock::time_point{};
     std::vector<bool> newly_admitted;
     for (const auto& s : slots) newly_admitted.push_back(s.active && s.produced <= 1);
     for (int round = 0; round < 64 && !halted(); ++round) {
+        // Never interrupt a running round. Give even a slow batch one opportunity.
+        if (round && bounded && Clock::now() - start >= budget) break;
         bool first = false;
         for (size_t b = 0; b < slots.size(); ++b) {
             const auto& s = slots[b];

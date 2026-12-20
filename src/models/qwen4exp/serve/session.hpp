@@ -25,7 +25,13 @@ public:
     void end_prompt() override;
     void admissions_follow(bool more) override { e_.keep_own_ = more; }
     int prefill_window_rows() const override;
-    bool balance_between_windows() const override { return e_.o.kv_vram_mib > 0 && !e_.o.reproducible; }
+    bool adaptive_prompt() const {
+        return PromptBudget::adaptive(e_.o.prefill_auto, e_.o.reproducible,
+                                      e_.multi_gpu || e_.peer.valid() || !e_.stages.empty(), e_.o.batch);
+    }
+    bool balance_between_windows() const override {
+        return PromptBudget::balanced(adaptive_prompt(), e_.o.reproducible, e_.o.kv_vram_mib);
+    }
     // alone, a read goes in parts of whole chunks, so that it can give way to a shorter request (BYIELD) between two
     int prefill_alone_rows() const override;
     // a short part's chunks run the experts below the streamed chunk's size, on another path with other bits
@@ -33,6 +39,7 @@ public:
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }   // between rounds, never beside
     int64_t prefill_between_min_rows() const override {
         const int w = prefill_window_rows();
+        if (adaptive_prompt()) return w + 1;
         return 2 * (int64_t) (w > 0 ? w : kBetweenRows);
     }
     bool prefill_mixed_images() const override { return !e_.mrope_host.empty(); }

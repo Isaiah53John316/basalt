@@ -64,6 +64,28 @@ int main() {
     CHECK(active == 10 && pool.hold == 768 && !pool.probe(12, 3));
     for (int i = 0; i < 18; ++i) active = pool.next(12, active, 24, 80, 100);
     CHECK(active == 12 && pool.hold == 0 && pool.stable == 0);
+    CHECK(!PromptBudget::adaptive(true, true, false, 6));
+    CHECK(!PromptBudget::adaptive(true, false, true, 6));
+    CHECK(!PromptBudget::adaptive(true, false, false, 1));
+    CHECK(!PromptBudget::adaptive(false, false, false, 6));
+    for (int cap : {0, 12228}) {
+        const bool adapt = PromptBudget::adaptive(true, false, false, 6);
+        CHECK(adapt && PromptBudget::balanced(adapt, false, cap));
+        CHECK(!PromptBudget::balanced(adapt, true, cap));
+        CHECK(PromptBudget::balanced(false, false, cap) == (cap > 0));
+        PromptBudget p;
+        CHECK(p.window(1) == 4096 && p.window(3) == 3072 && p.window(5) == 2048);
+        p.observe(512, 10000, true);
+        CHECK(p.cold);
+        p.observe(2048, 1800, true);
+        CHECK(p.window(5) == 1024 && p.window(1) == 2048);
+        for (int i = 0; i < 2; ++i) p.observe(1024, 120, true);
+        CHECK(p.window(5) == 1024);
+        p.observe(1024, 120, true);
+        CHECK(p.window(5) == 1536);
+        for (int i = 0; i < 40; ++i) p.observe(4096, 100, true);
+        CHECK(p.window(1) == 8192 && p.window(5) == 6144);
+    }
     PromptBudget constrained;
     constrained.observe(1792, 2100);
     CHECK(constrained.rows == 2048);

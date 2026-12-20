@@ -638,7 +638,9 @@ bool PromptRead::read_part(int64_t a0, int64_t b0, std::string& e) {
         const double share = rt_.live.enabled ? rt_.live.settings.share : rt_.o.prefill_cpu_share;
         rt_.sp.set_cpu_share(share >= 0 ? share : rt_.o.prefill_cpu_share, share < 0);
     }
-    const bool learn = lend_pool && rt_.read_others_ && rt_.live.enabled && rt_.live.settings.share < 0 && rt_.o.kv_vram_mib > 0;
+    // Fixed prefill retains the existing capped-workspace policy.
+    const bool learn = !rt_.o.prefill_auto && lend_pool && rt_.read_others_ && rt_.live.enabled &&
+                       rt_.live.settings.share < 0 && rt_.o.kv_vram_mib > 0;
     const auto start = learn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const bool ok = rt_.sp.run(ids + a0, b0 - a0, a0, e);
     if (learn && ok)

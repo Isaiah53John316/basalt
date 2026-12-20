@@ -173,21 +173,37 @@ struct WorkerPolicy {
 };
 
 struct PromptBudget {
+    // Estimate rows per second independently of KV placement and CPU share.
+    static bool adaptive(bool automatic, bool reproducible, bool split, int slots) {
+        return automatic && !reproducible && !split && slots > 1;
+    }
+    static bool balanced(bool adapt, bool reproducible, int64_t kv_mib) {
+        return !reproducible && (adapt || kv_mib > 0);
+    }
     int rows = 12288;
+    bool cold = true;
+    int window(int decoders) const {
+        // Aim for 1 s, 750 ms or 500 ms between turns as contention rises.
+        const int quarters = decoders >= 4 ? 2 : decoders >= 2 ? 3 : 4;
+        return std::clamp((cold ? 4096 : rows) * quarters / 1024 * 256, 1024, 8192);
+    }
     int fast = 0;
-    void observe(int64_t count, double ms) {
+    void observe(int64_t count, double ms, bool automatic = false) {
         // A constrained workspace can yield 1024-1792 rows. Keep learning
         // from those chunks while ignoring small tails and invalid samples.
         if (count < 1024 || !(ms > 0) || !std::isfinite(ms)) return;
+        if (cold && automatic) rows = 4096;
+        cold = false;
         // Hysteresis keeps a single fast tail chunk from immediately reversing a cut.
         const double predicted = ms * rows / count;
         if (predicted > 1500) {
             // Under contention, target roughly one second between decode opportunities.
             const int target = (int) std::clamp(1000.0 * count / ms, 2048.0, 12288.0);
-            rows = std::max(2048, target / 2048 * 2048);
+            const int step = automatic ? 256 : 2048;
+            rows = target / step * step;
             fast = 0;
         } else if (predicted < 750 && ++fast >= 3) {
-            rows = std::min(12288, rows + 2048);
+            rows = std::min(12288, rows + (automatic ? 1024 : 2048));
             fast = 0;
         } else if (predicted >= 750) fast = 0;
     }
