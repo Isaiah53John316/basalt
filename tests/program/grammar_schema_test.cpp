@@ -151,6 +151,8 @@ static void test_tools() {
     CHECK(pre(g, head + city + "<parameter=metric>\ntrue"));
     // an integer must be a number
     CHECK(!pre(g, head + city + "<parameter=days>\n\"3\""));
+    CHECK(call_ok(g, head + city + metric + "<parameter=unit>\nc</parameter>\n</function>\n</tool_call>"));
+    CHECK(call_ok(g, head + city + "<parameter=metric>\ntrue</parameter>\n</function>\n</tool_call>"));
     // enum values are the listed ones
     CHECK(!pre(g, head + city + metric + "<parameter=unit>\nk"));
     // unknown function and unknown parameter
@@ -382,9 +384,26 @@ static void test_request() {
     GrammarState s(r.grammar, r.triggers);
     CHECK(!s.active() && s.accept("ok <tool_call>\n<function=ping>\n<parameter=n>\n5\n</parameter>\n</function>\n</tool_call>") && s.accepting());
     CHECK(!s.allows("<tool_call>\n<function=pong>\n<parameter=n>"));
+    for (const char* kind : {"tools", "json_object"}) {
+        auto single = grammar_from_request(std::string("{\"kind\":\"") + kind +
+            R"(","parallel":false,"tools":[{"type":"function","function":{"name":"ping"}}]})", err);
+        CHECK(single.grammar && err.empty());
+        GrammarState only(single.grammar, single.triggers);
+        const std::string call = "<tool_call>\n<function=ping>\n</function>\n</tool_call>";
+        CHECK(only.accept(call) && only.accepting());
+        CHECK(!only.allows(call));
+    }
     auto named = grammar_from_request(R"({"kind":"tools","tool_choice":{"type":"function","function":{"name":"pong"}},"tools":[{"type":"function","function":{"name":"ping"}},{"type":"function","function":{"name":"pong"}}]})", err);
     GrammarState n(named.grammar, named.triggers);
     CHECK(named.grammar && !n.allows("<tool_call>\n<function=ping>") && n.allows("<tool_call>\n<function=pong>"));
+    const std::string call = "<tool_call>\n<function=pong>\n</function>\n</tool_call>";
+    const char* pong = R"("tools":[{"type":"function","function":{"name":"pong","parameters":{"type":"object","properties":{}}}}]})";
+    auto many = grammar_from_request(std::string(R"({"kind":"tools","tool_choice":"auto",)") + pong, err);
+    auto solo = grammar_from_request(std::string(R"({"kind":"tools","tool_choice":"auto","parallel":false,)") + pong, err);
+    GrammarState m2(many.grammar, many.triggers), s2(solo.grammar, solo.triggers);
+    CHECK(many.grammar && solo.grammar && m2.accept(call + "\n" + call) && m2.accepting());   // parallel_tool_calls false: one call
+    CHECK(many.triggers.once == false && solo.triggers.once);
+    CHECK(s2.accept(call) && s2.active() && s2.accepting() && !s2.allows("<tool_call>"));   // a second call has no trigger to start it
     auto none = grammar_from_request(R"({"kind":"tools","tool_choice":"none","tools":[{"type":"function","function":{"name":"ping"}}]})", err);
     CHECK(!none.grammar && err.empty());
     auto js = grammar_from_request(R"({"kind":"json_schema","schema":{"type":"object","properties":{"a":{"type":"boolean"}},"required":["a"]}})", err);
@@ -457,6 +476,13 @@ static void test_multibyte_text_end() {
     const ToolForm saved = f;
     f.param_mid_text = f.param_mid_value = ">";
     f.param_close = "</" + bar + "p>\n";
+    f.text_end = "</different>";
+    f.text_holds_end = true;
+    set_tool_form(f);
+    std::string fallback_error;
+    auto fallback = Grammar::parse(tool_call_gbnf(R"([{"name":"w","parameters":{"type":"object","properties":{"c":{"type":"string"}},"required":["c"]}}])",
+                                                   ToolGrammarOptions{}, fallback_error), fallback_error);
+    CHECK(fallback && call_ok(fallback, "<tool_call>\n<function=w>\n<parameter=c>Paris" + f.param_close + "</function>\n</tool_call>"));
     f.text_end = "</" + bar + "p>";
     set_tool_form(f);
     std::string err;
@@ -485,6 +511,7 @@ static void test_text_holds_end() {
     const std::string open = "<tool_call>\n<function=write>\n<parameter=path>\nprobe.txt\n</parameter>\n<parameter=content>\n";
     const std::string close = "\n</parameter>\n</function>\n</tool_call>";
     const std::string quoted = "<tool_call>\n<function=write>\n<parameter=path>\nx.txt\n</parameter>\n</function>\n</tool_call>";
+    CHECK(call_ok(g, open + "<parameter=a><parameter=b><parameter=c>1</parameter></parameter></parameter>\n<parameter=d>2</parameter>" + close));
     // the values serve/tests/test_quoted_call_values.py keeps whole
     CHECK(call_ok(g, open + "example transcript:\n" + quoted + "\nafter block" + close));
     CHECK(call_ok(g, open + "example transcript:\n" + quoted + close));
@@ -1035,6 +1062,7 @@ int run_grammar_schema_test() {
     test_tools();
     test_ernie55_tool_form();
     test_shared_block_tool_form();
+    test_message_per_call_form();
     test_text_unions();
     test_bare_type_unions();
     test_union_parameters();

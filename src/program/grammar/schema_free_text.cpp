@@ -251,7 +251,7 @@ std::string add_quoted_call(SchemaConverter& c, const ToolForm& form) {
 // With the closing tag as the one string this is its KMP automaton, state i the matched length.
 std::string add_free_text_subset(SchemaConverter& c, const ToolForm& form, const std::vector<std::string>& no_end,
                                  const std::string& quoted) {
-    constexpr int kQuoteDepth = 2;
+    constexpr int kQuoteDepth = 4;   // bound compiled grammar size, including the strict variant
     const std::vector<std::string> tag = utf8_chars(form.text_end);
     struct TextEnd {
         std::vector<std::string> chars;
@@ -280,6 +280,12 @@ std::string add_free_text_subset(SchemaConverter& c, const ToolForm& form, const
         for (const std::string& ch : utf8_chars(trimmed(form.call_close))) e.chars.push_back(ch);
         e.quoted = true;
         ends.push_back(e);
+    }
+    // A close on its own line cannot lead into another end while a required sibling is missing.
+    if (!no_end.empty()) {
+        TextEnd line;
+        line.chars = utf8_chars("\n" + form.text_end + "\n</");
+        ends.push_back(line);
     }
     if (ends.empty()) ends.push_back(TextEnd{tag, -1});
     struct State {
@@ -357,7 +363,8 @@ std::string add_free_text_subset(SchemaConverter& c, const ToolForm& form, const
         states.push_back(s);
         return id;
     };
-    const auto rule = [&](const State& s) { return "free-text-" + std::to_string(id_of(s)); };
+    const std::string prefix = no_end.empty() ? "free-text-" : "free-text-required-";
+    const auto rule = [&](const State& s) { return prefix + std::to_string(id_of(s)); };
     State first;
     first.at = start();
     id_of(first);
@@ -382,9 +389,9 @@ std::string add_free_text_subset(SchemaConverter& c, const ToolForm& form, const
             alts.push_back(quoted + " " + rule(after));
         }
         if (!nonfinal.count((int) at)) alts.push_back("\"\"");
-        c.add_rule("free-text-" + std::to_string(at), join_alts(alts, " | "));
+        c.add_rule(prefix + std::to_string(at), join_alts(alts, " | "));
     }
-    return "free-text-0";
+    return prefix + "0";
 }
 
 }  // namespace
@@ -417,7 +424,7 @@ std::string free_text_rule(SchemaConverter& c, const ToolForm& form, bool strict
     // function end, would read the close twice: the structure must follow instead. The subset automaton marks the
     // state of each; the trie automaton's truncated end is a terminal node already.
     const std::vector<std::string> no_end = strict
-        ? std::vector<std::string>{nl_close.substr(0, nl_close.size() - 1), nl_close + form.fn_close.substr(0, 2)}
+        ? std::vector<std::string>{nl_close.substr(0, nl_close.size() - 1), nl_close}
         : std::vector<std::string>{};
     const std::string quoted = add_quoted_call(c, form);
     const std::string trie = add_free_text_any(c, tags, strict ? "free-text-s-" : "free-text-x-", no_end, reserve_object,
@@ -429,7 +436,9 @@ std::string free_text_rule(SchemaConverter& c, const ToolForm& form, bool strict
     // construction would read such a value as text.
     if (reserve_object) return trie;
     const std::string subset = add_free_text_subset(c, form, no_end, quoted);
-    return c.add_rule("free-text-any", trie + " | " + subset);
+    // A value made entirely of literal closing tags (editing markup) can still precede a required sibling.
+    const std::string tags_only = strict ? " | (" + gbnf_format_literal(form.text_end + "\n") + ")+" : "";
+    return c.add_rule("free-text-any", trie + " | " + subset + tags_only);
 }
 
 }  // namespace basalt::program::grammar
