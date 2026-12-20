@@ -1,6 +1,7 @@
 // Optional local overrides. Keep all graph and KV sizes fixed. Only the scheduler changes the
 // settings, at a drained boundary. A failed edit must not partially apply or reset the controller.
 #pragma once
+#include "basalt/core/diag.hpp"
 #include "basalt/program/json_scan.hpp"
 #include <algorithm>
 #include <array>
@@ -193,18 +194,24 @@ struct PromptBudget {
     static bool balanced(bool adapt, bool reproducible, int64_t kv_mib) {
         return !reproducible && (adapt || kv_mib > 0);
     }
+    // Trial gate: the adaptive floor. window() and observe() both read it so a
+    // lower floor's samples are learned from, not dropped.
+    static int floor_rows() {
+        static const int floor = std::clamp((int) basalt::core::exp_flag("prompt_floor_rows", 1024), 1, 8192);
+        return floor;
+    }
     int rows = 12288;
     bool cold = true;
     int window(int decoders) const {
         // Aim for 1 s, 750 ms or 500 ms between turns as contention rises.
         const int quarters = decoders >= 4 ? 2 : decoders >= 2 ? 3 : 4;
-        return std::clamp((cold ? 4096 : rows) * quarters / 1024 * 256, 1024, 8192);
+        return std::clamp((cold ? 4096 : rows) * quarters / 1024 * 256, floor_rows(), 8192);
     }
     int fast = 0;
     void observe(int64_t count, double ms, bool automatic = false) {
-        // A constrained workspace can yield 1024-1792 rows. Keep learning
+        // A constrained workspace can yield rows down to the floor. Keep learning
         // from those chunks while ignoring small tails and invalid samples.
-        if (count < 1024 || !(ms > 0) || !std::isfinite(ms)) return;
+        if (count < floor_rows() || !(ms > 0) || !std::isfinite(ms)) return;
         if (cold && automatic) rows = 4096;
         cold = false;
         // Hysteresis keeps a single fast tail chunk from immediately reversing a cut.
