@@ -18,14 +18,22 @@ if ($Integration -or (($runtime -like '*-live') -and (Test-Path -LiteralPath "$c
     $runtime = $candidate
 }
 # The engine reads gdn_fold through --exp. Map the other panel choices to its process environment.
+$knob_args = @()
 if ($runtime -notlike '*-windows-x64') {
     $switches = @{draft_cost='BASALT_EXP_DRAFT_COST'; expert_cost='BASALT_EXP_EXPERT_COST'; direct_nvfp4='BASALT_EXP_DIRECT_NVFP4'; kv_prefetch='BASALT_EXP_KV_PREFETCH'; kv_locality='BASALT_EXP_KV_LOCALITY'}
+    $knobs = @{moe_cfg=@(0,5); hc_2cta=@(0,2); mid_db=@(0,3)}   # multi-value kernel gates, passed as --exp
     $selected = @{}
+    $knob_args = @()
     foreach ($part in ([string]$config.engine.exp).Split(',')) {
         $key,$value = $part -split '=',2
         if ($switches.ContainsKey($key)) {
             if ($value -notmatch '^[01]$') { throw "Expected 0 or 1 for $key" }
             $selected[$key] = $value
+        } elseif ($knobs.ContainsKey($key)) {
+            if ($value -notmatch '^\d+$' -or [int]$value -lt $knobs[$key][0] -or [int]$value -gt $knobs[$key][1]) {
+                throw "Expected $key between $($knobs[$key][0]) and $($knobs[$key][1])"
+            }
+            $knob_args += @('--exp', "$key=$value")
         }
     }
     foreach ($key in $switches.Keys) {
@@ -53,7 +61,7 @@ $ffmpegDlls = Join-Path $PSScriptRoot 'ffmpeg/9.1/bin'
 $env:Path = "$(Join-Path $PSScriptRoot 'venv/Scripts');$runtimeDlls;$cuda;$ffmpegDlls;$env:Path"
 Push-Location $runtime
 try {
-    & (Join-Path $runtime 'bin/basalt.exe') serve --python (Join-Path $PSScriptRoot 'venv/Scripts/python.exe') --config (Join-Path $PSScriptRoot 'basalt_config.json')
+    & (Join-Path $runtime 'bin/basalt.exe') serve --python (Join-Path $PSScriptRoot 'venv/Scripts/python.exe') --config (Join-Path $PSScriptRoot 'basalt_config.json') @knob_args
     exit $LASTEXITCODE
 } finally {
     Pop-Location
