@@ -281,7 +281,10 @@ std::string add_free_text_subset(SchemaConverter& c, const ToolForm& form, const
         e.quoted = true;
         ends.push_back(e);
     }
-    // A close on its own line cannot lead into another end while a required sibling is missing.
+    // A close on its own line cannot lead into another end while a required sibling is missing: the end completes
+    // at "</" and the automaton skips transitions into a completed end, so no text may stand there. The parser is
+    // looser - it keeps a "</xyz" that is not the function's end as value text - so in strict mode the grammar is
+    // the stricter of the two (a value may not hold "\n" + text_end + "\n</"); that tightening is deliberate.
     if (!no_end.empty()) {
         TextEnd line;
         line.chars = utf8_chars("\n" + form.text_end + "\n</");

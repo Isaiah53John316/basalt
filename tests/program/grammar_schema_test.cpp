@@ -121,6 +121,9 @@ static void test_tools() {
     CHECK(call_ok(g, head + "<parameter=city>\n  </parameter>\n</pre>\n</parameter>\n" + metric + "</function>\n</tool_call>"));
     CHECK(!pre(g, head + "<parameter=city>\nParis\n</parameter>\n</function >"));      // the call still needs metric
     CHECK(!pre(g, head + "<parameter=city>\nParis\n</parameter>\n</"));                 // ... so "/" is refused after "<"
+    // the strict-mode tightening above: a line-close then "</" of something that is not the function's end is never
+    // value text here, though the parser would keep it (serve/tool_calls.py waits only on a "</function" prefix)
+    CHECK(!pre(g, head + "<parameter=city>\na\n</parameter>\n</section>\n</parameter>\n" + metric));
     CHECK(pre(g, head + "<parameter=city>\nParis\n</parameter>\n<parameter=metric>"));  // and the model is led to it
     // where the call may end after the value (the last required parameter), the tag lines are text
     CHECK(call_ok(g, head + metric + "<parameter=city>\nends with the tag\n</parameter>\n</parameter>\n</function>\n</tool_call>"));
