@@ -7,6 +7,8 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
 
+#include <fstream>
+
 namespace basalt::models::qwen4exp::serve {
 
 uint64_t Engine::row_hash(int c, int t) {
@@ -56,6 +58,17 @@ void Engine::tune_boundary(bool decode, int running) {
                 basalt::core::exp_live_set("moe_cfg", next.moe_cfg >= 0 ? next.moe_cfg : nan);
                 basalt::core::exp_live_set("hc_2cta", next.hc_2cta >= 0 ? next.hc_2cta : nan);
                 basalt::core::exp_live_set("mid_db", next.mid_db >= 0 ? next.mid_db : nan);
+                // The applied snapshot, for the server's status readback: null where a key is auto or absent.
+                {
+                    std::ofstream applied(o.live_tuning_file + ".applied", std::ios::trunc);
+                    applied << "{\"spec\":" << (next.spec ? std::to_string(next.spec) : "null")
+                            << ",\"pool-workers\":" << (next.workers ? std::to_string(next.workers) : "null")
+                            << ",\"prefill-cpu-share\":" << (next.share >= 0 ? std::to_string(next.share) : "null")
+                            << ",\"draft-aggressiveness\":" << next.aggression
+                            << ",\"moe-cfg\":" << (next.moe_cfg >= 0 ? std::to_string(next.moe_cfg) : "null")
+                            << ",\"hc-2cta\":" << (next.hc_2cta >= 0 ? std::to_string(next.hc_2cta) : "null")
+                            << ",\"mid-db\":" << (next.mid_db >= 0 ? std::to_string(next.mid_db) : "null") << "}\n";
+                }
                 basalt::log::info("basalt live", "spec=%s (ceiling %d) pool-workers=%s (ceiling %d) prefill-cpu-share=%s draft-aggressiveness=%d moe-cfg=%s hc-2cta=%s mid-db=%s",
                     next.spec ? std::to_string(next.spec).c_str() : "auto", S,
                     next.workers ? std::to_string(next.workers).c_str() : "auto", total,

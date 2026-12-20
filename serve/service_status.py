@@ -347,6 +347,7 @@ class ServiceStatus:
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "grammar",
                                   "constrained_decoding": bool(self.grammar_engine), "stream_buffered": False},
             "engine": info.get("version"),
+            "live_tuning": self.engine.live_applied() if hasattr(self.engine, "live_applied") else None,
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
             "cache_max_tokens": ctx,
             # the cells of K/V all sessions together can hold before a request is refused (None: no elastic KV)

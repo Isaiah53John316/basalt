@@ -185,6 +185,17 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
     live_limits = None
 
+    def live_applied(self):
+        """The snapshot the engine last applied from the tuning file, for /v1/status; None when there is none."""
+        path = getattr(self.live_limits, 'path', None) if self.live_limits else None
+        if not path:
+            return None
+        try:
+            with open(path + '.applied', 'rb') as f:
+                return json.loads(f.read().decode('utf-8'))
+        except (OSError, ValueError):
+            return None
+
     @property
     def max_context(self):
         if self.live_limits and self._max_context:
