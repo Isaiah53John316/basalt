@@ -295,6 +295,10 @@ bool Runtime::batch_round() {
                 const int64_t room = slot_context(slots_in[(size_t) i]) - sl.p;
                 int feasible = feasible_drafts(sl.n_dr, most, lim, room);
                 if (cut_count_on_) note_feasible_cut(cut_counts_, sl.n_dr, feasible, most, lim, room);
+                // --exp width_policy: once the interval's full-width match rate falls under the bar, the rest of it
+                // stops spending rows on full-width drafts; each slot falls back to the kSpecMax width the
+                // confident (non-full-width) slots run at.
+                if (width_policy_off_ && feasible > kSpecMax) feasible = kSpecMax;
                 // A slot can decline rows after the allocation. For tuned windows
                 // reserve those rows for other slots before pricing the round.
                 if (price != 1.0f && feasible > 0) {
@@ -862,6 +866,11 @@ bool Runtime::batch_round() {
             if (!slot_window_end(act[i], wins[i])) return false;
         basalt::model::beside_yield().store(false, std::memory_order_release);
     }
+    // --exp width_policy: this interval's full-width match rate (accepted_full/tested_full) under the bar stops the
+    // rest of the interval's full-width drafts; the draft-cost branch caps them at kSpecMax from the next round.
+    if (basalt::core::exp_flag("width_policy", 0) != 0 && dc_counts_.tested_full > 0 &&
+        2 * dc_counts_.accepted_full < dc_counts_.tested_full)
+        width_policy_off_ = true;
     // (a round that reads prompt rows is not the steady state the group means follow: they stay out of them)
     if (bandits && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
@@ -871,17 +880,19 @@ bool Runtime::batch_round() {
         basalt::log::info("basalt batch", "draft funnel: rounds=%d slot_windows=%d candidates=%d verified=%d accepted=%d row_price=%.3f "
                           "width=%d available_full=%d tested_full=%d accepted_full=%d "
                           "cut_budget=%lld cut_confidence=%lld cut_context=%lld cut_outlimit=%lld cut_fairness=%lld cut_window=%lld "
-                          "cut_grammar=%lld cut_graphclass=%lld",
+                          "cut_grammar=%lld cut_graphclass=%lld width_policy=%d",
                           c.rounds, c.slots, c.candidates, c.verified, c.accepted, c.price,
                           c.width, c.available_full, c.tested_full, c.accepted_full,
                           (long long) k.budget, (long long) k.confidence, (long long) k.context, (long long) k.outlimit,
-                          (long long) k.fairness, (long long) k.window, (long long) k.grammar, (long long) k.graphclass);
+                          (long long) k.fairness, (long long) k.window, (long long) k.grammar, (long long) k.graphclass,
+                          width_policy_off_ ? 1 : 0);
         if (basalt::core::exp_flag("extra_row_hot", 0) != 0)
             basalt::log::info("basalt batch", "extra row: extra_rows=%lld extra_ms=%.3f extra_accepted=%lld",
                               (long long) extra_counts_.rounds, extra_counts_.ms, (long long) extra_counts_.accepted);
         dc_counts_ = {};
         cut_counts_ = {};
         extra_counts_ = {};
+        width_policy_off_ = false;
     }
     if (bandits) spolicy.observe(round_tokens, round_ms);
     if (dcost_on && n_act > 1 && round_draft_ms > 0.0) dcost.observe_draft(round_draft_ms);

@@ -601,6 +601,7 @@ public:
     DraftCuts cut_counts_;   ///< where the rounds' proposed draft rows were cut, since the last funnel line
     ExtraRow extra_counts_;   ///< the --exp extra_row_hot rule's marginal, since the last report
     bool cut_count_on_ = false;   ///< this round feeds cut_counts_: only the rounds the funnel counts candidates from
+    bool width_policy_off_ = false;   ///< --exp width_policy: this interval's full-width match rate fell under the bar, so full-width drafts are not allocated again
     DraftCost draft_costs_[9]{};       ///< a round's draft rows priced from the windows' calibrated cost model
     std::vector<basalt::kernels::SamplerParams> slot_sampling{};
     void slot_window_begin(int b, SlotWin& w, int limit);
