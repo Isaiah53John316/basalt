@@ -1,5 +1,6 @@
 #include "models/qwen4exp/serve/live_tuning.hpp"
 #include "models/qwen4exp/prefill/balance.hpp"
+#include "basalt/core/diag.hpp"
 #include <cstdio>
 
 using namespace basalt::models::qwen4exp::serve;
@@ -38,6 +39,20 @@ int main() {
     CHECK(!parse(R"({"spec":8,"pool-workers":13,"prefill-cpu-share":0,"max-running":6,"max-context":262144})"));
     CHECK(!parse(R"({"spec":8,"pool-workers":12,"prefill-cpu-share":0,"max-running":7,"max-context":262144})"));
     CHECK(!parse(R"({"spec":8,"pool-workers":12,"prefill-cpu-share":0,"max-running":6,"max-context":262145})"));
+    // the kernel knobs: optional, each in its own range; absent leaves the gate to --exp or the default
+    CHECK(parse(R"({"spec":1,"pool-workers":8,"prefill-cpu-share":0.25,"max-running":1,"max-context":8192,"moe-cfg":5,"hc-2cta":0,"mid-db":3})") &&
+          s.moe_cfg == 5 && s.hc_2cta == 0 && s.mid_db == 3);
+    CHECK(parse(R"({"spec":1,"pool-workers":8,"prefill-cpu-share":0.25,"max-running":1,"max-context":8192})") &&
+          s.moe_cfg == -1 && s.hc_2cta == -1 && s.mid_db == -1);
+    for (const char* v : {"\"moe-cfg\":6", "\"moe-cfg\":-1", "\"moe-cfg\":\"auto\"", "\"hc-2cta\":3", "\"mid-db\":4"})
+        CHECK(!parse(std::string(R"({"spec":1,"pool-workers":8,"prefill-cpu-share":0.25,"max-running":1,"max-context":8192,)") + v + "}"));
+    // a live override wins over --exp and the default, and NaN clears it back
+    CHECK(basalt::core::exp_flag("moe_cfg", 0) == 0);
+    basalt::core::exp_live_set("moe_cfg", 4);
+    CHECK(basalt::core::exp_flag("moe_cfg", 0) == 4);
+    basalt::core::exp_live_set("moe_cfg", std::numeric_limits<double>::quiet_NaN());
+    CHECK(basalt::core::exp_flag("moe_cfg", 0) == 0);
+    CHECK(basalt::core::exp_live_slot("no_such_gate") == nullptr);
     CHECK(!parse(R"({"spec":8,"pool-workers":12,"prefill-cpu-share":0,"max-running":6,"max-context":128,})"));
     CHECK(!parse(R"({"spec":8,"pool-workers":12,"prefill-cpu-share":0,"max-running":6,"max-context":128,"spec":9})"));
     CHECK(!parse(R"({"spec":8,"pool-workers":12,"prefill-cpu-share":1.1,"max-running":6,"max-context":128})"));

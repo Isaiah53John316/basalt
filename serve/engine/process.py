@@ -140,10 +140,12 @@ class LiveLimits:
                 if len(raw) > 1024:
                     raise ValueError
                 pairs = json.loads(raw.decode('utf-8-sig'), object_pairs_hook=list)
-                if not raw.decode('utf-8-sig').lstrip().startswith('{') or len(pairs) not in (5, 6):
+                if not raw.decode('utf-8-sig').lstrip().startswith('{') or not 5 <= len(pairs) <= 9:
                     raise ValueError
                 data = dict(pairs)
-                if len(data) != len(pairs) or (len(data) == 6 and 'draft-aggressiveness' not in data):
+                allowed = {'spec', 'pool-workers', 'prefill-cpu-share', 'max-running', 'max-context',
+                           'draft-aggressiveness', 'moe-cfg', 'hc-2cta', 'mid-db'}
+                if len(data) != len(pairs) or not set(data) <= allowed:
                     raise ValueError
                 level = data.get('draft-aggressiveness', 50)
                 if type(level) is not int or not 0 <= level <= 100:
@@ -157,6 +159,9 @@ class LiveLimits:
                     if type(value) is not int and not (key == 'prefill-cpu-share' and type(value) is float):
                         raise ValueError
                     if not lo <= value <= hi:
+                        raise ValueError
+                for key, hi in (('moe-cfg', 5), ('hc-2cta', 2), ('mid-db', 3)):
+                    if key in data and (type(data[key]) is not int or not 0 <= data[key] <= hi):
                         raise ValueError
                 limits = data['max-running'], data['max-context']
                 if self.invalid or limits != self.current:

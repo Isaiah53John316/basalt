@@ -42,6 +42,8 @@ Create basalt_tuning.json in the same directory. The draft aggressiveness field 
 }
 ```
 
+The three kernel knobs — `moe-cfg` (0 to 5), `hc-2cta` (0 to 2) and `mid-db` (0 to 3) — are optional too; an absent one leaves the `--exp` gate or the kernel's default in charge. They take effect at the next kernel launch, not at the reload boundary.
+
 ## Draft aggressiveness
 
 With the matching Integration build and server, open Live tuning and enter a whole number from 0 through 100. Choose **Apply live**. The **50** button resets the field to the original policy. Lower values favor shorter verification windows. Higher values admit lower-confidence prefixes and discount the estimated time for additional rows. A value of 0 still permits speculation. Use a live window of 1 to verify only anchors.

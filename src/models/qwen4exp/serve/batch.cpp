@@ -50,10 +50,19 @@ void Engine::tune_boundary(bool decode, int running) {
                 live.enabled = true;
                 live.bad = false;
                 live.previous = text;
-                basalt::log::info("basalt live", "spec=%s (ceiling %d) pool-workers=%s (ceiling %d) prefill-cpu-share=%s draft-aggressiveness=%d",
+                // The kernel gates take the snapshot's knobs; an absent one clears its override back to
+                // the --exp gate or the kernel's default.
+                const auto nan = std::numeric_limits<double>::quiet_NaN();
+                basalt::core::exp_live_set("moe_cfg", next.moe_cfg >= 0 ? next.moe_cfg : nan);
+                basalt::core::exp_live_set("hc_2cta", next.hc_2cta >= 0 ? next.hc_2cta : nan);
+                basalt::core::exp_live_set("mid_db", next.mid_db >= 0 ? next.mid_db : nan);
+                basalt::log::info("basalt live", "spec=%s (ceiling %d) pool-workers=%s (ceiling %d) prefill-cpu-share=%s draft-aggressiveness=%d moe-cfg=%s hc-2cta=%s mid-db=%s",
                     next.spec ? std::to_string(next.spec).c_str() : "auto", S,
                     next.workers ? std::to_string(next.workers).c_str() : "auto", total,
-                    next.share >= 0 ? std::to_string(next.share).c_str() : "auto", next.aggression);
+                    next.share >= 0 ? std::to_string(next.share).c_str() : "auto", next.aggression,
+                    next.moe_cfg >= 0 ? std::to_string(next.moe_cfg).c_str() : "off",
+                    next.hc_2cta >= 0 ? std::to_string(next.hc_2cta).c_str() : "off",
+                    next.mid_db >= 0 ? std::to_string(next.mid_db).c_str() : "off");
             }
         }
     }

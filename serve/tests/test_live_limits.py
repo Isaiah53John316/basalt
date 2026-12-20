@@ -58,6 +58,17 @@ class LiveAdmissionTests(unittest.TestCase):
             self.assertEqual(live.read(), (4, 131072))
             self.assertTrue(live.invalid)
 
+    def test_kernel_knobs(self):
+        live = self.engine.live_limits
+        self.put({**self.data, "moe-cfg": 5, "hc-2cta": 0, "mid-db": 3})
+        self.assertEqual(live.read(), (1, 131072))
+        self.assertFalse(live.invalid)
+        for key, value in (("moe-cfg", 6), ("moe-cfg", -1), ("hc-2cta", 3), ("mid-db", 4),
+                           ("moe-cfg", True), ("moe-cfg", "auto")):
+            self.put({**self.data, key: value})
+            self.assertEqual(live.read(), (1, 131072))
+            self.assertTrue(live.invalid)
+
     def test_retain_last_valid_document(self):
         live = self.engine.live_limits
         self.assertEqual(live.read(), (1, 131072))

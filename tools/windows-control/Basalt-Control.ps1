@@ -182,6 +182,9 @@ Add-Setting 0 'live.pool-workers' 'Expert workers' 'Auto learns separate worker 
 Add-Setting 0 'live.prefill-cpu-share' 'Prefill CPU share' 'Auto balances CPU and GPU time and adjusts prompt chunks during shared decode. A fixed share is 0 to 1.' 'afloat' 0 1 auto
 Add-Setting 0 'live.max-running' 'Concurrent requests' 'Queue extra requests. All slots remain available for prefix reuse.' 'int' 1 256
 Add-Setting 0 'live.max-context' 'Context per request' 'Total tokens for input and output. Minimum 128.' 'int' 128 1048576
+Add-Setting 0 'live.moe-cfg' 'MoE tile shape' '0 keeps the default tile shapes. 1-5 pick the 5060 Ti-tuned gate/up and down shapes. Takes effect at the next kernel launch.' 'int' 0 5 '0'
+Add-Setting 0 'live.hc-2cta' 'Head-compute CTA mode' '0, 1 or 2: the two-CTA head-compute mode. Takes effect at the next kernel launch.' 'int' 0 2 '2'
+Add-Setting 0 'live.mid-db' 'Mid-chain double buffer' 'Bit 1 double-buffers the 2048-wide int8-row output halves. Takes effect at the next kernel launch.' 'int' 0 3 '2'
 Add-Setting 1 'model.model' 'Local checkpoint' 'Existing .basalt file. No downloads.' 'file'
 Add-Setting 1 'model.alias' 'API model ID' 'Match the ID used in OpenCode.' 'text'
 Add-Setting 1 'model.drafter' 'Draft method' 'dflash2 or mtp. Live draft, worker and CPU share controls require dflash2.' 'enum' 'dflash2|mtp'
@@ -283,6 +286,11 @@ function Read-LiveSettings {
     $settings=$rawLive|ConvertFrom-Json
     if($null -eq $settings.PSObject.Properties['draft-aggressiveness']){
         $settings|Add-Member -NotePropertyName 'draft-aggressiveness' -NotePropertyValue 50
+    }
+    foreach($pair in @(@('moe-cfg',0),@('hc-2cta',2),@('mid-db',2))){
+        if($null -eq $settings.PSObject.Properties[$pair[0]]){
+            $settings|Add-Member -NotePropertyName $pair[0] -NotePropertyValue $pair[1]
+        }
     }
     return $settings
 }
@@ -395,8 +403,11 @@ if($Preview){
     $boxes['live.prefill-cpu-share'].Text='0.25'
     $boxes['live.max-running'].Text='2'
     $boxes['live.max-context'].Text='131072'
+    $boxes['live.moe-cfg'].Text='4'
+    $boxes['live.hc-2cta'].Text='1'
+    $boxes['live.mid-db'].Text='3'
     $test=Get-Changes $true | ConvertFrom-Json
-    if($test.'draft-aggressiveness' -ne 73 -or $test.spec -ne 3 -or $test.'pool-workers' -ne 8 -or $test.'prefill-cpu-share' -ne 0.25 -or $test.'max-running' -ne 2 -or $test.'max-context' -ne 131072){throw 'Numeric fields did not round trip'}
+    if($test.'draft-aggressiveness' -ne 73 -or $test.spec -ne 3 -or $test.'pool-workers' -ne 8 -or $test.'prefill-cpu-share' -ne 0.25 -or $test.'max-running' -ne 2 -or $test.'max-context' -ne 131072 -or $test.'moe-cfg' -ne 4 -or $test.'hc-2cta' -ne 1 -or $test.'mid-db' -ne 3){throw 'Numeric fields did not round trip'}
     $boxes['engine.route-prior'].Text='0.05'
     $boxes['engine.route-tail-skip'].Text='7'
     $test=Get-Changes $false | ConvertFrom-Json

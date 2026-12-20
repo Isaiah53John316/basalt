@@ -1,6 +1,10 @@
 // include/basalt/core/diag.hpp - the engine's diagnostic switches, set from the command line before any work starts.
 #pragma once
 
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <limits>
 #include <map>
 #include <string>
 
@@ -28,8 +32,37 @@ inline Diag& diagnostics() {
     return d;
 }
 
-// The value of experiment gate `name` (--exp name=V), or `def` when it was not given.
+// The value of experiment gate `name` (--exp name=V), or `def` when it was not given. A live
+// override from the tuning file wins over both; the gates below have a live form.
+struct ExpLive {
+    std::atomic<double> moe_cfg{std::numeric_limits<double>::quiet_NaN()};
+    std::atomic<double> hc_2cta{std::numeric_limits<double>::quiet_NaN()};
+    std::atomic<double> mid_db{std::numeric_limits<double>::quiet_NaN()};
+};
+
+inline ExpLive& exp_live() {
+    static ExpLive e;
+    return e;
+}
+
+// The live slot for an experiment gate's name, or null when the gate has no live form.
+inline std::atomic<double>* exp_live_slot(const char* name) {
+    if (!std::strcmp(name, "moe_cfg")) return &exp_live().moe_cfg;
+    if (!std::strcmp(name, "hc_2cta")) return &exp_live().hc_2cta;
+    if (!std::strcmp(name, "mid_db")) return &exp_live().mid_db;
+    return nullptr;
+}
+
+// Set (v) or clear (NaN) a gate's live override; the kernels read it at their next launch.
+inline void exp_live_set(const char* name, double v) {
+    if (auto* s = exp_live_slot(name)) s->store(v);
+}
+
 inline double exp_flag(const char* name, double def = 0.0) {
+    if (auto* s = exp_live_slot(name)) {
+        const double v = s->load();
+        if (!std::isnan(v)) return v;
+    }
     const auto& m = diagnostics().exp;
     const auto it = m.find(name);
     return it == m.end() ? def : it->second;
