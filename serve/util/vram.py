@@ -13,7 +13,10 @@ class _ProcInfo(ctypes.Structure):
 
 
 def _command(pid: int) -> str:
-    """The first words of a process's command line, else its pid alone."""
+    """The first words of a process's command line, else its pid alone.
+
+    /proc is Linux-only; on Windows the open fails and this falls back to the pid.
+    """
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
             words = f.read().decode("utf-8", "replace").split("\0")

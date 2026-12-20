@@ -455,7 +455,7 @@ private:
     bool peer_defer{};
     std::vector<std::array<int32_t, 3>> peer_due{};
     int64_t peer_due_off{}, peer_due_lent_n{};
-    LiveTuning live;
+    LiveTuning live;   // engine-thread only, like the rounds: tune_boundary runs on the round and prompt-read paths, never concurrently
     void tune_boundary(bool decode, int running = 1);
     bool batch_spec{};
     /// the solo conversation's draft K/V waits in slot 0's store while a request in another slot holds the main one

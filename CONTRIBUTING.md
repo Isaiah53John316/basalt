@@ -12,7 +12,7 @@ Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below e
 - **One fast path.** No per-user tuning flags or alternative kernels selected at run time. A change that wins replaces the old path; a change that doesn't win isn't merged. A/B and diagnostic flags are off by default and are not documented as settings. User-facing settings are limited to model, context, multi-GPU and serving options.
 - **No shims and no dead code.** A removed or renamed flag, option, field or code path is simply gone: no alias, no fallback, no "was retired" message. The normal unknown-flag error covers it. Code nothing uses is deleted in its own commit.
 - **Defaults are measured.** A default, or an automatic pick that replaces one, changes only after a measured run on hardware where it is picked.
-- **No environment-variable knobs.** Everything the engine reads is a command-line flag or a config entry; diagnostics (profiling, timing, logs) are flags too, off by default.
+- **No environment-variable knobs.** Everything the engine reads is a command-line flag or a config entry; diagnostics (profiling, timing, logs) are flags too, off by default. The one exception is an experiment gate still being measured (`BASALT_EXP_*`, `BASALT_LOAD_CACHED`): it may ride an env var while it is A/B'd, mapped from `config.engine.exp` by the panel, and folds into `--exp` once it settles.
 - **Decode comes first.** A prefill gain never costs decode speed; every prefill change shows a decode number too.
 
 ## Code structure

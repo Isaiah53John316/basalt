@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
@@ -159,7 +160,16 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
             const size_t eq = kv.find('=');
             if (eq == std::string::npos || eq == 0) { basalt::log::error("basalt generate", "--exp needs NAME=VALUE"); { code = 2; return true; } }
             if (kv.substr(0, eq) == "dmtp_case") diag.exp_case = kv.substr(eq + 1);   // a path, not a number
-            else diag.exp[kv.substr(0, eq)] = std::atof(kv.c_str() + eq + 1);
+            else {
+                const char* vs = kv.c_str() + eq + 1;
+                char* se = nullptr;
+                const double v = std::strtod(vs, &se);
+                if (se == vs || !std::isfinite(v)) {
+                    basalt::log::error("basalt generate", "--exp %s needs a finite number", kv.substr(0, eq).c_str());
+                    { code = 2; return true; }
+                }
+                diag.exp[kv.substr(0, eq)] = v;
+            }
         }
         break;
     }

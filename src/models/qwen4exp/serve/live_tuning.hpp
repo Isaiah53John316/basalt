@@ -12,6 +12,12 @@
 #include <string_view>
 
 namespace basalt::models::qwen4exp::serve {
+// The live-tuning contract is mirrored, not shared: these defaults and ranges (aggression
+// 0..100 default 50, the 0.015 price step, knob ranges 5/2/3) also live in
+// serve/engine/process.py, tools/windows-control/{Basalt-Control,Start-Basalt}.ps1 and
+// tools/windows-control/README.md. They are deliberately duplicated; the two test suites
+// (tests/models/qwen4exp/live_tuning_test.cpp, serve/tests/test_live_limits.py) pin them
+// together. Change one side and change the rest.
 struct LiveSettings {
     int spec = 0, workers = 0;   // zero means auto (numeric zero is invalid)
     int aggression = 50;  // 0..100, old snapshots retain the original price

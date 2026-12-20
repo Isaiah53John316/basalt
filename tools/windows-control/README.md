@@ -50,7 +50,7 @@ With the matching Integration build and server, open Live tuning and enter a who
 
 At 50 the price multiplier is 1. Each point above 50 reduces it by 0.015. Each point below 50 increases it by the same amount. The per-slot confidence threshold uses this multiplier. When cost-aware drafting is enabled, the multi-slot scheduler also applies it to incremental row time and excludes candidates beyond each tuned slot's own window before allocating rows. Sampling and the target verification rule are unchanged. This control cannot widen the pack's learned draft block.
 
-Check the engine log for **draft-aggressiveness** after a request starts. With cost-aware drafting enabled, the **draft funnel** line counts available candidates, verified neural rows and accepted neural rows over 128 eligible multi-slot rounds at one price. It excludes prompt reads. The full-block counters show how often the widest observed proposal was available, fully checked and fully matched. Compare all-agent elapsed time, tokens per second and p95 response gaps on matched runs. See the [performance investigation](../../docs/qwen4-draft-roadmap.md).
+Check the engine log for **draft-aggressiveness** after a request starts. With cost-aware drafting enabled, the **draft funnel** line counts available candidates, verified neural rows and accepted neural rows over 128 eligible multi-slot rounds at one price. It excludes prompt reads. The full-block counters show how often the widest observed proposal was available, fully checked and fully matched. Compare all-agent elapsed time, tokens per second and p95 response gaps on matched runs. See the [performance investigation](../../qwen4-draft-roadmap.md).
 
 ## Operation
 
