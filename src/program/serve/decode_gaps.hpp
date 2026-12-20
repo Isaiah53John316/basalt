@@ -8,14 +8,16 @@
 //       lines per hour, then one "gap warnings capped for this hour" line; at the next hour one line with how many
 //       were dropped.  A `kv` gap is counted but never makes a line (making KV room is normal work).
 //   XGAP v=1 enabled=... bar_ms=... now_ms=... start_ms=... counts=... gap_max_ms=... decode_busy_s=...
-//       decode_tokens=... last=... slots=...
+//       decode_tokens=... last=... slots=... decode_tok_s=... gap_hist=...
 //       the state line, at most once a second and only when a window was judged since the last line (xgap_due,
 //       xgap_line) - its slots= and decode totals are a live gauge, so they refresh while decoding runs under the
-//       bar too
+//       bar too.  decode_tok_s is decode_tokens over the wall time since start_ms (aggregate useful tokens/s);
+//       gap_hist is each slot's log2-bucket gap histogram (slot:b0,...,b15;...), - when no slot had a gap
 #pragma once
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -108,6 +110,7 @@ public:
     static constexpr int kHourCap = 1000;      ///< gap warning lines per hour, then one "gap warnings capped for this hour"
     static constexpr int64_t kHourMs = 3600000;  ///< the hour kHourCap counts over, on the records' own emitted clock
     static constexpr int64_t kRateMs = 1000;   ///< the per-(slot, cause) line limit
+    static constexpr int kGapBins = 16;        ///< the per-slot log2 gap histogram's bins: 0 = <1 ms, k = [2^(k-1), 2^k) ms, 15 = >= 16384 ms
 
     GapWarnings() {
         for (int s = 0; s < kMaxSlots; ++s) {
@@ -132,6 +135,7 @@ public:
     bool on_window(const WindowRecord& r) {
         if (r.excluded || r.gap_ms < 0 || r.slot < 0 || r.slot >= kMaxSlots) return false;
         last_gap_[r.slot] = r.gap_ms;
+        ++gap_hist_[r.slot][gap_bin(r.gap_ms)];   // every judged gap, over the bar or not, feeds the slot's p95 histogram
         ++version_;   // every judged window moves the XGAP gauge, also the ones under the bar
         if (r.gap_ms <= bar_ms_) return false;
         const GapCause cause = pick_cause(r);
@@ -212,6 +216,22 @@ public:
             s += (shown++ ? "," : "") + std::to_string(b) + ":" + num1(last_gap_[b]);
         }
         if (!shown) s += "-";
+        // aggregate useful tokens/s: decode_tokens over the wall time since start, and each slot's gap histogram
+        const double wall_s = std::chrono::duration<double>(now - start).count();
+        std::snprintf(buf, sizeof buf, " decode_tok_s=%.3f", wall_s > 0 ? (double) decode_tokens / wall_s : 0.0);
+        s += buf;
+        s += " gap_hist=";
+        bool any_hist = false;
+        for (int b = 0; b < kMaxSlots; ++b) {
+            if (last_gap_[b] < 0) continue;
+            s += (any_hist ? ";" : "") + std::to_string(b) + ":";
+            for (int k = 0; k < kGapBins; ++k) {
+                if (k) s += ",";
+                s += std::to_string(gap_hist_[b][k]);
+            }
+            any_hist = true;
+        }
+        if (!any_hist) s += "-";
         return s + "\n";
     }
 
@@ -254,6 +274,12 @@ private:
 
     static int64_t steady_ms(GapClock::time_point t) {
         return std::chrono::duration_cast<std::chrono::milliseconds>(t.time_since_epoch()).count();
+    }
+    /// The log2 bucket of a gap in ms: 0 for < 1 ms, 1 + floor(log2 ms) otherwise, clamped to the last bin.
+    static int gap_bin(double ms) {
+        if (!(ms >= 0.0) || ms < 1.0) return 0;
+        const int b = 1 + (int) std::log2(ms);
+        return b >= kGapBins ? kGapBins - 1 : b;
     }
     static std::string num1(double v) {
         char b[32];
@@ -337,6 +363,7 @@ private:
     double gap_max_ms_ = 0;
     int64_t counts_[(int) GapCause::kCount] = {};
     double last_gap_[kMaxSlots];               ///< the slot's last gap, -1 when it had none
+    uint32_t gap_hist_[kMaxSlots][kGapBins] = {};   ///< the slot's log2 gap histogram, every judged gap
     RequestTally req_[kMaxSlots];              ///< the current request's tally per slot
     int64_t last_line_ms_[kMaxSlots][kCauses]; ///< when the pair last made a line
     int64_t suppressed_[kMaxSlots][kCauses];   ///< lines dropped for the pair since its last line

@@ -15,6 +15,9 @@ E2E_BUCKETS = (0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0)
 TPOT_BUCKETS = (0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0)
 # arrival to the first read of the prompt: most requests wait no time, a full server makes them wait minutes
 QUEUE_BUCKETS = (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0, 300.0, 600.0)
+# the per-slot decode-gap histogram's log2 buckets (decode_gaps.hpp kGapBins): le bounds in ms, bin 0 = <1 ms,
+# bin k = [2^(k-1), 2^k) ms, the last bin >= 16384 ms; the +Inf bucket of the rendered histogram holds that last bin
+GAP_MS_BOUNDS = (1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0, 8192.0, 16384.0)
 # why the KV pool answered a request: its prompt could not be backed ("admit", a 400), or a running request could
 # not grow while every running request waited for room ("grow", ended with an error, its conversation kept)
 KV_REFUSALS = ("admit", "grow")
@@ -52,6 +55,7 @@ class PromStats:
         self.e2e = Histogram(E2E_BUCKETS)
         self.tpot = Histogram(TPOT_BUCKETS)
         self.queue = Histogram(QUEUE_BUCKETS)
+        self.arrival_ft = Histogram(TTFT_BUCKETS)   # arrival to first token: the queue histogram's far end joined to it
         self.kv_refused = dict.fromkeys(KV_REFUSALS, 0)
         self.finished: dict[str, int] = {}
         self.drafts_offered = 0
@@ -60,10 +64,12 @@ class PromStats:
     def record(self, *, finish: str, ttft_s: float | None, duration_s: float | None,
                decode_ms: float | None, output_tokens: int,
                drafts_offered: int | None, drafts_accepted: int | None, queue_s: float | None = None,
-               kv_refused: str | None = None) -> None:
+               kv_refused: str | None = None, arrival_ft_s: float | None = None) -> None:
         reason = finish or "unknown"
         if queue_s is not None:                         # only a request the engine began to read
             self.queue.observe(max(0.0, queue_s))
+        if arrival_ft_s is not None:                    # arrival to first token, the join of queue and engine ends
+            self.arrival_ft.observe(max(0.0, arrival_ft_s))
         if kv_refused in self.kv_refused:
             self.kv_refused[kv_refused] += 1
         self.finished[reason] = self.finished.get(reason, 0) + 1
@@ -84,6 +90,7 @@ class PromStats:
             "e2e": self.e2e.snapshot(),
             "tpot": self.tpot.snapshot(),
             "queue": self.queue.snapshot(),
+            "arrival_ft": self.arrival_ft.snapshot(),
             "kv_refused": dict(self.kv_refused),
             "finished": dict(self.finished),
             "drafts_offered": self.drafts_offered,
@@ -305,6 +312,10 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
         b.add_histogram("basalt_time_per_output_token_seconds", "Histogram of time per output token in seconds.", ml, p["tpot"])
         b.add_histogram("basalt_request_queue_time_seconds", "Histogram of time from a request's arrival to the start "
                         "of its prompt read in seconds.", ml, p["queue"])
+        b.add_histogram("basalt_request_arrival_to_first_token_seconds", "Histogram of time from a request's arrival "
+                        "to its first token in seconds: the queue span joined to the engine's read and decode to the "
+                        "first token. Differencing its sum with basalt_request_queue_time_seconds' sum gives the "
+                        "engine-side share; it is not the prompt read time alone.", ml, p["arrival_ft"])
 
         # ---- Basalt-specific engine metrics ----
         cur_state = str(live.get("state") or "idle")
@@ -480,6 +491,23 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
             b.add("basalt_engine_decode_tokens_total", "counter",
                   "Tokens from the windows counted in basalt_engine_decode_busy_seconds_total.",
                   ml, int(gaps.get("decode_tokens") or 0))
+            dtok = gaps.get("decode_tok_s")
+            if dtok is not None:
+                b.add("basalt_engine_decode_tok_s", "gauge",
+                      "Aggregate useful decode tokens per second since the engine started: decode_tokens over the "
+                      "wall time since it started.", ml, float(dtok))
+            gh = gaps.get("gap_hist")
+            if isinstance(gh, dict):
+                for slot, bins in gh.items():
+                    bins = list(bins) + [0] * (len(GAP_MS_BOUNDS) + 1 - len(bins))
+                    cum, run = [], 0
+                    for i in range(len(GAP_MS_BOUNDS)):
+                        run += bins[i]
+                        cum.append(run)
+                    cum.append(run + bins[len(GAP_MS_BOUNDS)])   # the +Inf bucket holds the last (overflow) bin
+                    b.add_histogram("basalt_decode_gap_ms", "Histogram of decode gaps per slot in milliseconds "
+                                    "(log2 buckets); histogram_quantile over it gives the slot's p95.",
+                                    ml + [("slot", str(slot))], (GAP_MS_BOUNDS, cum, 0.0, cum[-1]))
 
         # ---- Per-model GPU memory breakdown and expert slots ----
         hw = m.get("hardware") or {}

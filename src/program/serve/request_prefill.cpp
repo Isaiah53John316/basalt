@@ -117,6 +117,7 @@ Flow Request::read_prompt() {
     const auto t_end = Clock::now();
     prompt_ms = std::chrono::duration<double, std::milli>(t_end - r0).count();
     read_ms = std::chrono::duration<double, std::milli>(t_end - read_t0).count();   // the net read: RESUME to here
+    runtime_.prefill_read_ms += read_ms;   // the XPREF aggregate's numerator: every request's net read, not only slow ones
     std::printf("REUSED %lld\n", (long long) resume);   // the prompt is read; the first window comes next
     std::fflush(stdout);
 

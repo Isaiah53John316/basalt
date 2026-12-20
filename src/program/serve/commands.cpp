@@ -156,10 +156,14 @@ void Runtime::stats_tick(bool force) {
         cards_sent_ = cards;
         out += "INFO cards=" + cards + "\n";
     }
+    const int64_t prefill_turns = prefill_mixed + prefill_image + prefill_text_between + prefill_text_beside +
+                                  prefill_text_whole + prefill_fold;
     out += "XPREF mixed=" + std::to_string(prefill_mixed) + " image=" + std::to_string(prefill_image) +
            " text_between=" + std::to_string(prefill_text_between) + " text_beside=" + std::to_string(prefill_text_beside) +
            " text_whole=" + std::to_string(prefill_text_whole) + " fold=" + std::to_string(prefill_fold) +
-           " next_decode_ms=" + (prefill_next_decode_ms >= 0 ? std::to_string(prefill_next_decode_ms) : "-") + "\n";
+           " next_decode_ms=" + (prefill_next_decode_ms >= 0 ? std::to_string(prefill_next_decode_ms) : "-") +
+           " read_ms_per_turn=" + (prefill_turns > 0 ? std::to_string(prefill_read_ms / (double) prefill_turns) : "-") +
+           "\n";
     if (out.empty()) return;
     std::fputs(out.c_str(), stdout);
     std::fflush(stdout);

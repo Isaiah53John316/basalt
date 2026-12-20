@@ -177,6 +177,7 @@ public:
     int64_t prefill_text_whole = 0;   ///< an ungridded text chunk read whole (gs.grid == 0)
     int64_t prefill_fold = 0;         ///< a folded window read (read_windows)
     double prefill_next_decode_ms = -1;   ///< the last turn-end to next-batch-window gap, stamped at the window's entry
+    double prefill_read_ms = 0;       ///< cumulative net prompt-read ms over every request, the XPREF aggregate's numerator
     size_t park_warm_credit(int64_t positions, int slot);
     void prefault_during_idle();
     // Signal the worker to stop before prompt reads and parks, without waiting for it.

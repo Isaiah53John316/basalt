@@ -9,11 +9,13 @@
         (layer, expert) pairs, its home the slowest tier serving over a quarter of its lookups; kind "weights" (a
         dense model): a slice of the layers' weight bytes, its home where most of them live, all counts 0
     XGAP v=1 enabled=... bar_ms=... now_ms=... start_ms=... counts=... gap_max_ms=... decode_busy_s=...
-        decode_tokens=... last=... slots=...
+        decode_tokens=... last=... slots=... decode_tok_s=... gap_hist=...
         the decode-gap warnings (src/program/serve/decode_gaps.hpp): the over-bar gap counts by cause, the latest
         gaps and the last gap of every slot, at most once a second.
         decode_busy_s and decode_tokens cover the decode windows only (not prompt reads, not a solo request's
-        first window): both count the very same windows.
+        first window): both count the very same windows. decode_tok_s is decode_tokens over the wall time since
+        start_ms (aggregate useful tokens/s). gap_hist is each slot's log2-bucket gap histogram
+        (slot:b0,...,b15;...), - when no slot had a gap; the bins are 0 = <1 ms, k = [2^(k-1), 2^k) ms.
 """
 from __future__ import annotations
 
@@ -97,11 +99,20 @@ def parse_xgap(line: str) -> dict | None:
             {"slot": int(p[0]), "t_ms": int(p[1]), "gap_ms": float(p[2]), "cause": p[3], "site": p[4]}
             for p in (e.split(":", 4) for e in w["last"].split(";"))]
         slots = {} if w["slots"] == "-" else {p[0]: float(p[1]) for p in (e.split(":") for e in w["slots"].split(","))}
-        return {"v": int(w["v"]), "enabled": w["enabled"] == "1", "bar_ms": float(w["bar_ms"]),
-                "now_ms": int(w["now_ms"]), "start_ms": int(w["start_ms"]),
-                "counts": cp, "gap_max_ms": float(w["gap_max_ms"]),
-                "decode_busy_s": float(w["decode_busy_s"]), "decode_tokens": int(w["decode_tokens"]),
-                "last": last, "slots": slots}
+        out = {"v": int(w["v"]), "enabled": w["enabled"] == "1", "bar_ms": float(w["bar_ms"]),
+               "now_ms": int(w["now_ms"]), "start_ms": int(w["start_ms"]),
+               "counts": cp, "gap_max_ms": float(w["gap_max_ms"]),
+               "decode_busy_s": float(w["decode_busy_s"]), "decode_tokens": int(w["decode_tokens"]),
+               "last": last, "slots": slots}
+        if "decode_tok_s" in w:                       # a newer engine's aggregate rate: additive, absent otherwise
+            out["decode_tok_s"] = float(w["decode_tok_s"])
+        if w.get("gap_hist") and w["gap_hist"] != "-":   # each slot's log2 gap histogram, absent when no slot had a gap
+            gh = {}
+            for e in w["gap_hist"].split(";"):
+                slot, _, bins = e.partition(":")
+                gh[int(slot)] = [int(x) for x in bins.split(",")]
+            out["gap_hist"] = gh
+        return out
     except (IndexError, KeyError, ValueError):
         return None
 
@@ -286,12 +297,17 @@ class ConsoleLines:
         def epoch(t_ms: int) -> float:
             return r - (h["now_ms"] - t_ms) / 1000
 
-        return {"v": h["v"], "enabled": h["enabled"], "bar_ms": h["bar_ms"], "counts": dict(h["counts"]),
-                "gap_max_ms": h["gap_max_ms"],
-                "last": [{"slot": g["slot"], "card": None, "t": round(epoch(g["t_ms"]), 3), "gap_ms": g["gap_ms"],
-                          "cause": g["cause"], "site": g["site"]} for g in h["last"]],
-                "slots": dict(h["slots"]), "decode_busy_s": h["decode_busy_s"], "decode_tokens": h["decode_tokens"],
-                "engine_start": epoch(h["start_ms"])}
+        out = {"v": h["v"], "enabled": h["enabled"], "bar_ms": h["bar_ms"], "counts": dict(h["counts"]),
+               "gap_max_ms": h["gap_max_ms"],
+               "last": [{"slot": g["slot"], "card": None, "t": round(epoch(g["t_ms"]), 3), "gap_ms": g["gap_ms"],
+                         "cause": g["cause"], "site": g["site"]} for g in h["last"]],
+               "slots": dict(h["slots"]), "decode_busy_s": h["decode_busy_s"], "decode_tokens": h["decode_tokens"],
+               "engine_start": epoch(h["start_ms"])}
+        if h.get("decode_tok_s") is not None:
+            out["decode_tok_s"] = h["decode_tok_s"]
+        if h.get("gap_hist"):
+            out["gap_hist"] = h["gap_hist"]
+        return out
 
 
 def norm_bus(bus) -> str:
