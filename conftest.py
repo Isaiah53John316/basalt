@@ -25,7 +25,8 @@ WORKER_DUMP_SECONDS = int(os.environ.get("BASALT_TEST_WORKER_DUMP", "600"))
 # server.main() in-process install its SIGTERM handler; processes forked later by an unrelated test inherit it. A
 # multiprocessing.Pool's terminate() then signals workers that ignore it and joins them for ever (the converter tests
 # fork pools), and the controller never learns, since the orphaned workers still hold the pipes.
-_RESTORED = tuple(s for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGPIPE) if hasattr(signal, s.name))
+_RESTORED = tuple(s for s in (signal.SIGTERM, signal.SIGINT, getattr(signal, 'SIGHUP', None),
+                              getattr(signal, 'SIGPIPE', None)) if s is not None)
 
 
 @pytest.fixture(autouse=True)
