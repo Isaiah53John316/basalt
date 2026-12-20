@@ -46,6 +46,14 @@ struct DraftCuts {
     int64_t budget = 0, confidence = 0, context = 0, outlimit = 0, fairness = 0, window = 0, grammar = 0, graphclass = 0;
 };
 
+// The --exp extra_row_hot rule's marginal since the last report: the rounds the extra row was given, the ms it cost (the
+// group's mean ms a row) and the drafts it kept, so a win is read as ms per accepted token, not as width.
+struct ExtraRow {
+    int64_t rounds = 0;
+    double ms = 0;
+    int64_t accepted = 0;
+};
+
 // Do not spend the round's shared verification rows on drafts a live cap or context will discard.
 inline int feasible_drafts(int proposed, int most, int limit, int64_t room) {
     return (int) std::max<int64_t>(0, std::min<int64_t>({proposed, most - 1, limit > 0 ? limit - 1 : most - 1,
@@ -140,6 +148,15 @@ inline std::vector<int> batch_confident_shares(const std::vector<std::vector<dou
         if (cuts) cuts->fairness += 1;
     }
     return rows;
+}
+
+/// The slot whose first draft is likeliest kept and at or above `bar`, or -1 when none reaches it. `chance[i]` is the
+/// chance slot i's first draft is kept (the drafter's stated chance for draft 0, calibrated by the policy).
+inline int hottest_confident_slot(const std::vector<double>& chance, double bar) {
+    int best = -1;
+    for (size_t i = 0; i < chance.size(); ++i)
+        if (chance[i] >= bar && (best < 0 || chance[i] > chance[(size_t) best])) best = (int) i;
+    return best;
 }
 
 /// The rows of a batch round for drafters that set their own windows' length (no chances to weigh): from the rows each window would take

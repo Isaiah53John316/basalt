@@ -250,11 +250,32 @@ bool Runtime::batch_round() {
         }
         return draft_cost_bin(active, history);
     };
+    // The --exp extra_row_hot rule's slot this round (a local index, -1 when it did not fire) and the rows it had before
+    // the extra row, so the round's marginal accounting can price the row it added.
+    int hot_local = -1, hot_T0 = 0;
     const auto plan_windows = [&](const std::vector<int>& slots_in, int total_act, int cap, std::vector<SlotWin>& wins,
                                   std::vector<int>& rows, int& spec_cap, int& per_slot_cap, bool& confident, int share_slots) {
         constexpr int kShortSpecCap = 16;
         constexpr int kLongSpecCap = 96;
         const int n_local = (int) slots_in.size();
+        // --exp extra_row_hot: a busy round's slot whose first draft is likeliest kept and at or above the round's
+        // confidence bar takes one verification row more, when the round's shares leave a row unspent; the row is extra,
+        // never taken from another slot. hot_local/hot_T0 mark it for the round's marginal accounting.
+        const auto extra_hot_row = [&](std::vector<int>& share, double bar) {
+            if (basalt::core::exp_flag("extra_row_hot", 0) == 0 || total_act < 2) return;
+            int sum = 0;
+            for (int r : share) sum += r;
+            if (sum >= cap) return;   // no row slack: skip, never steal
+            std::vector<double> chance((size_t) n_local);
+            for (int i = 0; i < n_local; ++i)
+                chance[(size_t) i] = bpolicy->chance_rate(bs[(size_t) slots_in[(size_t) i]].dprob[0]);
+            const int hot = hottest_confident_slot(chance, bar);
+            if (hot < 0) return;
+            hot_local = hot;
+            hot_T0 = share[(size_t) hot];
+            share[(size_t) hot] += 1;
+            ++extra_counts_.rounds;
+        };
         const int slot_cap_by_n = total_act >= 24 ? 2 : total_act >= 6 ? 3 : total_act >= 2 ? 5 : cap;
         spec_cap = cap;
         per_slot_cap = std::min(cap, slot_cap_by_n);
@@ -288,9 +309,10 @@ bool Runtime::batch_round() {
                 double all = 1.0;
                 for (int k = 0; k < feasible; ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
             }
-            const std::vector<int> share = draft_costs_[cost_bin(slots_in, total_act)].shares(
+            std::vector<int> share = draft_costs_[cost_bin(slots_in, total_act)].shares(
                 joint, most, cap, price, slot_session(slots_in.front()).full_draft_windows(total_act),
                 cut_count_on_ ? &cut_counts_ : nullptr);
+            extra_hot_row(share, kConfident);
             per_slot_cap = most;
             for (int i = 0; i < n_local; ++i) {
                 wins[(size_t) i].confident = true;
@@ -303,8 +325,9 @@ bool Runtime::batch_round() {
                 slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], per_slot_cap);
                 rows[(size_t) i] = wins[(size_t) i].T;
             }
-            const std::vector<int> share =
+            std::vector<int> share =
                 batch_fair_shares(rows, std::max(n_local, cap * n_local / std::max(1, total_act)), cut_count_on_ ? &cut_counts_ : nullptr);
+            extra_hot_row(share, kConfident);
             for (int i = 0; i < n_local; ++i)
                 if (share[(size_t) i] < rows[(size_t) i]) {
                     slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], share[(size_t) i]);
@@ -320,7 +343,8 @@ bool Runtime::batch_round() {
                 slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], per_slot_cap);
                 rows[(size_t) i] = wins[(size_t) i].T;
             }
-            const std::vector<int> share = batch_fair_shares(rows, row_cap, cut_count_on_ ? &cut_counts_ : nullptr);
+            std::vector<int> share = batch_fair_shares(rows, row_cap, cut_count_on_ ? &cut_counts_ : nullptr);
+            extra_hot_row(share, kConfident);
             for (int i = 0; i < n_local; ++i)
                 if (share[(size_t) i] < rows[(size_t) i]) {
                     slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], share[(size_t) i]);
@@ -336,9 +360,12 @@ bool Runtime::batch_round() {
                 const int max_k = std::min(sl.n_dr, std::max(0, per_slot_cap - 1));
                 for (int k = 0; k < max_k; ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
             }
-            const std::vector<int> share =
+            std::vector<int> share =
                 confident ? batch_confident_shares(joint, (int) bs.size(), cap, total_act, cut_count_on_ ? &cut_counts_ : nullptr)
                           : batch_shares(joint, cap);
+            const size_t busy = std::max<size_t>((size_t) n_local, (size_t) total_act);
+            const double bar = std::max(0.05, kConfident * (double) busy / (double) std::max(busy, bs.size()));
+            extra_hot_row(share, bar);
             for (int i = 0; i < n_local; ++i) {
                 wins[(size_t) i].confident = confident;
                 slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], std::min(share[(size_t) i], per_slot_cap));
@@ -782,6 +809,10 @@ bool Runtime::batch_round() {
             kept.push_back(wins[i].kept);
             if (!wins[i].reading) round_tokens += wins[i].kept;
             if (wins[i].fin != nullptr) ++round_fin;
+            if (i == (size_t) hot_local) {   // the extra row's marginal: the group's mean ms a row, and the draft it kept
+                extra_counts_.ms += win_ms / std::max(1, group_rows);
+                if (wins[i].a >= hot_T0) ++extra_counts_.accepted;
+            }
         }
         // full draft windows: a slot that drafts asks for the drafts the next round's window can take, its share at the
         // slots that did not finish (a ceiling: admissions and the round's split can leave it less)
@@ -845,8 +876,12 @@ bool Runtime::batch_round() {
                           c.width, c.available_full, c.tested_full, c.accepted_full,
                           (long long) k.budget, (long long) k.confidence, (long long) k.context, (long long) k.outlimit,
                           (long long) k.fairness, (long long) k.window, (long long) k.grammar, (long long) k.graphclass);
+        if (basalt::core::exp_flag("extra_row_hot", 0) != 0)
+            basalt::log::info("basalt batch", "extra row: extra_rows=%lld extra_ms=%.3f extra_accepted=%lld",
+                              (long long) extra_counts_.rounds, extra_counts_.ms, (long long) extra_counts_.accepted);
         dc_counts_ = {};
         cut_counts_ = {};
+        extra_counts_ = {};
     }
     if (bandits) spolicy.observe(round_tokens, round_ms);
     if (dcost_on && n_act > 1 && round_draft_ms > 0.0) dcost.observe_draft(round_draft_ms);
