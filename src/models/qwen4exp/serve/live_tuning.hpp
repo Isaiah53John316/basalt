@@ -200,11 +200,17 @@ struct PromptBudget {
         static const int floor = std::clamp((int) basalt::core::exp_flag("prompt_floor_rows", 1024), 1, 8192);
         return floor;
     }
+    // Trial gate: let the floor bind below 1024. observe() learns from samples down to
+    // the floor and window() may divide by a single quarter, instead of the fixed 2..4.
+    static bool floor_bind() {
+        static const bool on = basalt::core::exp_flag("floor_bind", 0) != 0;
+        return on;
+    }
     int rows = 12288;
     bool cold = true;
     int window(int decoders) const {
         // Aim for 1 s, 750 ms or 500 ms between turns as contention rises.
-        const int quarters = decoders >= 4 ? 2 : decoders >= 2 ? 3 : 4;
+        const int quarters = decoders >= 4 ? (floor_bind() ? 1 : 2) : decoders >= 2 ? 3 : 4;
         return std::clamp((cold ? 4096 : rows) * quarters / 1024 * 256, floor_rows(), 8192);
     }
     int fast = 0;
@@ -218,7 +224,7 @@ struct PromptBudget {
         const double predicted = ms * rows / count;
         if (predicted > 1500) {
             // Under contention, target roughly one second between decode opportunities.
-            const int target = (int) std::clamp(1000.0 * count / ms, 2048.0, 12288.0);
+            const int target = (int) std::clamp(1000.0 * count / ms, floor_bind() ? (double) floor_rows() : 2048.0, 12288.0);
             const int step = automatic ? 256 : 2048;
             rows = target / step * step;
             fast = 0;
