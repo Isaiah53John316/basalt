@@ -212,8 +212,8 @@ conversation-cache-dir.flag = {value = "DIR", type = "string"}
 conversation-cache-dir.help = "--serve: the disk tier's folder (required with a budget unless the\nserver starts the engine, which uses the model cache folder)"
 conversation-cache-dir.doc = {type = "directory", default = "model cache folder", text = "Another folder for the disk tier."}
 conversation-vram.flag = {models = ["qwen4exp"]}
-conversation-vram.help = "--serve (opt-in, Flash-Next on one card): conversations the session switches\naway from stay in VRAM, within --max-context together with the live one, oldest\nout first"
-conversation-vram.doc = {type = "switch", default = "off", text = "Flash-Next on one card only. Parked conversations stay in VRAM, within `max-context` together with the live one. [running](../running.md#conversations-in-vram-conversation-vram)"}
+conversation-vram.help = "--serve (opt-in, Qwen4-Exp on one card, one slot): conversations the session switches\naway from stay in VRAM, within --max-context together with the live one, oldest\nout first"
+conversation-vram.doc = {type = "switch", default = "off", text = "Qwen4-Exp, one GPU and one slot. Parked conversations stay in VRAM, within `max-context` together with the live one. [running](../running.md#conversations-in-vram-conversation-vram)"}
 vram-elastic.flag = {models = ["qwen4exp"]}
 vram-elastic.help = "--serve (opt-in): the expert cache in segments (--vram-segment-mib,\ndefault 512), so the command `VRAM <reserve_mib>` (the server's POST /v1/vram) can\ngive VRAM back to other programs between requests and take it back later"
 vram-elastic.doc = {type = "switch", default = "off", text = "Flash-Next only. Hold the expert cache in segments so `POST /v1/vram` can lend VRAM between requests ([queued while a request runs](../running.md#lending-vram-post-v1vram))."}

@@ -1,4 +1,6 @@
 #include <algorithm>
+#include "basalt/models/qwen4exp/options.hpp"
+#include "../../src/models/qwen4exp/serve/vram_pool.hpp"
 #include "basalt/core/conversation_store.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
@@ -359,6 +361,12 @@ void full_session(int fmt, int mode, int experts) {
     {   // --conversation-vram: a device image of A, restored over B, leaves what a RAM image of A leaves
         DeviceConversation dev, none;
         check(conversation_device_save(dev,view,ss,g,&draft.state,err),"save a device image of A");
+        check(!dev.checkpoints.empty() && dev.checkpoints.front().ids==checkpoints.front().ids,
+              "device park retains the checkpoint chain");
+        ++dev.sizes.front();
+        check(conversation_device_restore(dev,ss,g,&draft.state,err)==ConversationRestore::invalid,
+              "a changed device region is refused before copying");
+        --dev.sizes.front();
         check(dev.bytes()==conversation_device_bytes(ss,g,&draft.state,(int64_t)ids.size()) &&
               conversation_device_bytes(ss,g,&draft.state,3)<dev.bytes(),"device image size as estimated");
         fill(177);
@@ -374,6 +382,36 @@ void full_session(int fmt, int mode, int experts) {
         check(ss.ple_prev[0]==64 && ss.ple_prev[1]==65,"PLE token window reconstructed from a device image");
         check(conversation_device_restore(dev,ss,g,nullptr,err)==ConversationRestore::invalid,
               "a device image with a draft is refused where none is expected");
+        basalt::models::qwen4exp::serve::VramConversationPool pool(30);
+        size_t evictions = 0;
+        for (int i=1; i<=3; ++i) {
+            DeviceConversation entry;
+            entry.mem_bytes=10;
+            entry.live.ids={1,i==1 ? 2 : 3};
+            entry.live.imgs={{0,(uint64_t)i}};
+            entry.checkpoints.emplace_back().ids={1};
+            entry.checkpoints.back().imgs=entry.live.imgs;
+            check(pool.put(std::move(entry),0,evictions),"park equal-length chains");
+        }
+        const auto hit=pool.best({1,3,4},{{0,2}},true);
+        check(hit.live && hit.entry && hit.tokens==2,"select by token and image");
+        const auto chain=hit.entry->live;
+        check(pool.resolve(chain,true,2)==hit.entry && !pool.resolve(chain,false,2),"exact chain and control");
+        check(pool.resolve(chain,true,1)==hit.entry && !pool.resolve(chain,true,3),"checkpoint identity");
+        check(!pool.evict_for(0) && pool.size()==3,"no eviction without pressure");
+        check(pool.evict_for(11)==20 && !pool.resolve(chain,true,2),"evicted match cannot select same-length peer");
+        DeviceConversation short_live;
+        short_live.mem_bytes=10;
+        short_live.live.ids={1};
+        short_live.live.imgs={{0,3}};
+        check(pool.put(std::move(short_live),0,evictions),"park shorter live chain");
+        DeviceConversation longer;
+        longer.mem_bytes=10;
+        longer.live.ids={1,5};
+        longer.live.imgs={{0,3}};
+        longer.checkpoints.push_back(pool.entries().back().live);
+        check(pool.put(std::move(longer),0,evictions) && pool.best({1,9},{{0,3}},true).live,
+              "prefer the exact live state over an equally deep newer checkpoint");
         DeviceConversation moved=std::move(dev);
         check(dev.bytes()==0 && moved.bytes()>0,"a device image moves its allocation");
     }
@@ -537,6 +575,10 @@ void elastic_backing() {
 }
 
 int main() {
+    basalt::models::qwen4exp::Options options;
+    options.conversation_vram = true;
+    check(static_cast<const basalt::program::CommonOptions&>(options).conversation_vram,
+          "the model and shared request path see the same conversation pool switch");
     int devices=0;
     if (cudaGetDeviceCount(&devices)!=cudaSuccess || !devices) return 77;
     elastic_backing();

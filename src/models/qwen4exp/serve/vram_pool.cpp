@@ -9,18 +9,24 @@
 
 namespace basalt::models::qwen4exp::serve {
 
-size_t VramConversationPool::bytes_for(int64_t tokens) const {
-    // The session is passed through the caller (Engine::vram_pool_bytes_for); here the size comes from the parked
-    // images themselves when present, else 0 (Engine computes it from its own SessionState).
-    return 0;
+const basalt::core::DeviceConversation* VramConversationPool::resolve(
+    const basalt::core::ConversationCheckpoint& chain, bool cvec, int64_t tokens) const {
+    if (tokens <= 0) return nullptr;
+    for (auto it = entries_.rbegin(); it != entries_.rend(); ++it) {
+        if (it->cvec != cvec || it->live.ids != chain.ids || it->live.imgs != chain.imgs) continue;
+        if ((int64_t) chain.ids.size() == tokens) return &*it;
+        for (const auto& c : it->checkpoints)
+            if (basalt::core::conversation_prefix(c, chain.ids, chain.imgs) == tokens) return &*it;
+    }
+    return nullptr;
 }
 
 bool VramConversationPool::put(basalt::core::DeviceConversation&& image, size_t held, size_t& evictions) {
     evictions = 0;
     const size_t need = image.bytes();
-    if (!need || need > budget_ || need + held > budget_) return false;
+    if (!need || held > budget_ || need > budget_ - held) return false;
     // oldest first: entries_ is newest-last, so evictions run from the front
-    while (!entries_.empty() && bytes_ + need + held > budget_) {
+    while (!entries_.empty() && bytes_ > budget_ - held - need) {
         bytes_ -= entries_.front().bytes();
         entries_.erase(entries_.begin());
         ++evictions;
@@ -38,29 +44,13 @@ VramConversationPool::Match VramConversationPool::best(const std::vector<int32_t
         const basalt::core::DeviceConversation& e = entries_[i];
         if (e.cvec != cvec) continue;
         const int64_t n = basalt::core::conversation_prefix(e.live, prompt, images);
-        if (n > best.tokens) best = {&e, n, true};
+        if (n > best.tokens || (n > 0 && n == best.tokens && !best.live)) best = {&e, n, true};
         for (const auto& c : e.checkpoints) {
             const int64_t m = basalt::core::conversation_prefix(c, prompt, images);
             if (m > best.tokens) best = {&e, m, false};
         }
     }
     return best;
-}
-
-size_t VramConversationPool::drop_superseded(const std::vector<int32_t>& live_ids,
-                                             const std::vector<basalt::core::ConversationImageKey>& live_images) {
-    size_t dropped = 0;
-    for (size_t i = entries_.size(); i-- > 0;) {
-        const auto& e = entries_[i];
-        // an entry whose live chain the current conversation has left behind is stale: drop it
-        const int64_t covered = basalt::core::conversation_prefix(e.live, live_ids, live_images);
-        if (covered < (int64_t) e.live.ids.size()) {
-            bytes_ -= e.bytes();
-            entries_.erase(entries_.begin() + (int) i);
-            ++dropped;
-        }
-    }
-    return dropped;
 }
 
 size_t VramConversationPool::evict_for(size_t need) {

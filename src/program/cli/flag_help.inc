@@ -112,7 +112,7 @@
 "                       it), image (always a whole image held in RAM until the writer has it)\n"
 "  --conversation-cache-dir DIR  --serve: the disk tier's folder (required with a budget unless the\n"
 "                       server starts the engine, which uses the model cache folder)\n"
-"  --conversation-vram  --serve (opt-in, Flash-Next on one card): conversations the session switches\n"
+"  --conversation-vram  --serve (opt-in, Qwen4-Exp on one card, one slot): conversations the session switches\n"
 "                       away from stay in VRAM, within --max-context together with the live one, oldest\n"
 "                       out first\n"
 "  --vram-elastic       --serve (opt-in): the expert cache in segments (--vram-segment-mib,\n"

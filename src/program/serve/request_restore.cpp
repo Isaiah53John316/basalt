@@ -186,36 +186,6 @@ Flow Request::restore() {
     // every source checks its own control-vector state: a parked conversation may hold the wanted one when the live
     // conversation does not
     if (runtime_.o.prompt_cache > 0) respell_prompt();
-    // --conversation-vram: a conversation parked in VRAM may be deeper than the live one and than the tiers
-    if (runtime_.o.conversation_vram) {
-        const auto pool_match = runtime_.slot_session(0).vram_pool_best(ids32, runtime_.req_imgs, want_cvec);
-        int64_t own_resume = 0;
-        if (runtime_.live_ok && starts_with(runtime_.live, runtime_.live_imgs))
-            own_resume = std::max<int64_t>(own_resume, (int64_t) runtime_.live.size());
-        for (const ConvCheckpoint& c : runtime_.checks)
-            if (starts_with(c.ids, c.imgs)) own_resume = std::max<int64_t>(own_resume, (int64_t) c.ids.size());
-        own_resume = std::max<int64_t>(own_resume, runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec).tokens);
-        if (pool_match.found && pool_match.tokens > own_resume) {
-            ConvCheckpoint live;
-            std::vector<ConvCheckpoint> checks;
-            std::string pool_err;
-            if (runtime_.slot_session(0).vram_pool_restore(pool_match, live, checks, pool_err)) {
-                for (const ConvCheckpoint& c : runtime_.checks)   // the session's own checkpoints leading into the request stay
-                    if ((int64_t) c.ids.size() <= pool_match.tokens && starts_with(c.ids, c.imgs))
-                        checks.push_back(c);
-                runtime_.live = pool_match.live.ids;
-                runtime_.live_imgs = pool_match.live.imgs;
-                runtime_.checks = std::move(checks);
-                runtime_.cvec_cached = pool_match.cvec;
-                runtime_.live_ok = true;
-                basalt::log::info("basalt serve", "conversation VRAM pool: restored %lld tokens in place",
-                                  (long long) pool_match.tokens);
-            } else {
-                basalt::log::info("basalt serve", "conversation VRAM pool: restoring %lld tokens failed (%s)",
-                                  (long long) pool_match.tokens, pool_err.c_str());
-            }
-        }
-    }
     if (runtime_.o.prompt_cache > 0 && want_cvec == runtime_.cvec_cached) {
         if (runtime_.live_ok && starts_with(runtime_.live, runtime_.live_imgs)) { resume = (int64_t) runtime_.live.size(); from_live = true; }
         for (const ConvCheckpoint& c : runtime_.checks)
@@ -417,15 +387,41 @@ Flow Request::restore() {
     // Preserve the outgoing branch before any checkpoint rewind, reset,
     // or incoming restore overwrites the positional state it requires.
     if (const Flow flow = make_room(); flow != Flow::proceed) return flow;
+    // Pick only after admission and the other tiers. Do not overwrite the outgoing state before parking it.
+    basalt::model::ModelSession::VramPoolMatch pool_match;
+    if (runtime_.o.conversation_vram && !incoming && slot_source < 0 && runtime_.o.prompt_cache > 0)
+        pool_match = runtime_.slot_session(0).vram_pool_best(ids32, runtime_.req_imgs, want_cvec);
+    const bool from_pool = pool_match.found && pool_match.cvec == want_cvec && pool_match.tokens > resume;
     const bool untiered = runtime_.bs.size() == 1 && !runtime_.conversations->enabled() && !runtime_.disk.enabled();
     const bool skip_untiered = untiered && incoming && runtime_.live_ok && incoming->cvec == runtime_.cvec_cached &&
         basalt::core::untiered_shares_turn(runtime_.checks, incoming->checkpoints, ids32, runtime_.req_imgs, in_tokens);
-    if (!skip_untiered && (!from_live || incoming || slot_source >= 0) &&
-        !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume)) {
+    if (!skip_untiered && (from_pool || !from_live || incoming || slot_source >= 0) &&
+        !runtime_.park_current(incoming ? incoming->bytes() : 0, from_pool || incoming || slot_source >= 0 ? 0 : resume)) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
     }
     mark_first_phase(FirstTokenTiming::Park);
+    if (from_pool) {
+        ConvCheckpoint live;
+        std::vector<ConvCheckpoint> checks;
+        std::string pool_err;
+        if (runtime_.slot_session(0).vram_pool_restore(pool_match, live, checks, pool_err)) {
+            runtime_.live = std::move(live.ids);
+            runtime_.live_imgs = std::move(live.imgs);
+            runtime_.checks = std::move(checks);
+            runtime_.cvec_cached = pool_match.cvec;
+            resume = pool_match.tokens;
+            from_live = resume == (int64_t) runtime_.live.size() && starts_with(runtime_.live, runtime_.live_imgs);
+            basalt::log::info("basalt serve", "conversation VRAM pool: restored %lld tokens in place", (long long) resume);
+        } else {
+            // Parking may have evicted the selected chain. A partial transfer also requires a full reset.
+            runtime_.live_ok = false;
+            runtime_.checks.clear();
+            resume = 0;
+            from_live = false;
+            basalt::log::info("basalt serve", "conversation VRAM pool: restore missed (%s)", pool_err.c_str());
+        }
+    }
     if (slot_source >= 0) {
         const auto t0 = Clock::now();
         bool held = true;

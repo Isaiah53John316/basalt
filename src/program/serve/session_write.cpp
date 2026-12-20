@@ -229,17 +229,21 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     if (!live_ok || live.empty()) return true;
     if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;
     if (basalt::core::conversation_keeps_latest_turn(checks, kept)) return true;
-    // --conversation-vram: before any RAM or disk tier, the pool takes the conversation whole (device to device)
-    if (o.conversation_vram) {
+    // Reuse a covering RAM entry first. Otherwise try a device-to-device park.
+    if (o.conversation_vram && !(conversations->enabled() && conversations->covers_park(live, live_imgs, checks, cvec_cached))) {
         std::string pool_err;
         const basalt::core::ConversationView view{live, live_imgs, checks, cvec_cached};
         if (session().vram_pool_park(view, session().running_bytes(), pool_err)) {
             basalt::log::info("basalt serve", "conversation cache: parked in VRAM (%zu tokens, %.0f MiB)",
                               live.size(), session().running_bytes() / (1024.0 * 1024.0));
-            live.clear();
-            checks.clear();
-            live_ok = false;
-            cvec_cached = false;
+            // A rewind within this chain still needs its running checkpoint below the outgoing tip.
+            if (kept <= 0) {
+                live.clear();
+                live_imgs.clear();
+                checks.clear();
+                live_ok = false;
+                cvec_cached = false;
+            }
             return true;
         }
         basalt::log::info("basalt serve", "conversation cache: not parked in VRAM (%s); the tiers take it",

@@ -14,8 +14,7 @@
 namespace basalt::models::qwen4exp::serve {
 
 /// The parked conversations in VRAM, newest last (put order): `best` reads longest prefixes (checkpoints included, ties
-/// prefer the newest), `make_room` and `evict_for` drop the oldest until the bytes fit, `drop_superseded` removes
-/// entries the live conversation has left behind.  Without --conversation-vram nothing is ever parked.
+/// prefer live then newest). Eviction removes the oldest entries first.  Without --conversation-vram nothing is ever parked.
 class VramConversationPool {
 public:
     struct Match {
@@ -26,8 +25,9 @@ public:
 
     explicit VramConversationPool(size_t budget_bytes) : budget_(budget_bytes) {}
 
-    /// The VRAM a conversation of `tokens` cells takes in this session's layout (0: the session is invalid).
-    size_t bytes_for(int64_t tokens) const;
+    /// Resolve the selected chain again before copying. A length alone cannot identify a conversation.
+    const basalt::core::DeviceConversation* resolve(const basalt::core::ConversationCheckpoint& chain,
+                                                     bool cvec, int64_t tokens) const;
 
     /// Park `image`, dropping the oldest entries until its bytes fit beside `held` (the live conversation's own VRAM);
     /// false when even an empty pool cannot hold it, or its layout is wrong.  `evictions` returns how many left.
@@ -37,11 +37,6 @@ public:
     /// is the conversation's live state.  `tokens` 0 when nothing qualifies.
     Match best(const std::vector<int32_t>& prompt, const std::vector<basalt::core::ConversationImageKey>& images,
                bool cvec) const;
-
-    /// Drop the entries whose live chain the conversation of these tokens and images has superseded (stale, not
-    /// merely short).  Returns how many were dropped.
-    size_t drop_superseded(const std::vector<int32_t>& live_ids,
-                           const std::vector<basalt::core::ConversationImageKey>& live_images);
 
     /// Evict the oldest conversations until at least `need` bytes are free; returns what was freed.
     size_t evict_for(size_t need);

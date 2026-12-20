@@ -279,13 +279,13 @@ them already. A step that still finds no room is refused.
 
 ## Conversations in VRAM: `--conversation-vram`
 
-Off by default. Qwen3.8-Flash-Next on one card, with elastic KV and without `--parallel`. A conversation the session switches away from
-stays in VRAM, beside the live one, until their tokens together would pass `--max-context` (each pooled one also counts its running state);
-then the oldest leaves first. A prompt that continues a pooled conversation goes on from where it ended, without reading it again, and
-needs no free RAM. The pool takes its VRAM from the expert cache, never below the slots a prompt chunk needs, and gives way when the
-live conversation grows past the budget; when even the pool cannot make room, the request is refused as usual. Each pooled conversation
-keeps its deepest checkpoint in RAM (the system prompt's stays with the session). `SLEEP` drops the pool. The log lines start with
-`conversation VRAM pool:`.
+This experimental option is off by default. It targets Qwen4-Exp models on one GPU with one slot, prompt caching and elastic KV.
+With multiple slots or a layer split, the engine logs why it disabled the pool. A six-slot workload gets no benefit from it.
+
+When switching conversations, the server can park a device image in VRAM. Checkpoints and token and image metadata still use RAM.
+The pool evicts old images first to make room for the active conversation. If a covering RAM entry exists, the server reuses it.
+If parking fails, the regular cache tiers can take over. Eviction or a failed restore can require a fresh prefill.
+The pool is cleared on `SLEEP`. Look for `conversation VRAM pool:` in the log.
 
 ## Sleep: `--idle-sleep`
 

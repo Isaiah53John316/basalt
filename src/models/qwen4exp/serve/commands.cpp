@@ -89,7 +89,7 @@ bool Engine::init_vram_pool(std::string& err) {
         return true;
     }
     vram_pool_cap = basalt::core::conversation_device_bytes(ss, g, mtp_kv, ss.max_cells);
-    if (!vram_pool_cap) {
+    if (vram_pool_cap <= 0) {
         err = "the session is unsuitable for a VRAM pool";
         return false;
     }
@@ -106,10 +106,13 @@ bool Engine::vram_pool_park_current(const basalt::core::ConversationView& view, 
     if (view.ids.empty()) return false;
     const size_t need = basalt::core::conversation_device_bytes(ss, g, mtp_kv, (int64_t) view.ids.size());
     if (!need) return false;
-    if (need + held_bytes > (size_t) vram_pool_cap) {
+    if (held_bytes > (size_t) vram_pool_cap || need > (size_t) vram_pool_cap - held_bytes) {
         err = "the live conversation's own bytes already use the budget";
         return false;
     }
+    // Make room before cudaMalloc, not after it has already had to fit both images.
+    const size_t available = (size_t) vram_pool_cap - held_bytes - need;
+    if (vram_pool->bytes() > available) vram_pool_evict_bytes(vram_pool->bytes() - available);
     basalt::core::DeviceConversation image;
     if (!basalt::core::conversation_device_save(image, view, ss, g, mtp_kv, err)) return false;
     size_t evicted = 0;
@@ -135,7 +138,7 @@ Engine::VramSwapResult Engine::vram_pool_swap_in(const std::vector<int32_t>& ids
     out.done = true;
     out.tokens = m.tokens;
     out.live = m.entry->live;
-    out.checks = m.entry->checkpoints;
+    // Copy checkpoint state only if the pool wins against the other tiers.
     out.cvec = m.entry->cvec;
     return out;
 }
@@ -143,8 +146,7 @@ Engine::VramSwapResult Engine::vram_pool_swap_in(const std::vector<int32_t>& ids
 size_t Engine::vram_pool_evict_bytes(size_t need) {
     if (!vram_pool_on || !vram_pool) return 0;
     const size_t freed = vram_pool->evict_for(need);
-    if (freed) basalt::log::info("basalt serve", "conversation VRAM pool: %zu conversation%s evicted for room",
-                                  freed, freed == 1 ? "" : "s");
+    if (freed) basalt::log::info("basalt serve", "conversation VRAM pool: %zu bytes evicted for room", freed);
     return freed;
 }
 
@@ -152,18 +154,17 @@ bool Engine::vram_pool_restore_to(const basalt::model::ModelSession::VramPoolMat
                                   basalt::core::ConversationCheckpoint& live,
                                   std::vector<basalt::core::ConversationCheckpoint>& checks, std::string& err) {
     if (!vram_pool_on || !vram_pool || match.tokens <= 0) return false;
-    const basalt::core::DeviceConversation* img = nullptr;
-    const basalt::core::ConversationCheckpoint* src = nullptr;
-    for (const auto& e : vram_pool->entries()) {
-        if ((int64_t) e.live.ids.size() == match.tokens) { img = &e; src = &e.live; break; }
-        for (const auto& c : e.checkpoints)
-            if ((int64_t) c.ids.size() == match.tokens) { img = &e; src = &c; break; }
-        if (img) break;
+    const auto* img = vram_pool->resolve(match.live, match.cvec, match.tokens);
+    if (!img) {
+        err = "the selected conversation is no longer parked";
+        return false;
     }
-    if (!img) return false;
     const auto r = basalt::core::conversation_device_restore(*img, ss, g, mtp_kv, err);
-    if (r != basalt::core::ConversationRestore::restored) return false;
-    live = *src;
+    if (r != basalt::core::ConversationRestore::restored) {
+        if (err.empty()) err = "device image restore failed";
+        return false;
+    }
+    live = img->live;   // the request selects the matching checkpoint from this restored chain
     checks = img->checkpoints;
     return true;
 }
@@ -412,6 +413,7 @@ int Engine::init() {
     {   // the conversation VRAM pool is optional: a refusal does not stop the engine, it just parks nothing
         std::string perr;
         if (!init_vram_pool(perr)) basalt::log::warn("basalt serve", "conversation VRAM pool: %s", perr.c_str());
+        o.conversation_vram = vram_pool_on;   // the shared request path must see a declined pool as disabled
     }
     if (const int code = capture_windows()) return code;
     return init_slots();   // (it reads what the tiers and the windows set: the adaptive tier, the window width)

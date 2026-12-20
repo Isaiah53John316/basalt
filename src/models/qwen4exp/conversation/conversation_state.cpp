@@ -532,6 +532,7 @@ bool conversation_device_save(DeviceConversation& image, const ConversationView&
         at += x.second;
     }
     if (!sync(error)) return false;   // a device-to-device copy returns before it lands: the session is written next
+    out.checkpoints = view.checkpoints;
     out.live.ids = view.ids;
     out.live.imgs = view.images;
     out.cvec = view.cvec;

@@ -43,8 +43,9 @@ basalt::program::KvCeiling Engine::kv_ceiling_side(const KvSide& sd, int64_t cap
                             sd.cache->mapped_bytes(), gran, std::min<int64_t>(cache_floor_slots_side(sd), sd.cache->full_slots()),
                             [&](int64_t keep) { return sd.cache->slots_after_shrink(keep); });
     }
+    // Account for any deficit below the reserve before counting reclaimed pages as available.
+    if (vram_pool_on && sd.idx == 0) spare += (int64_t) vram_pool->bytes();
     spare = std::max<int64_t>(0, spare);
-    if (vram_pool_on && sd.idx == 0) spare += (int64_t) vram_pool->bytes();   // pooled VRAM is reclaimable room for the elastic KV
     if (kv_budget) {
         // The scheduler needs total capacity. Only the device part competes with the expert tier.
         const uint64_t host = kv_budget->host_room() / (256ull << 20) * (256ull << 20);
@@ -557,10 +558,11 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
             const size_t pool_bytes = vram_pool->bytes() + held;
             const size_t over = pool_bytes > (size_t) vram_pool_cap ? pool_bytes - (size_t) vram_pool_cap : 0;
             if (over) {
-                const size_t evicted = vram_pool->evict_for(over);
-                if (evicted) basalt::log::info("basalt serve",
-                                               "conversation VRAM pool: %zu conversation%s evicted as the live one grows past --max-context",
-                                               evicted, evicted == 1 ? "" : "s");
+                const size_t freed = vram_pool->evict_for(over);
+                if (freed) {
+                    room = read_kv_vram_room(sd.idx, reserve_b);
+                    basalt::log::info("basalt serve", "conversation VRAM pool: released %zu bytes for KV growth", freed);
+                }
             }
         }
         const std::string card = !stages.empty() ? " on CUDA" + std::to_string(sd.idx > 0 ? sd.dev : home_dev()) : std::string();   // a split names the card
@@ -645,10 +647,9 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
             driver_oom = true;
             room = std::min<int64_t>(room, 0);
         }
-        if (vram_pool_on && !vram_pool->empty()) {
-            // evict pooled conversations before the request is refused: the pool's VRAM is the elastic KV's to take
-            const size_t freed = vram_pool->evict_for((size_t) std::max<int64_t>(0, add));
-            if ((size_t) add <= freed) {
+        if (vram_pool_on && sd.idx == 0 && add > 0 && add > room && !vram_pool->empty()) {
+            // Only reclaim the shortfall. Even a partial eviction changes the next expert shrink decision.
+            if (vram_pool->evict_for((size_t) (add - room))) {
                 room = read_kv_vram_room(sd.idx, reserve_b);
                 continue;
             }
