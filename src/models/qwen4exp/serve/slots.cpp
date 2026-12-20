@@ -635,6 +635,11 @@ int Engine::mtp_store_for_slot(int b) const {
 // Positions [r.pos, r.pos + r.n_tokens) of the slot's prompt.  `r.tokens - r.pos` is the prompt from its first token (the
 // engine reads parts of one vector).  0: read; else an error in `e` (or a stop the caller found).
 int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, Session* self) {
+    seg_ = ReadSegments{};   // a fresh per-chunk record, bucketed by this chunk's rows, position and live decoders
+    seg_.active = r.diag.active_decoders;
+    seg_.n_tokens = r.n_tokens;
+    seg_.pos = r.pos;
+    const auto setup0 = std::chrono::steady_clock::now();
     solo_leave(e);
     // claim the slot before anything the read can touch: the serving round reclaims the kept regions only while no read
     // is open, and a failure on the way down rolls the claim back (the Guard leaves it to read_finish on success)
@@ -649,7 +654,10 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     const int32_t* ids32 = r.tokens - r.pos;
     const int64_t last = r.pos + r.total_tokens;   // the prompt's last token: its first window feeds it
     apply_pending(true);
+    seg_.setup_ns += (double) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - setup0).count();
+    const auto refill0 = std::chrono::steady_clock::now();
     if (!xq_drain()) { e = "an adaptive refill failed"; return 1; }
+    seg_.refill_ns += (double) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - refill0).count();
     // The residency invariant, log-only and one host pass per chunk (a split read re-enters slot_read per chunk):
     // every entry is home (a slot below its card's live count) or kNotResident, each side's rows checked against
     // its own card's live count (host_res is one table; a side holds rows [lb, le) x n_expert).  Below
@@ -852,7 +860,10 @@ bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t 
         if (res.ok()) res = self.decode_kept(&ms, &keep, 1);
         drive.d.prompt = false;
         if (!res.ok()) { e = res.message; return false; }
-        if (!commit_settle(e)) return false;
+        const auto settle0 = std::chrono::steady_clock::now();
+        const bool settled = commit_settle(e);
+        seg_.settle_ns += (double) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - settle0).count();
+        if (!settled) return false;
         if (mtp_on) {
             // The slot owns its draft K/V even when its short read runs alone. Only a batch window switches the PLE session.
             const bool own = !self.solo_now();
@@ -880,7 +891,10 @@ bool Engine::read_finish(int b, std::vector<uint32_t>& hist, int64_t& hist_token
 // drafters keep the prompt they learned at its first part, and the read keeps its buffers of its own for that chunk.
 bool Engine::read_pause(std::string& e) {
     sp.set_ple_warm(nullptr, 0, 0, 0);
-    return read_release({}, false, e);
+    const auto loan0 = std::chrono::steady_clock::now();
+    const bool ok = read_release({}, false, e);
+    seg_.loan_ns += (double) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - loan0).count();
+    return ok;
 }
 
 bool Engine::read_release(const std::vector<uint32_t>& hist, bool release_own, std::string& e) {

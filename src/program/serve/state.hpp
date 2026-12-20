@@ -168,6 +168,15 @@ public:
     size_t park_prefault_segments(int64_t positions);
     void prefault_during_decode(int64_t positions, int slot = 0);
     void prefault_during_prefill(int64_t positions, int slot);
+    // ---- prefill path counters (host, per turn): the read path each prompt chunk took, and the last next-decode gap,
+    // printed with the other serve counters by stats_tick.
+    int64_t prefill_mixed = 0;        ///< a coalesced text + image span (read_to's mixed branch)
+    int64_t prefill_image = 0;        ///< one image block (prefill_embeddings)
+    int64_t prefill_text_between = 0; ///< a gridded text chunk read between the windows (gs.between)
+    int64_t prefill_text_beside = 0;  ///< a gridded text chunk read beside the windows (gs.beside)
+    int64_t prefill_text_whole = 0;   ///< an ungridded text chunk read whole (gs.grid == 0)
+    int64_t prefill_fold = 0;         ///< a folded window read (read_windows)
+    double prefill_next_decode_ms = -1;   ///< the last turn-end to next-batch-window gap, stamped at the window's entry
     size_t park_warm_credit(int64_t positions, int slot);
     void prefault_during_idle();
     // Signal the worker to stop before prompt reads and parks, without waiting for it.

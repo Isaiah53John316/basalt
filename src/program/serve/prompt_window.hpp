@@ -24,6 +24,14 @@ inline bool prompt_yield_queue(std::deque<std::string>& lines, int slot) {
     return false;
 }
 
+/// True when a BYIELD for `slot` waits in the queue, without taking it: the read's own yield check takes it later, so a
+/// log that peeked with prompt_yield_queue would eat the handoff it is reporting.
+inline bool prompt_yield_pending(const std::deque<std::string>& lines, int slot) {
+    for (const auto& it : lines)
+        if (it.rfind("BYIELD ", 0) == 0 && std::atoi(it.c_str() + 7) == slot) return true;
+    return false;
+}
+
 /// Admission can defer a short prompt's tail. Newly admitted slots get a bounded turn before a parked read resumes.
 template <class Clock = std::chrono::steady_clock, class Slots, class Halted, class Ready, class Next>
 bool prompt_first_windows(Slots& slots, Halted halted, Ready ready, Next next,

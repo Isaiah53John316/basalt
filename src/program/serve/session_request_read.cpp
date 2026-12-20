@@ -147,8 +147,10 @@ Flow SessionRequest::read_to(int64_t to) {
             at = n - 1;
             return Flow::proceed;
         }
-        if (to == n - 1)
+        if (to == n - 1) {
+            ++runtime_.prefill_fold;
             if (const Flow flow = read_windows(to, fw); flow != Flow::proceed) return flow;
+        }
     }
     // A fresh picture may have used the first turn to encode. Its short prompt can ask again after that.
     int yield_slot = runtime_.solo_slot;
@@ -194,6 +196,22 @@ Flow SessionRequest::read_to(int64_t to) {
                                      : 16384;
     const bool cap_span = can_yield || blocks_.size() > 64;
     const bool one_part = to - at < rt_.session().prefill_between_min_rows();
+    // The outlier record's invariant half (host only): filled once per read, copied onto each chunk's request below.
+    basalt::model::PrefillReadDiag diag;
+    diag.cap_span = cap_span;
+    diag.one_part = one_part;
+    diag.can_yield = can_yield;
+    diag.yield_slot = yield_slot;
+    diag.yield_slot_idle = yield_slot >= 0 && (size_t) yield_slot < runtime_.bs.size() && !runtime_.bs[(size_t) yield_slot].active;
+    diag.prompt_cache_on = runtime_.o.prompt_cache > 0;
+    diag.ppl_null = ppl == nullptr;
+    diag.resumed_partial = resumed_partial;
+    diag.resumed_from0 = resumed_from0;
+    diag.read_from = read_from;
+    diag.part = to == root_at ? 1 : to == media_prefix_at ? 2 : to == media_at ? 3 : to == turn_at ? 4 : 5;
+    for (const auto& sl : runtime_.bs)
+        if (sl.active) ++diag.active_decoders;
+    diag.byield_pending = yield_slot >= 0 && prompt_yield_pending(runtime_.in_lines, yield_slot);
     while (at < to) {
         const bool has_block_in_span = next_block_ < blocks_.size() && blocks_[next_block_].at < to &&
                                        blocks_[next_block_].at + blocks_[next_block_].n_rows <= to;
@@ -204,6 +222,7 @@ Flow SessionRequest::read_to(int64_t to) {
         basalt::model::Result r;
         // Every span reports from its own start, even when the model reuses a prompt workspace.
         basalt::model::PrefillRequest pr;
+        pr.diag = diag;
         const int64_t base = at;
         pr.progress = [this, base](int k) {
             runtime_.pp_reached = std::max(runtime_.pp_reached, base + k);
@@ -252,6 +271,8 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.images = spans.data();
             pr.n_images = (int) spans.size();
             pr.others = rt_.batch_running();
+            pr.diag.remaining = to - at;
+            ++runtime_.prefill_mixed;
             {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
                 mark_first_phase(FirstTokenTiming::Other);
@@ -261,6 +282,8 @@ Flow SessionRequest::read_to(int64_t to) {
             if (!runtime_.halted()) at = end;
         } else if (image) {
             const Block& b = blocks_[next_block_++];
+            pr.diag.remaining = to - at;
+            ++runtime_.prefill_image;
             mark_first_phase(FirstTokenTiming::Other);
             r = rt_.session().prefill_embeddings(b.rows->data(), b.n_rows, at, b.grid, pr);
             mark_first_phase(FirstTokenTiming::Read);
@@ -306,6 +329,11 @@ Flow SessionRequest::read_to(int64_t to) {
             const bool beside = gs.beside;
             pr.between = gs.between;
             pr.others = rt_.batch_running();
+            pr.diag.gridded = gs.grid > 0;
+            pr.diag.remaining = to - at;
+            if (gs.between) ++runtime_.prefill_text_between;
+            else if (gs.beside) ++runtime_.prefill_text_beside;
+            else if (gs.grid == 0) ++runtime_.prefill_text_whole;
             bool failed = false;
             {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);

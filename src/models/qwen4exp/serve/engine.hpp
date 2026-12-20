@@ -813,6 +813,19 @@ private:
     double bt_gap{}, bt_up{}, bt_enter{}, bt_release{}, bt_tune{};
     struct DispSnap { double wait = 0, pool = 0, host = 0, plan = 0, actq = 0, jobs = 0, run = 0; int64_t misses = 0, entries = 0, hits = 0, pcie = 0, peer = 0; } bt_ds{};   ///< the dispatch counters at the last window report
     int slots_running_ = 1;            ///< the slots of the last round
+    // ---- the prompt read's per-chunk host segment timers and samples (host clocks only; no device sync added).  Filled
+    // by slot_read, PromptRead::read/read_part/lend, read_pause and the settles; bucketed by the round's active count and
+    // the chunk's rows and position; printed with the outlier record.
+    struct ReadSegments {
+        double setup_ns = 0, refill_ns = 0, ws_ns = 0, compute_ns = 0, loan_ns = 0, settle_ns = 0;
+        int64_t async_returns = 0;   ///< async loan returns sampled at the turn's end
+        int active = 0;              ///< the live bs[].active count at the call
+        int n_tokens = 0;            ///< the chunk's rows
+        int64_t pos = 0;             ///< the chunk's first position
+    };
+    ReadSegments seg_{};
+    int64_t async_loan_returns_ = 0;   ///< async loan returns begun since the start (sampled per turn)
+    Clock::time_point turn_end_at_{};  ///< armed at a prompt turn's end; stamped (and cleared) at the next batch window's entry
 
     int init_prompt();
     int init_verify();

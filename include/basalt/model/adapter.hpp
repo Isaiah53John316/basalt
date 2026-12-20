@@ -170,6 +170,25 @@ struct PrefillCallbacks {
     std::function<bool()> stop;          ///< true ends the read at a chunk's end
 };
 
+/// Host-side read diagnostics the serve layer fills for a prompt read's outlier record; the read itself ignores them.
+struct PrefillReadDiag {
+    bool gridded = false;          ///< the text chunk follows the canonical grid (plan_prompt_grid's grid > 0)
+    bool one_part = false;         ///< the read is one part (shorter than prefill_between_min_rows)
+    bool cap_span = false;         ///< the span is capped (can_yield or many image blocks)
+    bool resumed_partial = false;  ///< the read resumes a parked (BYIELD) part
+    bool resumed_from0 = false;    ///< the parked part had started at token 0
+    int64_t read_from = -1;        ///< the read's first position
+    int64_t remaining = 0;         ///< to - at: rows this part still owes past this chunk
+    int part = 0;                  ///< the part boundary `to` is: 0 none, 1 root_at, 2 media_prefix_at, 3 media_at, 4 turn_at, 5 last (n-1)
+    int active_decoders = 0;       ///< the live count of bs[].active at the call (not the stale last round's)
+    bool can_yield = false;        ///< the read may give way at this chunk's end
+    int yield_slot = -1;           ///< the slot the read would yield in (-1: none)
+    bool yield_slot_idle = false;  ///< that slot is not active
+    bool prompt_cache_on = false;  ///< --prompt-cache > 0
+    bool ppl_null = false;         ///< no ppl gate on the request
+    bool byield_pending = false;   ///< a BYIELD for yield_slot waits in the input queue (not taken)
+};
+
 struct PrefillRequest : PrefillCallbacks {
     const int32_t* tokens = nullptr;
     int n_tokens = 0;
@@ -189,6 +208,7 @@ struct PrefillRequest : PrefillCallbacks {
     int next_n = 0;                      ///< count of tokens at next_tokens (0: none)
     const PrefillImageSpan* images = nullptr; ///< optional: sorted image blocks inside [pos, pos + n_tokens)
     int n_images = 0;                    ///< count of image blocks in `images`
+    PrefillReadDiag diag;                ///< host-side read diagnostics for the outlier record (the read ignores them)
 };
 
 /// Model-owned per-conversation state (recurrent state, KV, windows).
@@ -197,6 +217,9 @@ public:
     virtual ~ModelSession() = default;
     virtual Result decode_window(const DecodeRequest& r) = 0;
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
+    /// The wall ms from this session's last prompt turn's end to now, clearing the arm; -1 when no turn has ended since
+    /// the last call. Called at a batch window's entry to stamp the next-decode gap.
+    virtual double take_prefill_turn_gap_ms() { return -1; }
     /// The canonical prompt chunk: a batch admission reads its prompt in chunks that end at multiples of it (absolute
     /// positions) or at the read's end, each on a worker thread beside the other sessions' decode windows, so the model's
     /// prefill_chunk makes its card current itself and shares no scratch with decode windows; 0: reads stay exclusive.

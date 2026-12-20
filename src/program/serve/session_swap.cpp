@@ -112,6 +112,8 @@ void SessionRuntime::sched_note() {
 // again; when nothing newer is left to preempt it sits out the round. When none can run, the newest such request ends
 // (finish `room`): its conversation stays cached, so the next round's room comes from it.
 bool SessionRuntime::next_batch_window() {
+    // The next-decode gap: the wall ms from the last prompt turn's end to this window's entry, stamped for the serve counters.
+    if (const double gap = sessions_[(size_t) 0]->take_prefill_turn_gap_ms(); gap >= 0) prefill_next_decode_ms = gap;
     struct InWindow {
         bool& on;
         const bool was;

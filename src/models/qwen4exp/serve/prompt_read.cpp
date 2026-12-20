@@ -193,6 +193,7 @@ bool Engine::begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist) {
     }
     p.lent.clear();
     p.lent_chunk = 0;
+    ++async_loan_returns_;   // sampled per turn into the read's segment record
     basalt::log::info("basalt batch", "async loan return: %zu slots, batch %zu", job.state.entries.size(), kLoanReturnBatch);
     return true;
 }
@@ -613,7 +614,9 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
     };
     head.on_chunk = on_chunk;
     const SplitPlan split = split_plan(a0, b0, rt_.read_no_split_ ? "the read has pictures or the slot's own position table" : nullptr);
+    const auto ws0 = std::chrono::steady_clock::now();
     bool ok = lend(b0 - a0, e, split.chunk, split.head);
+    rt_.seg_.ws_ns += (double) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - ws0).count();
     bool ran = true;
     if (ok) {
         if (split.chunk > 0) ok = read_split(a0, b0, split, ran, e);
@@ -642,7 +645,9 @@ bool PromptRead::read_part(int64_t a0, int64_t b0, std::string& e) {
     const bool learn = !rt_.o.prefill_auto && lend_pool && rt_.read_others_ && rt_.live.enabled &&
                        rt_.live.settings.share < 0 && rt_.o.kv_vram_mib > 0;
     const auto start = learn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto comp0 = std::chrono::steady_clock::now();
     const bool ok = rt_.sp.run(ids + a0, b0 - a0, a0, e);
+    rt_.seg_.compute_ns += (double) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - comp0).count();
     if (learn && ok)
         rt_.live.prompt.observe(b0 - a0, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
     if (lend_pool) rt_.sp.set_cpu_pool(nullptr);

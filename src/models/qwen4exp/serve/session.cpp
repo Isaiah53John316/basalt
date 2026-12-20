@@ -905,7 +905,12 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
     if (r.beside && e_.ver.fold_on()) return {Status::Error, "gdn fold: a prompt read beside the windows"};   // reads run between rounds
     // any read that is not beside a round settles the last window's commit first: on a layer split the later stages commit at
     // the settle, and a commit that lands after a read writes the old window into the slot's state (at position 0 it zeroes it)
-    if (!r.beside && !e_.commit_settle(err)) return {Status::Error, err};
+    if (!r.beside) {
+        const auto settle0 = Timer::now();
+        const bool settled = e_.commit_settle(err);
+        e_.seg_.settle_ns += (double) std::chrono::duration_cast<std::chrono::nanoseconds>(Timer::now() - settle0).count();
+        if (!settled) return {Status::Error, err};
+    }
     if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
     if (r.pos == 0) bind_gen();
     else if (!e_.gdn_current(b_, "prompt", true, err)) return {Status::Error, err};
@@ -930,6 +935,28 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
                                   "ms=%.1f setup=%.1f read=%.1f pause=%.1f window=%d->%d",
                                   b_, (long long) r.pos, (int) r.n_tokens, e_.slots_running_, ms,
                                   Ms(ready - start).count(), Ms(done - ready).count(), Ms(end - done).count(), before, after);
+            e_.turn_end_at_ = end;   // arm the next-decode gap; stamped at the next batch window's entry
+            // The outlier record: a chunk that ran long, or read more rows than the adaptive window allows.
+            if (ms >= 1500 || r.n_tokens > before) {
+                const basalt::model::PrefillReadDiag& d = r.diag;
+                basalt::log::info("basalt serve",
+                                  "prefill outlier slot=%d pos=%lld rows=%d gridded=%d one_part=%d images=%d cap_span=%d "
+                                  "resumed=%d read_from=%lld from0=%d remain=%lld part=%d live_dec=%d last_batch=%d "
+                                  "can_yield=%d yslot=%d yidle=%d pcach=%d ppl0=%d byield=%d ms=%.1f",
+                                  b_, (long long) r.pos, (int) r.n_tokens, (int) d.gridded, (int) d.one_part, r.n_images,
+                                  (int) d.cap_span, (int) d.resumed_partial, (long long) d.read_from, (int) d.resumed_from0,
+                                  (long long) d.remaining, d.part, d.active_decoders, e_.slots_running_, (int) d.can_yield,
+                                  d.yield_slot, (int) d.yield_slot_idle, (int) d.prompt_cache_on, (int) d.ppl_null,
+                                  (int) d.byield_pending, ms);
+                e_.seg_.async_returns = e_.async_loan_returns_;
+                const Engine::ReadSegments& s = e_.seg_;
+                basalt::log::info("basalt serve",
+                                  "prefill segments slot=%d pos=%lld rows=%d active=%d setup=%.2f refill=%.2f ws=%.2f "
+                                  "compute=%.2f loan=%.2f settle=%.2f async_returns=%lld",
+                                  b_, (long long) r.pos, (int) r.n_tokens, s.active, s.setup_ns / 1e6, s.refill_ns / 1e6,
+                                  s.ws_ns / 1e6, s.compute_ns / 1e6, s.loan_ns / 1e6, s.settle_ns / 1e6,
+                                  (long long) s.async_returns);
+            }
         }
         return {};
     }
@@ -942,6 +969,15 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
         return {};
     }
     return {Status::Error, err};
+}
+
+// The wall ms from this slot's last prompt turn's end to now, clearing the arm; -1 when no turn has ended since the last
+// call. Called at a batch window's entry (SessionRuntime::next_batch_window) to stamp the next-decode gap.
+double Session::take_prefill_turn_gap_ms() {
+    if (e_.turn_end_at_.time_since_epoch().count() == 0) return -1;
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - e_.turn_end_at_).count();
+    e_.turn_end_at_ = {};
+    return ms;
 }
 
 void Session::end_prompt() {
