@@ -37,6 +37,7 @@ FUNC_END = "</function>"
 PARAM_START = "<parameter="
 FUNC_START = "<function="
 _QUOTED_OPEN = re.compile(r"<function=[^<>\s]+>\s*(?:<parameter=|</function>)")
+_PARAM_MARK = re.compile(r"<parameter=[^<>\s]+>|</parameter>")
 _DQUOTE = re.compile(r'(?<!\\)(?:\\\\)*"')        # a double quote behind an even run of backslashes
 _QUOTE_OPENERS = (" ", "\t", "(", "[", "{", ":")      # a quote right after one of these opens a quotation
 _APOSTROPHE = re.compile(r"(?<=\w)'(?=\w)")           # the apostrophe INSIDE a word ("it's", "don't")
@@ -45,6 +46,19 @@ _APOSTROPHE = re.compile(r"(?<=\w)'(?=\w)")           # the apostrophe INSIDE a 
 def _tail(text: str, tag: str) -> str:
     """The end of `text` that may still be the start of `tag`: its last len(tag) - 1 characters."""
     return text[len(text) - len(tag) + 1:] if len(tag) > 1 else ""
+
+
+class CallShape:
+    """The parameters a call may still write: the names its function declares (not known without a schema) and the
+    names written so far."""
+
+    def __init__(self, tool: dict | None = None):
+        self.declared = set(_tool_properties(tool)) or None
+        self.given: set[str] = set()
+
+    def follows(self, name: str) -> bool:
+        """A parameter of that name may come next."""
+        return name not in self.given and (self.declared is None or name in self.declared)
 
 
 def _full_close_end(text: str, at: int, close: str = CALL_END) -> int:
@@ -73,59 +87,87 @@ def _closes_again(rest: str, final: bool, close: str = CALL_END, opener: str = C
     return False if final or opens >= 0 else None
 
 
-def _param_end_info(text: str, final: bool = False, name: str | None = None, close: str = CALL_END,
-                    opener: str = CALL_START) -> tuple[int, bool]:
-    """Like param_end, also returning whether a -2 result can only resolve on a future tag (<tool_call>,
-    </tool_call>, or </parameter>; `opener` and `close` as the text spells the call's tags) or final=True."""
+def _param_end_info(text: str, final: bool = False, name: str | None = None, shape: "CallShape | None" = None,
+                    close: str = CALL_END, opener: str = CALL_START) -> tuple[int, bool, bool]:
+    """Like param_end, also returning whether the found tag is the value's own last text (`keep`) and whether a -2
+    result can only resolve on a future tag (<tool_call>, </tool_call>, or </parameter>; `opener` and `close` as the
+    text spells the call's tags) or final=True.
+
+    A value may quote a parameter (`<parameter=limit>25</parameter>`); the tag that closes the quoted one is the
+    value's. A model then often leaves out the real one and writes the structure straight after it: there the value
+    ends with the quoted tag (keep), when that tag does not start a line as a real one does. Where what follows a
+    quoted parameter's tag is not the call's own structure, the quoted text goes on: a parameter the function does
+    not declare or has already (`shape`), a function end the call's end does not follow."""
     at = text.find(PARAM_END)
     fallback = -1
+    depth, counted = 0, 0       # quoted parameters open before `at`; how far the marks were counted
     while at >= 0:
         after = text[at + len(PARAM_END):].lstrip(_PARAM_GAP)
-        candidate = -1
+        for m in _PARAM_MARK.finditer(text, counted, at):
+            depth = depth + 1 if m.group().startswith(PARAM_START) else max(0, depth - 1)
+        counted = at
+        kind = ""               # "wait": undecided; "ok": the call's structure; "odd": structure it cannot take
         wait_tags = False
         if after.startswith(PARAM_START):
             gt = after.find(">")
             if gt < 0:
-                candidate = at if final else -2
+                kind = "wait"
             elif name is None or after[len(PARAM_START):gt].strip() != name:
-                candidate = at
+                kind = "ok" if shape is None or shape.follows(after[len(PARAM_START):gt].strip()) else "odd"
         elif after.startswith(FUNC_END):
+            kind = "ok"
             end = _full_close_end(text, at, close)
             if end >= 0:
                 again = _closes_again(text[end:], final, close, opener)
                 if again is None:
-                    candidate = -2
-                    wait_tags = True
-                else:
-                    candidate = -1 if again else at
-            else:
+                    kind, wait_tags = "wait", True
+                elif again:
+                    kind = ""       # the whole close was text inside the value: look for the next tag
+            elif kind == "ok":
                 tail = after[len(FUNC_END):].lstrip()
-                # the </tool_call> may still be arriving: what follows it decides
-                candidate = -2 if not final and (not tail or close.startswith(tail)) else at
+                if depth > 0 and not tail.startswith(close):
+                    # the function's end after a quoted parameter may be quoted as well: the call's own is the one the
+                    # call's end follows
+                    kind = "odd" if tail and not close.startswith(tail) else "ok" if final else "wait"
+                elif not final and (not tail or close.startswith(tail)):
+                    # the </tool_call> may still be arriving: what follows it decides
+                    kind = "wait"
         elif not after or PARAM_START.startswith(after) or FUNC_END.startswith(after):
-            candidate = at if final else -2
-        if candidate != -1:
-            if len(_QUOTED_OPEN.findall(text, 0, at)) <= text.count(FUNC_END, 0, at):
-                return candidate, wait_tags
-            if fallback < 0:
-                fallback = at
+            kind = "wait"
+        if kind:
+            if len(_QUOTED_OPEN.findall(text, 0, at)) > text.count(FUNC_END, 0, at):
+                fallback = at if fallback < 0 else fallback
+            elif kind == "wait":
+                return (at, False, wait_tags) if final else (-2, False, wait_tags)
+            elif kind == "odd" and depth > 0:
+                fallback = at if fallback < 0 else fallback
+            else:
+                return at, depth > 0 and at > 0 and text[at - 1] != "\n", wait_tags
         at = text.find(PARAM_END, at + 1)
     # An unclosed quoted function must not hide the enclosing call at end of output.
     if final:
-        return fallback, False
-    return (-2, True) if fallback >= 0 else (-1, False)
+        return fallback, False, False
+    return (-2, False, True) if fallback >= 0 else (-1, False, False)
 
 
-def param_end(text: str, final: bool = False, name: str | None = None) -> int:
+def param_close(text: str, final: bool = False, name: str | None = None, shape: "CallShape | None" = None) -> tuple[int, bool]:
+    """Find the closing tag that ends a parameter's value: the first one the call's structure follows (another
+    parameter or the function's end), with quoted calls and a reopened parameter kept inside the value.
+    -> (at, keep). at -1: none yet; -2: a candidate awaiting more output. keep: the tag is the value's own last text."""
+    at, keep, _ = _param_end_info(text, final=final, name=name, shape=shape)
+    return at, keep
+
+
+def param_end(text: str, final: bool = False, name: str | None = None, shape: "CallShape | None" = None) -> int:
     """Find a structural parameter close, keeping quoted calls, a reopened parameter and a quoted whole call close
     inside its value. -1: none yet; -2: candidate awaiting more output. `final` falls back to the plain structural
     close."""
-    return _param_end_info(text, final=final, name=name)[0]
+    return _param_end_info(text, final=final, name=name, shape=shape)[0]
 
 
-def call_end(text: str, final: bool = False) -> int:
+def call_end(text: str, final: bool = False, schemas: dict | None = None) -> int:
     """Where a call body ends: the `</tool_call>` after its own `</function>` (found via param_end); -1: incomplete.
-    A body not in the call format ends at the first `</tool_call>`."""
+    A body not in the call format ends at the first `</tool_call>`. `schemas`: the tools by name."""
     s = text.lstrip()
     pos = len(text) - len(s)
     if not s.startswith("<function="):
@@ -133,6 +175,7 @@ def call_end(text: str, final: bool = False) -> int:
     gt = text.find(">", pos)
     if gt < 0:
         return -1
+    shape = CallShape((schemas or {}).get(text[pos + len("<function="):gt]))
     pos = gt + 1
     while True:
         rest = text[pos:]
@@ -142,7 +185,9 @@ def call_end(text: str, final: bool = False) -> int:
             gt = text.find(">", pos)
             if gt < 0:
                 return -1
-            end = param_end(text[gt + 1:], final=final, name=text[pos:gt].split("=", 1)[1].strip())
+            pname = text[pos:gt].split("=", 1)[1].strip()
+            shape.given.add(pname)
+            end = param_end(text[gt + 1:], final=final, name=pname, shape=shape)
             if end < 0:
                 return -1
             pos = gt + 1 + end + len(PARAM_END)
@@ -439,6 +484,7 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
     name = body[len("<function="):body.index(">")]
     rest = body[body.index(">") + 1:]
     props = _tool_properties(schema)
+    shape = CallShape(schema)
     args = {}
     while "<parameter=" in rest:
         rest = rest[rest.index("<parameter=") + len("<parameter="):]
@@ -446,12 +492,14 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
         rest = rest[rest.index(">") + 1:]
         prop = props.get(pname)
         keep_reopen = _may_reopen(prop, rest)
+        shape.given.add(pname.strip())
         # the body stops before its </tool_call>: put it back, so a quoted whole close inside a value is told from
         # the real one the same way as in the output; non-string schema types cannot contain a reopened tag, so a
         # repeated <parameter=X> ends the first one instead of merging them into a string (#523)
-        end = param_end(rest + "\n" + CALL_END, final=True, name=pname.strip() if keep_reopen else None)
+        end, keep = param_close(rest + "\n" + CALL_END, final=True, name=pname.strip() if keep_reopen else None,
+                                 shape=shape)
         end = end if end < len(rest) else -1
-        value = rest[:end] if end >= 0 else rest
+        value = rest[:end + (len(PARAM_END) if keep and end >= 0 else 0)] if end >= 0 else rest
         rest = rest[end + len(PARAM_END):] if end >= 0 else ""
         if value.startswith("\n"):
             value = value[1:]

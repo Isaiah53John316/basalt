@@ -4,9 +4,10 @@ from __future__ import annotations
 import json
 import re
 
-from serve.tool_calls import (CALL_END, CALL_START, FUNC_START, PARAM_END, THINK_END, THINK_QUOTE_WINDOW, Event,
-                              ToolCall, _APOSTROPHE, _DQUOTE, _QUOTE_OPENERS, _decode_param, _may_reopen, _param_end_info,
-                              _tail, _text_kinds, _tool_properties, call_end, hold_back, parse_tool_call)
+from serve.tool_calls import (CALL_END, CALL_START, FUNC_START, PARAM_END, THINK_END, THINK_QUOTE_WINDOW, CallShape,
+                              Event, ToolCall, _APOSTROPHE, _DQUOTE, _QUOTE_OPENERS, _decode_param, _may_reopen,
+                              _param_end_info, _tail, _text_kinds, _tool_properties, call_end, hold_back, param_close,
+                              parse_tool_call)
 
 
 class JsonPrefix:
@@ -356,6 +357,7 @@ class OutputParser(CodeTracker):
         self.sfirst = True
         self.sval_started = False
         self.sdeclared = {}
+        self.sshape = CallShape()
         self.spname = ""
         self.svstart = 0
         self._call_parts = []
@@ -412,6 +414,7 @@ class OutputParser(CodeTracker):
                 name = rest[a + 10:b]
                 self.scall = ToolCall(name=name, arguments={})
                 self.sdeclared = _tool_properties(self.schemas.get(name))
+                self.sshape = CallShape(self.schemas.get(name))
                 out.append(Event("tool_start", call=self.scall))
                 args("{")
                 self.sp += b + 1
@@ -433,6 +436,7 @@ class OutputParser(CodeTracker):
                     self.sfirst = False
                     self.sp += b + 1
                     self.spname = pname
+                    self.sshape.given.add(pname.strip())
                     after_hdr = stripped[b + 1:]
                     text, null = _text_kinds(self.sdeclared.get(pname))
                     if text and not null:
@@ -488,12 +492,13 @@ class OutputParser(CodeTracker):
                         rest = rest[1:]
                     self.sval_started = True
                     self.svstart = self.sp
-                end, wait_tags = (_param_end_info(buf[self.svstart:], final=final, name=self.spname,
-                                                  close=self.call_close, opener=self.call_open)
-                                  if PARAM_END in rest else (-1, False))
+                end, keep, wait_tags = (_param_end_info(buf[self.svstart:], final=final, name=self.spname,
+                                                         shape=self.sshape, close=self.call_close,
+                                                         opener=self.call_open)
+                                        if PARAM_END in rest else (-1, False, False))
                 end = end - (self.sp - self.svstart) if end >= 0 else end
                 if end >= 0:
-                    value = rest[:end]
+                    value = rest[:end + (len(PARAM_END) if keep else 0)]
                     if value.endswith("\n"):
                         value = value[:-1]
                     args(json.dumps(value)[1:-1] + '"')
@@ -523,9 +528,10 @@ class OutputParser(CodeTracker):
                 rest = buf[self.sp:]
                 prop = self.sdeclared.get(self.spname)
                 keep_reopen = _may_reopen(prop, rest)
-                end, wait_tags = (_param_end_info(rest, final=final, name=self.spname if keep_reopen else None,
-                                                  close=self.call_close, opener=self.call_open)
-                                  if PARAM_END in rest else (-1, False))
+                end, keep, wait_tags = (_param_end_info(rest, final=final, name=self.spname if keep_reopen else None,
+                                                         shape=self.sshape, close=self.call_close,
+                                                         opener=self.call_open)
+                                        if PARAM_END in rest else (-1, False, False))
                 if end < 0:
                     if not final:
                         if end == -1:
@@ -536,7 +542,7 @@ class OutputParser(CodeTracker):
                             self._param_wait_tags = True
                             self._param_tail = rest[-(len(PARAM_END) - 1):]
                     return out
-                value = rest[:end]
+                value = rest[:end + (len(PARAM_END) if keep else 0)]
                 if value.startswith("\n"):
                     value = value[1:]
                 if value.endswith("\n"):
@@ -623,7 +629,7 @@ class OutputParser(CodeTracker):
         """Where the open call's body ends in self.buf (at its close tag); -1: not yet."""
         if self.by_id:
             return self.buf.find(self.call_close)
-        return call_end(self.buf, final=final)
+        return call_end(self.buf, final=final, schemas=self.schemas)
 
     def _open_call(self, i: int) -> None:
         """Enter the call whose opening tag is at self.buf[i]."""

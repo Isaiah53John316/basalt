@@ -6,6 +6,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace basalt::program::grammar {
@@ -235,19 +236,28 @@ std::string add_quoted_call(SchemaConverter& c, const ToolForm& form) {
                                          gbnf_format_literal(form.fn_close) + ")");
 }
 
-// Text that never contains one of the form's excluded strings, with quoted calls passed whole: the automaton that
-// reads every string at once, one rule per state.  A state is the set of places reached in the strings; a move that
-// would complete one of them is the move the automaton refuses, and the text may stop in any state that `no_end`
-// does not rule out.  Where a tag the structure follows may stand behind a run of white space, the gap at the tag's
-// end is kept open across that white space, the way the server's parser reads it; a partial match that diverges
-// then drops out of the state set, so a value may hold a closing tag followed by another one.  With the closing tag
-// as the one string this is its KMP automaton, state i the matched length.
+// Text that never contains one of the form's excluded strings (free_text_ends), with quoted calls passed whole: the
+// automaton that reads every string at once, one rule per state.  A state is the set of places reached in the
+// strings; a move that would complete one of them is the move the automaton refuses, and the text may stop in any
+// state that `no_end` does not rule out.  Where a tag the structure follows may stand behind a run of white space,
+// the gap at the tag's end is kept open across that white space, the way the server's parser reads it; a partial
+// match that diverges then drops out of the state set, so a value may hold a closing tag followed by another one.
+//
+// Where the text may hold the tag, the automaton also follows the parameters the value quotes
+// (`<parameter=NAME>`): the tag that closes a quoted one is the quoted parameter's, and what stands after it is the
+// value's whatever it is - the lines of a call that follow a quoted parameter in a file, another quoted parameter.
+// The parser reads it the same way (serve/tool_calls.py _param_end_info): the structure after such a tag ends the
+// value only where the call can take it.  Up to kQuoteDepth quoted parameters are counted.
+// With the closing tag as the one string this is its KMP automaton, state i the matched length.
 std::string add_free_text_subset(SchemaConverter& c, const ToolForm& form, const std::vector<std::string>& no_end,
                                  const std::string& quoted) {
+    constexpr int kQuoteDepth = 2;
     const std::vector<std::string> tag = utf8_chars(form.text_end);
     struct TextEnd {
         std::vector<std::string> chars;
-        int gap = -1;   ///< when not negative, the element before which any run of white space may stand
+        int gap = -1;        ///< when not negative, the element before which any run of white space may stand (where the closing tag ends)
+        int gap2 = -1;       ///< a second such place
+        bool quoted = false; ///< the string is excluded after a quoted parameter's tag as well
     };
     std::vector<TextEnd> ends;
     std::set<std::string> seen;
@@ -259,8 +269,25 @@ std::string add_free_text_subset(SchemaConverter& c, const ToolForm& form, const
         for (const std::string& ch : utf8_chars(next)) e.chars.push_back(ch);
         ends.push_back(e);
     }
+    // The function's end followed by the call's end: excluded after a quoted parameter's tag too, since the parser
+    // ends the call there even where the function cannot end yet.
+    if (!form.fn_close.empty() && !trimmed(form.call_close).empty()) {
+        TextEnd e;
+        e.chars = tag;
+        e.gap = (int) tag.size();
+        for (const std::string& ch : utf8_chars(form.fn_close)) e.chars.push_back(ch);
+        e.gap2 = (int) e.chars.size();
+        for (const std::string& ch : utf8_chars(trimmed(form.call_close))) e.chars.push_back(ch);
+        e.quoted = true;
+        ends.push_back(e);
+    }
     if (ends.empty()) ends.push_back(TextEnd{tag, -1});
-    using State = std::set<std::pair<int, int>>;   // (string, characters matched)
+    struct State {
+        std::set<std::pair<int, int>> at;   // (string, characters matched)
+        int open = 0;                       // characters of a quoted opening read; past its length: in the name
+        int depth = 0;                      // quoted parameters open
+        bool operator<(const State& o) const { return std::tie(at, open, depth) < std::tie(o.at, o.open, o.depth); }
+    };
     std::set<std::string> alpha;
     bool gaps = false;
     for (const TextEnd& e : ends) {
@@ -269,22 +296,52 @@ std::string add_free_text_subset(SchemaConverter& c, const ToolForm& form, const
     }
     if (gaps)
         for (const char* ws : {" ", "\t", "\r", "\n"}) alpha.insert(ws);
+    const std::vector<std::string> popen = gaps ? utf8_chars(form.param_open) : std::vector<std::string>();
+    const int P = (int) popen.size();
+    if (P > 0) {
+        alpha.insert(popen.begin(), popen.end());
+        alpha.insert("<");
+        alpha.insert(">");
+    }
     const auto start = [&] {
-        State s;
+        std::set<std::pair<int, int>> s;
         for (int i = 0; i < (int) ends.size(); ++i) s.insert({i, 0});
         return s;
     };
+    // `ch` empty: any character outside the alphabet
     const auto move = [&](const State& from, const std::string& ch) {
-        State to = start();
-        for (const auto& [i, j] : from) {
-            const TextEnd& e = ends[(size_t) i];
-            if (j < (int) e.chars.size() && e.chars[(size_t) j] == ch) to.insert({i, j + 1});
-            if (j == e.gap && kWhitespace.find(ch) != std::string::npos) to.insert({i, j});
+        State to;
+        to.at = start();
+        to.depth = from.depth;
+        if (P > 0) {
+            const int again = !ch.empty() && ch == popen[0] ? 1 : 0;
+            if (from.open >= P) {   // the name: anything but a bracket or white space
+                if (ch.empty() || !(ch == "<" || ch == ">" || kWhitespace.find(ch) != std::string::npos))
+                    to.open = P + 1;
+                else if (ch == ">" && from.open > P)
+                    to.depth = (std::min)(from.depth + 1, kQuoteDepth);
+                else
+                    to.open = again;
+            } else {
+                to.open = !ch.empty() && ch == popen[(size_t) from.open] ? from.open + 1 : again;
+            }
         }
+        bool quoted_tag = false;
+        for (const auto& [i, j] : from.at) {
+            const TextEnd& e = ends[(size_t) i];
+            if (ch.empty()) continue;
+            if (j < (int) e.chars.size() && e.chars[(size_t) j] == ch) {
+                // a quoted parameter's tag: only the strings excluded after it too are followed further
+                if (j + 1 == e.gap && from.depth > 0) quoted_tag = true;
+                if (j + 1 != e.gap || from.depth == 0 || e.quoted) to.at.insert({i, j + 1});
+            }
+            if ((j == e.gap || j == e.gap2) && kWhitespace.find(ch) != std::string::npos) to.at.insert({i, j});
+        }
+        if (quoted_tag) to.depth = from.depth - 1;
         return to;
     };
     const auto complete = [&](const State& s) {
-        for (const auto& [i, j] : s)
+        for (const auto& [i, j] : s.at)
             if (j == (int) ends[(size_t) i].chars.size()) return true;
         return false;
     };
@@ -300,10 +357,13 @@ std::string add_free_text_subset(SchemaConverter& c, const ToolForm& form, const
         states.push_back(s);
         return id;
     };
-    id_of(start());
+    const auto rule = [&](const State& s) { return "free-text-" + std::to_string(id_of(s)); };
+    State first;
+    first.at = start();
+    id_of(first);
     std::set<int> nonfinal;
     for (const std::string& t : no_end) {   // the value is always followed by its close, so a text ending in one of these reads the close twice
-        State s = start();
+        State s = first;
         for (const std::string& ch : utf8_chars(t)) s = move(s, ch);
         nonfinal.insert(id_of(s));
     }
@@ -313,10 +373,14 @@ std::string add_free_text_subset(SchemaConverter& c, const ToolForm& form, const
         for (const std::string& a : alpha) {
             const State to = move(from, a);
             if (complete(to)) continue;
-            alts.push_back(gbnf_format_literal(a) + " free-text-" + std::to_string(id_of(to)));
+            alts.push_back(gbnf_format_literal(a) + " " + rule(to));
         }
-        alts.push_back("[^" + excluded + "] free-text-0");
-        if (!quoted.empty()) alts.push_back(quoted + " free-text-0");
+        alts.push_back("[^" + excluded + "] " + rule(move(from, "")));
+        if (!quoted.empty()) {
+            State after = first;
+            after.depth = from.depth;
+            alts.push_back(quoted + " " + rule(after));
+        }
         if (!nonfinal.count((int) at)) alts.push_back("\"\"");
         c.add_rule("free-text-" + std::to_string(at), join_alts(alts, " | "));
     }

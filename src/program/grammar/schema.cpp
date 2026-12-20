@@ -501,6 +501,15 @@ ToolForm g_tool_form;
 void set_tool_form(const ToolForm& form) { g_tool_form = form; }
 const ToolForm& tool_form() { return g_tool_form; }
 
+// What closes a free-text value: where the text may hold the tag, the form's close from the tag on.  The text itself
+// takes what the close writes before the tag (a line break), so the tag a model writes straight after a value - the
+// one that closes a quoted parameter, when it leaves out its own - still closes it.
+static std::string text_close(const ToolForm& form) {
+    const size_t at =
+        form.text_holds_end && !form.text_end.empty() ? form.param_close.find(form.text_end) : std::string::npos;
+    return at == std::string::npos ? form.param_close : form.param_close.substr(at);
+}
+
 std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptions& opt, std::string& err) {
     const ToolForm& form = tool_form();
     if (form.call_open.empty()) {
@@ -570,7 +579,10 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             continue;
         }
         const bool split_mids = form.param_mid_text != form.param_mid_value;
-        const std::string& tclose = form.param_close_text.empty() ? form.param_close : form.param_close_text;
+        const std::string tclose = form.param_close_text.empty() ? text_close(form) : form.param_close_text;
+        // The text branch of a text-or-object union keeps the form's full close: the leading '{' of such a value
+        // belongs to the JSON branch, so its own close must not begin at the tag the free text may hold.
+        const std::string uclose = form.param_close_text.empty() ? form.param_close : form.param_close_text;
         std::vector<std::string> req_items, opt_items, req_items_strict;
         struct ParamItem { std::string name, rule; bool req; };
         std::vector<ParamItem> all_items;
@@ -666,11 +678,14 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                     err = "tools: " + nm->s + "." + m.first + ": no rule";
                     return "";
                 }
-                const std::string& pclose = raw ? tclose : form.param_close;
+                // The close begins at the tag only for a free-text value, which absorbs the line break before it; an
+                // enum, a choice list and a JSON branch write that line break themselves and need the full close.
+                const bool free_val = raw && value == text_rule;
+                const std::string& pclose = free_val ? tclose : form.param_close;
                 const std::string item_rule =
                     mixed_split
                         ? "(" + literal(form.param_open + m.first + form.param_mid_text) + " " +
-                              (split_mids ? text_rule : object_text_rule) + " " + literal(tclose) +
+                              (split_mids ? text_rule : object_text_rule) + " " + literal(uclose) +
                               " | " + literal(form.param_open + m.first + form.param_mid_value) + " " + value + " " +
                               literal(form.param_close) + ")"
                         : literal(form.param_open + m.first + (raw ? form.param_mid_text : form.param_mid_value)) + " " + value + " " +
@@ -684,7 +699,8 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                         if (strict_rule.empty()) strict_rule = free_text_rule(c, form, true, reserve_object);
                         if (strict_rule.empty()) strict_rule = reserve_object ? object_text_rule : text_rule;
                         item_strict = mixed_split
-                            ? "(" + literal(form.param_open + m.first + form.param_mid_text) + " " + strict_rule + " " + literal(tclose) +
+                            ? "(" + literal(form.param_open + m.first + form.param_mid_text) + " " + strict_rule + " " +
+                                  literal(uclose) +
                                   " | " + literal(form.param_open + m.first + form.param_mid_value) + " " + value + " " +
                                   literal(form.param_close) + ")"
                             : literal(form.param_open + m.first + form.param_mid_text) + " " + strict_rule + " " + literal(pclose);
@@ -751,8 +767,9 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             if (extra_split) {
                 return c.add_rule(fn_id + "-extra-param",
                                   literal(form.param_open) + " " + name + " (" + literal(form.param_mid_text) + " " +
-                                      text_rule + " " + literal(tclose) + " | " + literal(form.param_mid_value) + " " +
-                                      extra_value + " " + literal(form.param_close) + ")");
+                                      text_rule + " " + literal(uclose) + " | " +
+                                      literal(form.param_mid_value) + " " + extra_value + " " +
+                                      literal(form.param_close) + ")");
             }
             const std::string& pclose = extra_raw ? tclose : form.param_close;
             return c.add_rule(fn_id + "-extra-param",
