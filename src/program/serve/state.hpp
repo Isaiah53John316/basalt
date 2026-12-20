@@ -598,6 +598,7 @@ public:
     int64_t dc_rounds_ = 0;
     DraftCounts dc_counts_;
     DraftCuts cut_counts_;   ///< where the rounds' proposed draft rows were cut, since the last funnel line
+    bool cut_count_on_ = false;   ///< this round feeds cut_counts_: only the rounds the funnel counts candidates from
     DraftCost draft_costs_[9]{};       ///< a round's draft rows priced from the windows' calibrated cost model
     std::vector<basalt::kernels::SamplerParams> slot_sampling{};
     void slot_window_begin(int b, SlotWin& w, int limit);

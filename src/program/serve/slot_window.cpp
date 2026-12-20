@@ -47,7 +47,12 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     const int own = s.own_window(sl.dprob, sl.n_dr);
     const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
     w.T = std::max(1, std::min(is_tree ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
-    if (w.T - 1 < sl.n_dr) cut_counts_.window += sl.n_dr - (w.T - 1);
+    // The window-width cut: the rows the window could not hold, below the drafts that reached it (the limit's draft
+    // capacity). Earlier stages already counted the rows they cut from n_dr, so this counts only the residual.
+    if (cut_count_on_) {
+        const int reach = std::min(sl.n_dr, limit - 1);
+        if (w.T - 1 < reach) cut_counts_.window += reach - (w.T - 1);
+    }
     w.from_sfx = false;
     w.from_grammar = false;
     w.n_neural = 0;
@@ -92,9 +97,14 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             w.from_grammar = true;
             grammar_added = gr.added;
             if (!w.from_sfx) w.n_neural = gr.kept;
-            cut_counts_.grammar += n_in - gr.kept;
+            if (cut_count_on_) {
+                cut_counts_.grammar += n_in - gr.kept;
+                if (w.from_sfx) cut_counts_.grammar += gr.kept;   // a lookup window verifies none of them
+            }
         }
     }
+    // A pure lookup window verifies none of its neural drafts; that gap is a non-neural row like a grammar prune's.
+    if (cut_count_on_ && w.from_sfx && !w.from_grammar) cut_counts_.grammar += w.T - 1;
     w.win.resize((size_t) T);
     w.out.assign((size_t) T, -1);
     w.d = {};
@@ -404,19 +414,13 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     basalt::core::progress_beat();
     if (w.drafting) {
         const int max_n = std::min(s.max_window() - 1, (int) std::size(sl.dr));
-        int need_declined = 0;
-        const auto need = [&](const float* c, int j, int m) {
-            const bool ok = (j == 0 && sl.sfx) || w.confident || bpolicy->may_verify(c, j, m);
-            if (!ok) ++need_declined;
-            return ok;
-        };
+        const auto need = [&](const float* c, int j, int m) { return (j == 0 && sl.sfx) || w.confident || bpolicy->may_verify(c, j, m); };
         const Clock::time_point draft0 = Clock::now();
         if (const basalt::model::Result r = s.draft_end(sl.dr, sl.dprob, max_n, sl.n_dr, need); !r.ok()) {
             std::printf("ERR %s\n", r.message.c_str());
             return false;
         }
         gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - draft0).count();
-        cut_counts_.confidence += need_declined;
         // a lone slot as the solo loop: confident drafts that re-enter text the conversation holds go on from it (prompt lookup)
         if (lone_round && sl.sfx && sl.n_dr >= 4 && sl.n_dr < max_n) {
             double joint = 1.0;

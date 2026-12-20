@@ -521,6 +521,7 @@ public:
         std::stable_sort(marg.begin(), marg.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
         const int room = std::max(0, std::min((int) marg.size(), cap - n));
         int take = room;
+        int reuse_cut = 0;
         if (!ok_) {
             if (rounds_ % 4 == 0 && room > 0) take = (int) (rng() % (uint32_t) (room + 1));
         } else {
@@ -542,13 +543,17 @@ public:
                 }
                 previous = v;
             }
-            if (cuts) cuts->confidence += room - take;   // the marginals below the pay point, skipped
             if (reuse && take > 0 && reuse_window_width(n + take, last_rows_, smaller, best)) {
                 --take;
-                if (cuts) cuts->budget += 1;
+                reuse_cut = 1;
             }
         }
-        if (cuts) cuts->budget += (cap - n) - take;
+        // The rows shares drops, split by the term that dropped them: marginals past the round's cap, the reuse width
+        // trim, and the marginals below the pay point. They are disjoint and sum to marg.size() - take.
+        if (cuts) {
+            cuts->budget += (int) marg.size() - room + reuse_cut;
+            cuts->confidence += room - take - reuse_cut;
+        }
         for (int m = 0; m < take; ++m) ++out[(size_t) marg[(size_t) m].second];
         return out;
     }

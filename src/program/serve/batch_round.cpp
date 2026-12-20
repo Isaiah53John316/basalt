@@ -228,6 +228,7 @@ bool Runtime::batch_round() {
     // counted here rather than in dispatch(), so the prompt reads' next_batch_window rounds are counted too
     if (round_end_.time_since_epoch().count() != 0)
         gap_between_ms += std::chrono::duration<double, std::milli>(Clock::now() - round_end_).count();
+    cut_count_on_ = false;   // only the rounds the funnel counts candidates from feed cut_counts_
     struct RoundOut {
         Runtime& rt;
         ~RoundOut() { rt.round_end_ = Clock::now(); }   // the round ends on the way out, at any return point
@@ -272,7 +273,7 @@ bool Runtime::batch_round() {
                 const int lim = model.window_limit(sl.p);
                 const int64_t room = slot_context(slots_in[(size_t) i]) - sl.p;
                 int feasible = feasible_drafts(sl.n_dr, most, lim, room);
-                note_feasible_cut(cut_counts_, sl.n_dr, feasible, most, lim, room);
+                if (cut_count_on_) note_feasible_cut(cut_counts_, sl.n_dr, feasible, most, lim, room);
                 // A slot can decline rows after the allocation. For tuned windows
                 // reserve those rows for other slots before pricing the round.
                 if (price != 1.0f && feasible > 0) {
@@ -280,7 +281,7 @@ bool Runtime::batch_round() {
                     if (own > 0) {
                         const int before = feasible;
                         feasible = std::min(feasible, own - 1);
-                        cut_counts_.budget += before - feasible;
+                        if (cut_count_on_) cut_counts_.budget += before - feasible;
                     }
                 }
                 joint[(size_t) i].reserve((size_t) feasible);
@@ -288,7 +289,8 @@ bool Runtime::batch_round() {
                 for (int k = 0; k < feasible; ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
             }
             const std::vector<int> share = draft_costs_[cost_bin(slots_in, total_act)].shares(
-                joint, most, cap, price, slot_session(slots_in.front()).full_draft_windows(total_act), &cut_counts_);
+                joint, most, cap, price, slot_session(slots_in.front()).full_draft_windows(total_act),
+                cut_count_on_ ? &cut_counts_ : nullptr);
             per_slot_cap = most;
             for (int i = 0; i < n_local; ++i) {
                 wins[(size_t) i].confident = true;
@@ -301,7 +303,8 @@ bool Runtime::batch_round() {
                 slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], per_slot_cap);
                 rows[(size_t) i] = wins[(size_t) i].T;
             }
-            const std::vector<int> share = batch_fair_shares(rows, std::max(n_local, cap * n_local / std::max(1, total_act)), &cut_counts_);
+            const std::vector<int> share =
+                batch_fair_shares(rows, std::max(n_local, cap * n_local / std::max(1, total_act)), cut_count_on_ ? &cut_counts_ : nullptr);
             for (int i = 0; i < n_local; ++i)
                 if (share[(size_t) i] < rows[(size_t) i]) {
                     slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], share[(size_t) i]);
@@ -317,7 +320,7 @@ bool Runtime::batch_round() {
                 slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], per_slot_cap);
                 rows[(size_t) i] = wins[(size_t) i].T;
             }
-            const std::vector<int> share = batch_fair_shares(rows, row_cap, &cut_counts_);
+            const std::vector<int> share = batch_fair_shares(rows, row_cap, cut_count_on_ ? &cut_counts_ : nullptr);
             for (int i = 0; i < n_local; ++i)
                 if (share[(size_t) i] < rows[(size_t) i]) {
                     slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], share[(size_t) i]);
@@ -334,7 +337,8 @@ bool Runtime::batch_round() {
                 for (int k = 0; k < max_k; ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
             }
             const std::vector<int> share =
-                confident ? batch_confident_shares(joint, (int) bs.size(), cap, total_act, &cut_counts_) : batch_shares(joint, cap);
+                confident ? batch_confident_shares(joint, (int) bs.size(), cap, total_act, cut_count_on_ ? &cut_counts_ : nullptr)
+                          : batch_shares(joint, cap);
             for (int i = 0; i < n_local; ++i) {
                 wins[(size_t) i].confident = confident;
                 slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], std::min(share[(size_t) i], per_slot_cap));
@@ -602,6 +606,11 @@ bool Runtime::batch_round() {
         const std::pair<int, int> ex = slot_session(act[0]).routed_experts();
         dcost.set_experts(ex.first, ex.second);
     }
+    // Count actual candidates handed to the scheduler, not anchors, prompt
+    // rows, suffix substitutions or grammar extensions. Ignore split pipelines.
+    // The cut tally feeds the same funnel line, so it only runs on these rounds.
+    const bool count_drafts = dcost_on && n_act > 1 && !any_reading && slot_session(act[0]).full_draft_windows(n_act);
+    cut_count_on_ = count_drafts;
     // DraftCost prices each draft row against a single-window t(R) = a + b R + c U(R) model (pruning down to 1 row/slot
     // whenever drafts do not pay), so it supersedes both the coarse SpecPolicy on/off switch and GroupPolicy splitting.
     const bool bandits = measured && !dcost_on;
@@ -669,7 +678,7 @@ bool Runtime::batch_round() {
         for (const size_t i : group) total += rows[i];
         const int target = slot_session(act[0]).window_rows_class(total);
         if (target >= total) continue;
-        cut_counts_.graphclass += total - target;
+        if (cut_count_on_) cut_counts_.graphclass += total - target;
         std::vector<int> want(rows);
         for (int over = total - target; over > 0; --over) {
             size_t best = SIZE_MAX;
@@ -691,9 +700,6 @@ bool Runtime::batch_round() {
                           gpolicy.describe().c_str(), spolicy.describe().c_str());
     if (dcost_on && n_act > 1 && ++dc_rounds_ % 256 == 0)
         basalt::log::info("basalt batch", "draft cost: active=%d depth_bin=%d %s", n_act, cost_index / 3, dcost.describe().c_str());
-    // Count actual candidates handed to the scheduler, not anchors, prompt
-    // rows, suffix substitutions or grammar extensions. Ignore split pipelines.
-    const bool count_drafts = dcost_on && n_act > 1 && !any_reading && slot_session(act[0]).full_draft_windows(n_act);
     if (count_drafts) {
         const float price = slot_session(act[0]).draft_row_price();
         if (dc_counts_.price != price) dc_counts_ = {};
@@ -786,11 +792,9 @@ bool Runtime::batch_round() {
             // bound drafted tokens to what a slot's share of the batch window can verify next round; a confident round's
             // slots draft the most the rule may take, or, when every slot's least drafts pass the cap, the even share
             // batch_confident_shares leaves each
-            const int want0 = wins[i].want;
             if (confident && wins[i].want > 0)
                 wins[i].want = n_act * (kSpecMin + 1) > cap ? std::max(0, (cap + n_act - 1) / n_act - 1) : kSpecMax;
             else wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
-            if (wins[i].want < want0) cut_counts_.budget += want0 - wins[i].want;
             // (with no draft row next round the slot keeps this round's ask: its chain still advances its draft K/V)
             if (wins[i].want > 0 && full_windows && !draft_cost_on() && next_most > 0) wins[i].want = next_most;
             if (wins[i].want > 0) {
