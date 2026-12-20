@@ -25,6 +25,13 @@ int main() {
         for (int i = 0; i < taken; ++i) { expected[ref[i].second] = 1; rows += ref[i].first; }
         CHECK(sel.finish(k, actual) == rows && actual == taken && mask == expected);
     }
+    // the contract constants, generated from data/live_tuning.json by tools/live_tuning_gen.py
+    CHECK(kLivePollMs == 500 && kLiveMaxBytes == 1024);
+    CHECK(kLiveAggressionMin == 0 && kLiveAggressionMax == 100 && kLiveAggressionDefault == 50);
+    CHECK(kLivePriceStep == 0.015f);
+    CHECK(kLiveMoeCfgMin == 0 && kLiveMoeCfgMax == 5);
+    CHECK(kLiveHc2ctaMin == 0 && kLiveHc2ctaMax == 2);
+    CHECK(kLiveMidDbMin == 0 && kLiveMidDbMax == 3);
     LiveSettings s;
     auto parse = [&](const std::string& v) { return LiveSettings::parse(v, 16, 12, 6, 262144, s); };
     CHECK(parse(R"({"spec":"auto","pool-workers":"auto","prefill-cpu-share":"auto","max-running":6,"max-context":262144})"));

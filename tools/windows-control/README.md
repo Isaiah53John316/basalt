@@ -4,7 +4,7 @@ Optional control panel for the experimental single-GPU Qwen4 branch based on Bas
 
 ## Layout
 
-Copy the BAT and PowerShell files together into a dedicated installation directory. Keep the compiled distribution including bin/basalt.exe and serve/ under runtime/basalt-v0.7.3-integration/. The launcher also accepts runtime/basalt-v0.7.3-live/ as a fallback when Integration is absent. Use a matching build from this branch for the experiments. Provide venv/Scripts/python.exe with Basalt dependencies, the CUDA 13 cuBLAS and cuBLASLt DLLs in cuda13/, and optionally FFmpeg DLLs in ffmpeg/9.1/bin/. The launcher expects the shared KV option below. Removing it selects an optional stock runtime at runtime/basalt-v0.7.3-windows-x64/.
+Copy the BAT, PowerShell and live_tuning.json files together into a dedicated installation directory. live_tuning.json is generated from data/live_tuning.json by tools/live_tuning_gen.py; the panel and the launcher read their aggressiveness and knob ranges and defaults from it. Keep the compiled distribution including bin/basalt.exe and serve/ under runtime/basalt-v0.7.3-integration/. The launcher also accepts runtime/basalt-v0.7.3-live/ as a fallback when Integration is absent. Use a matching build from this branch for the experiments. Provide venv/Scripts/python.exe with Basalt dependencies, the CUDA 13 cuBLAS and cuBLASLt DLLs in cuda13/, and optionally FFmpeg DLLs in ffmpeg/9.1/bin/. The launcher expects the shared KV option below. Removing it selects an optional stock runtime at runtime/basalt-v0.7.3-windows-x64/.
 
 Create basalt_config.json alongside the scripts. This example targets one Qwen4 pack with DFlash2, a 16 GiB GPU and substantial host memory. Adjust both absolute paths, memory and concurrency for the installation.
 

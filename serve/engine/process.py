@@ -90,6 +90,7 @@ from serve.engine.process_slots import EngineSlots
 from serve.engine.process_batch import EngineBatch
 from serve.engine.process_batch import SLOT_MARGIN  # noqa: F401
 from serve.engine.process_solo import EngineSolo
+from serve.engine.live_spec import AGG_DEFAULT, AGG_MAX, AGG_MIN, KNOB_MAX, MAX_BYTES, POLL_S
 
 
 # A running request whose engine prints nothing for this long is out of step: the engine is ended and the request
@@ -133,11 +134,11 @@ class LiveLimits:
         try:
             if now < self.after:
                 return self.current
-            self.after = now + 0.5
+            self.after = now + POLL_S
             try:
                 with open(self.path, 'rb') as f:
-                    raw = f.read(1025)
-                if len(raw) > 1024:
+                    raw = f.read(MAX_BYTES + 1)
+                if len(raw) > MAX_BYTES:
                     raise ValueError
                 pairs = json.loads(raw.decode('utf-8-sig'), object_pairs_hook=list)
                 if not raw.decode('utf-8-sig').lstrip().startswith('{') or not 5 <= len(pairs) <= 9:
@@ -147,8 +148,8 @@ class LiveLimits:
                            'draft-aggressiveness', 'moe-cfg', 'hc-2cta', 'mid-db'}
                 if len(data) != len(pairs) or not set(data) <= allowed:
                     raise ValueError
-                level = data.get('draft-aggressiveness', 50)
-                if type(level) is not int or not 0 <= level <= 100:
+                level = data.get('draft-aggressiveness', AGG_DEFAULT)
+                if type(level) is not int or not AGG_MIN <= level <= AGG_MAX:
                     raise ValueError
                 for key, lo, hi in (('spec', 1, self.spec), ('pool-workers', 1, self.workers),
                                     ('max-running', 1, self.slots), ('max-context', 128, self.ctx),
@@ -160,7 +161,7 @@ class LiveLimits:
                         raise ValueError
                     if not lo <= value <= hi:
                         raise ValueError
-                for key, hi in (('moe-cfg', 5), ('hc-2cta', 2), ('mid-db', 3)):
+                for key, hi in KNOB_MAX.items():
                     if key in data and (type(data[key]) is not int or not 0 <= data[key] <= hi):
                         raise ValueError
                 limits = data['max-running'], data['max-context']

@@ -2,9 +2,17 @@
 import json
 from pathlib import Path
 import tempfile
+import time
 import unittest
 
+from serve import ROOT
 from serve.engine.process import LiveLimits, ProcessEngine
+
+# The contract the engine and the panel share, data/live_tuning.json; the boundary cases below are
+# driven from it so the suite and the spec cannot drift apart.
+SPEC = json.loads((ROOT / "data" / "live_tuning.json").read_text(encoding="utf-8"))
+AGG = SPEC["draft_aggressiveness"]
+KNOBS = SPEC["knobs"]
 
 
 class LiveAdmissionTests(unittest.TestCase):
@@ -57,6 +65,12 @@ class LiveAdmissionTests(unittest.TestCase):
             live.after = 0
             self.assertEqual(live.read(), (4, 131072))
             self.assertTrue(live.invalid)
+        self.put({**self.data, "max-running": 4, "draft-aggressiveness": AGG["max"]})
+        self.assertEqual(live.read(), (4, 131072))
+        self.assertFalse(live.invalid)
+        self.put({**self.data, "max-running": 4, "draft-aggressiveness": AGG["max"] + 1})
+        self.assertEqual(live.read(), (4, 131072))
+        self.assertTrue(live.invalid)
 
     def test_kernel_knobs(self):
         live = self.engine.live_limits
@@ -68,6 +82,31 @@ class LiveAdmissionTests(unittest.TestCase):
             self.put({**self.data, key: value})
             self.assertEqual(live.read(), (1, 131072))
             self.assertTrue(live.invalid)
+        for key, knob in KNOBS.items():
+            self.put({**self.data, key: knob["max"]})
+            self.assertEqual(live.read(), (1, 131072))
+            self.assertFalse(live.invalid)
+            self.put({**self.data, key: knob["max"] + 1})
+            self.assertEqual(live.read(), (1, 131072))
+            self.assertTrue(live.invalid)
+
+    def test_file_cap(self):
+        live = self.engine.live_limits
+        doc = json.dumps(self.data)
+        self.path.write_text(doc + " " * (SPEC["max_bytes"] - len(doc)), encoding="utf-8")
+        live.after = 0
+        self.assertEqual(live.read(), (1, 131072))
+        self.assertFalse(live.invalid)
+        self.path.write_text(doc + " " * (SPEC["max_bytes"] + 1 - len(doc)), encoding="utf-8")
+        live.after = 0
+        self.assertEqual(live.read(), (1, 131072))
+        self.assertTrue(live.invalid)
+
+    def test_poll_interval(self):
+        live = self.engine.live_limits
+        live.read()
+        self.assertGreater(live.after, time.monotonic())
+        self.assertLessEqual(live.after - time.monotonic(), SPEC["poll_ms"] / 1000.0)
 
     def test_retain_last_valid_document(self):
         live = self.engine.live_limits

@@ -11,18 +11,17 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include "live_tuning_contract.inc"
 
 namespace basalt::models::qwen4exp::serve {
-// The live-tuning contract is mirrored, not shared: these defaults and ranges (aggression
-// 0..100 default 50, the 0.015 price step, knob ranges 5/2/3) also live in
-// serve/engine/process.py, tools/windows-control/{Basalt-Control,Start-Basalt}.ps1 and
-// tools/windows-control/README.md. They are deliberately duplicated; the two test suites
-// (tests/models/qwen4exp/live_tuning_test.cpp, serve/tests/test_live_limits.py) pin them
-// together. Change one side and change the rest.
+// The live-tuning contract is declared once in data/live_tuning.json; the constants above are generated
+// from it by tools/live_tuning_gen.py. serve/engine/process.py and the tools/windows-control scripts read
+// the same spec; the two test suites (tests/models/qwen4exp/live_tuning_test.cpp,
+// serve/tests/test_live_limits.py) pin it together.
 struct LiveSettings {
     int spec = 0, workers = 0;   // zero means auto (numeric zero is invalid)
-    int aggression = 50;  // 0..100, old snapshots retain the original price
-    float row_price() const { return 1.0f + (50 - aggression) * 0.015f; }
+    int aggression = kLiveAggressionDefault;  // 0..100, old snapshots retain the original price
+    float row_price() const { return 1.0f + (kLiveAggressionDefault - aggression) * kLivePriceStep; }
     double share = -1;           // negative means auto
     int moe_cfg = -1, hc_2cta = -1, mid_db = -1;   // negative means absent: the --exp gate or the default answers
     static bool parse(std::string_view text, int max_spec, int pool, int slots, int64_t ctx, LiveSettings& out) {
@@ -55,7 +54,8 @@ struct LiveSettings {
             if (p == end || *p < '0' || *p > '9' || (*p == '0' && p + 1 != end && p[1] >= '0' && p[1] <= '9')) return false;
             if (key == 32) {
                 auto r = std::from_chars(p, end, tmp.aggression);
-                if (r.ec != std::errc{} || tmp.aggression < 0 || tmp.aggression > 100) return false;
+                if (r.ec != std::errc{} || tmp.aggression < kLiveAggressionMin || tmp.aggression > kLiveAggressionMax)
+                    return false;
                 q.i += (size_t) (r.ptr - p);
             } else if (key == 4) {
                 auto r = std::from_chars(p, end, tmp.share);
@@ -64,7 +64,8 @@ struct LiveSettings {
             } else if (key >= 64) {
                 int& v = key == 64 ? tmp.moe_cfg : key == 128 ? tmp.hc_2cta : tmp.mid_db;
                 auto r = std::from_chars(p, end, v);
-                if (r.ec != std::errc{} || v < 0 || v > (key == 64 ? 5 : key == 128 ? 2 : 3)) return false;
+                if (r.ec != std::errc{} || v < (key == 64 ? kLiveMoeCfgMin : key == 128 ? kLiveHc2ctaMin : kLiveMidDbMin)
+                    || v > (key == 64 ? kLiveMoeCfgMax : key == 128 ? kLiveHc2ctaMax : kLiveMidDbMax)) return false;
                 q.i += (size_t) (r.ptr - p);
             } else {
                 int& v = key == 1 ? tmp.spec : tmp.workers;

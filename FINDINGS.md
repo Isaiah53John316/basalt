@@ -65,7 +65,8 @@ load on the current build.
 
 - Confirm `floor_bind` empirically (needs a workload that produces timed window lines).
 - A load that actually hits the active-slot confluence (none found yet).
-- VRAM headroom: loans under free VRAM; evictions/elastic backs — a residency/tuning follow-up.
+- ~~VRAM headroom~~ — done (`2e4d041a8`): `--exp loan_headroom` caps a read's cache-slot loan to
+  free VRAM minus (vram_reserve + 1 GiB), so a big read loans only what fits instead of evicting.
 - ~~Full-width draft dead weight~~ — done (`b2ab6f618`): `--exp width_policy` caps full-width drafts
   when the interval's match rate < 0.5. Note the observed busy interval is 48/51 (~0.94), so it does
   not engage there; it is a guard for when full-width genuinely rarely matches.

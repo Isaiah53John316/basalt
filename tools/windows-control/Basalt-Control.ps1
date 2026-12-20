@@ -6,6 +6,9 @@ $base = $PSScriptRoot
 $mainFile = Join-Path $base 'basalt_config.json'
 
 $liveFile = Join-Path $base 'basalt_tuning.json'
+# The live-tuning contract (aggression range and default, knob ranges) is declared once in
+# data/live_tuning.json; this copy is generated from it by tools/live_tuning_gen.py.
+$spec = Get-Content -LiteralPath (Join-Path $base 'live_tuning.json') -Raw | ConvertFrom-Json
 $utf8 = [Text.UTF8Encoding]::new($false)
 $inv = [Globalization.CultureInfo]::InvariantCulture
 [xml]$layout = @'
@@ -177,15 +180,15 @@ function Add-Setting($section,$key,$title,$desc,$kind,$lo=0,$hi=1,$quick=''){
     [void]$panels[$section].Children.Add($row)
 }
 Add-Setting 0 'live.spec' 'Verification window' '1 to 8 rows including the anchor. Auto follows draft acceptance per slot.' 'aint' 1 8 auto
-Add-Setting 0 'live.draft-aggressiveness' 'Draft aggressiveness' '0 to 100. 50 keeps the original policy. Higher values try more draft rows within the window. Try 65, then compare elapsed time.' 'int' 0 100 '50'
+Add-Setting 0 'live.draft-aggressiveness' 'Draft aggressiveness' '0 to 100. 50 keeps the original policy. Higher values try more draft rows within the window. Try 65, then compare elapsed time.' 'int' $spec.draft_aggressiveness.min $spec.draft_aggressiveness.max ([string]$spec.draft_aggressiveness.default)
 Add-Setting 0 'live.pool-workers' 'Expert workers' 'Auto learns separate worker counts for 1, 2-3 and 4+ active slots.' 'aint' 1 128 auto
 Add-Setting 0 'live.prefill-cpu-share' 'Prefill CPU share' 'Auto balances CPU and GPU time and adjusts prompt chunks during shared decode. A fixed share is 0 to 1.' 'afloat' 0 1 auto
 Add-Setting 0 'live.max-running' 'Concurrent requests' 'Queue extra requests. All slots remain available for prefix reuse.' 'int' 1 256
 Add-Setting 0 'live.max-context' 'Context per request' 'Total tokens for input and output. Minimum 128.' 'int' 128 1048576
 $knobDefaults=@{'moe-cfg'=0;'hc-2cta'=2;'mid-db'=2}   # single source of truth for the three kernel-knob defaults
-Add-Setting 0 'live.moe-cfg' 'MoE tile shape' '0 keeps the default tile shapes. 1-5 pick the 5060 Ti-tuned gate/up and down shapes. Takes effect at the next kernel launch.' 'int' 0 5 $knobDefaults['moe-cfg']
-Add-Setting 0 'live.hc-2cta' 'Head-compute CTA mode' '0, 1 or 2: the two-CTA head-compute mode. Takes effect at the next kernel launch.' 'int' 0 2 $knobDefaults['hc-2cta']
-Add-Setting 0 'live.mid-db' 'Mid-chain double buffer' 'Bit 1 double-buffers the 2048-wide int8-row output halves. Takes effect at the next kernel launch.' 'int' 0 3 $knobDefaults['mid-db']
+Add-Setting 0 'live.moe-cfg' 'MoE tile shape' '0 keeps the default tile shapes. 1-5 pick the 5060 Ti-tuned gate/up and down shapes. Takes effect at the next kernel launch.' 'int' $spec.knobs.'moe-cfg'.min $spec.knobs.'moe-cfg'.max $knobDefaults['moe-cfg']
+Add-Setting 0 'live.hc-2cta' 'Head-compute CTA mode' '0, 1 or 2: the two-CTA head-compute mode. Takes effect at the next kernel launch.' 'int' $spec.knobs.'hc-2cta'.min $spec.knobs.'hc-2cta'.max $knobDefaults['hc-2cta']
+Add-Setting 0 'live.mid-db' 'Mid-chain double buffer' 'Bit 1 double-buffers the 2048-wide int8-row output halves. Takes effect at the next kernel launch.' 'int' $spec.knobs.'mid-db'.min $spec.knobs.'mid-db'.max $knobDefaults['mid-db']
 Add-Setting 1 'model.model' 'Local checkpoint' 'Existing .basalt file. No downloads.' 'file'
 Add-Setting 1 'model.alias' 'API model ID' 'Match the ID used in OpenCode.' 'text'
 Add-Setting 1 'model.drafter' 'Draft method' 'dflash2 or mtp. Live draft, worker and CPU share controls require dflash2.' 'enum' 'dflash2|mtp'
@@ -286,7 +289,7 @@ function Read-Field($key) {
 function Read-LiveSettings {
     $settings=$rawLive|ConvertFrom-Json
     if($null -eq $settings.PSObject.Properties['draft-aggressiveness']){
-        $settings|Add-Member -NotePropertyName 'draft-aggressiveness' -NotePropertyValue 50
+        $settings|Add-Member -NotePropertyName 'draft-aggressiveness' -NotePropertyValue $spec.draft_aggressiveness.default
     }
     foreach($k in $knobDefaults.Keys){
         if($null -eq $settings.PSObject.Properties[$k]){

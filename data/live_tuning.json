@@ -1,0 +1,10 @@
+{
+  "poll_ms": 500,
+  "max_bytes": 1024,
+  "draft_aggressiveness": {"min": 0, "max": 100, "default": 50, "price_step": 0.015},
+  "knobs": {
+    "moe-cfg": {"min": 0, "max": 5},
+    "hc-2cta": {"min": 0, "max": 2},
+    "mid-db": {"min": 0, "max": 3}
+  }
+}

@@ -120,6 +120,9 @@ jobs:
       # data/flags.toml declares every flag; a file written from it that was edited by hand or is older than it fails here
       - name: Flag table
         run: python tools/flags/gen.py --check
+      # data/live_tuning.json declares the live-tuning contract; a file written from it that is stale fails here
+      - name: Live tuning contract
+        run: python tools/live_tuning_gen.py --check
       - name: Python tests
         run: python -m pytest -n auto --dist worksteal -q
       # each xdist worker writes its threads' stacks to a file when it has run for 10 minutes (conftest.py)

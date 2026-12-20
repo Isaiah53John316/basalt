@@ -37,8 +37,8 @@ void Engine::tune_boundary(bool decode, int running) {
     int want = pool.active_workers();
     bool reset = false;
     if (now >= live.poll_after) {
-        live.poll_after = now + std::chrono::milliseconds(500);
-        char buf[1025];
+        live.poll_after = now + std::chrono::milliseconds(kLivePollMs);
+        char buf[kLiveMaxBytes + 1];
         std::string text;
         if (auto* f = basalt::platform::open_file_utf8(o.live_tuning_file, "rb")) {
             const size_t n = std::fread(buf, 1, sizeof buf, f);
