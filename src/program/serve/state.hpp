@@ -597,6 +597,7 @@ public:
     SpecPolicy spolicy{};    ///< whether a round's slots draft, from the rounds' measured tokens a ms
     int64_t dc_rounds_ = 0;
     DraftCounts dc_counts_;
+    DraftCuts cut_counts_;   ///< where the rounds' proposed draft rows were cut, since the last funnel line
     DraftCost draft_costs_[9]{};       ///< a round's draft rows priced from the windows' calibrated cost model
     std::vector<basalt::kernels::SamplerParams> slot_sampling{};
     void slot_window_begin(int b, SlotWin& w, int limit);

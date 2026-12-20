@@ -41,10 +41,26 @@ struct DraftCounts {
     }
 };
 
+// Where a round's proposed draft rows were cut, since the last report.
+struct DraftCuts {
+    int64_t budget = 0, confidence = 0, context = 0, outlimit = 0, fairness = 0, window = 0, grammar = 0, graphclass = 0;
+};
+
 // Do not spend the round's shared verification rows on drafts a live cap or context will discard.
 inline int feasible_drafts(int proposed, int most, int limit, int64_t room) {
     return (int) std::max<int64_t>(0, std::min<int64_t>({proposed, most - 1, limit > 0 ? limit - 1 : most - 1,
                                                        room > 0 ? room - 1 : 0}));
+}
+
+/// The rows feasible_drafts cut from `proposed`, to the bucket of the term that bound them.
+inline void note_feasible_cut(DraftCuts& cuts, int proposed, int feasible, int most, int limit, int64_t room) {
+    if (feasible >= proposed) return;
+    const int by_window = most - 1;
+    const int by_out = limit > 0 ? limit - 1 : by_window;
+    const int by_ctx = room > 0 ? (int) (room - 1) : 0;
+    if (by_window <= by_out && by_window <= by_ctx) cuts.window += proposed - feasible;
+    else if (by_out <= by_ctx) cuts.outlimit += proposed - feasible;
+    else cuts.context += proposed - feasible;
 }
 
 /// The drafts to ask for the next window: up to one more than the window just verified used (at least 2), so a chained
@@ -90,7 +106,7 @@ constexpr int kSpecMin = 2, kSpecMax = 4;
 /// then a row at a time from the slot with most, the later slot on a tie, down to one each. With more slots than rows
 /// each may take the cap.
 inline std::vector<int> batch_confident_shares(const std::vector<std::vector<double>>& joint, int slots, int cap,
-                                               int active_slots = 0) {
+                                               int active_slots = 0, DraftCuts* cuts = nullptr) {
     const size_t n = joint.size();
     if (n == 0) return {};
     if ((int) n > cap) return std::vector<int>(n, cap);
@@ -101,6 +117,8 @@ inline std::vector<int> batch_confident_shares(const std::vector<std::vector<dou
     for (size_t i = 0; i < n; ++i) {
         int k = 0;
         while (k < kSpecMax && k < (int) joint[i].size() && (joint[i][(size_t) k] > theta || k < kSpecMin)) ++k;
+        if (cuts && k >= kSpecMin && k < kSpecMax && k < (int) joint[i].size() && joint[i][(size_t) k] <= theta)
+            cuts->confidence += std::min(kSpecMax, (int) joint[i].size()) - k;
         rows[i] = 1 + k;
         total += rows[i];
     }
@@ -111,6 +129,7 @@ inline std::vector<int> batch_confident_shares(const std::vector<std::vector<dou
         if (worst == n) break;
         --rows[worst];
         --total;
+        if (cuts) cuts->budget += 1;
     }
     while (total > cap) {
         size_t most = 0;
@@ -118,6 +137,7 @@ inline std::vector<int> batch_confident_shares(const std::vector<std::vector<dou
             if (rows[i] >= rows[most]) most = i;
         --rows[most];
         --total;
+        if (cuts) cuts->fairness += 1;
     }
     return rows;
 }
@@ -127,7 +147,7 @@ inline std::vector<int> batch_confident_shares(const std::vector<std::vector<dou
 /// rows are shared max-min fairly (the windows wanting least are served in full, the others split what is left evenly, a
 /// remainder row going to the window wanting less, then the earlier slot), so no slot is held to one row while another
 /// takes the pass. With more slots than rows each may take the cap.
-inline std::vector<int> batch_fair_shares(const std::vector<int>& want, int cap) {
+inline std::vector<int> batch_fair_shares(const std::vector<int>& want, int cap, DraftCuts* cuts = nullptr) {
     const size_t n = want.size();
     if (n == 0) return {};
     if ((int) n > cap) return std::vector<int>(n, cap);
@@ -141,6 +161,14 @@ inline std::vector<int> batch_fair_shares(const std::vector<int>& want, int cap)
         const int share = std::max(1, (left + rest - 1) / rest);
         rows[ord[k]] = std::max(1, std::min(want[ord[k]], share));
         left -= rows[ord[k]];
+    }
+    if (cuts) {
+        int64_t wanted = 0, given = 0;
+        for (size_t i = 0; i < n; ++i) {
+            wanted += want[i];
+            given += rows[i];
+        }
+        cuts->fairness += wanted - given;
     }
     return rows;
 }
@@ -482,7 +510,8 @@ public:
     /// Every slot's rows (one at least, `most` at most) from each slot's chances that its drafts 1.. are all accepted
     /// (joint[i][j], falling in j): the drafts taken in order of their chance while the expected tokens a ms grow.
     /// rounds_: the calls so far, for the exploration rounds before the fit holds.
-    std::vector<int> shares(const std::vector<std::vector<double>>& joint, int most, int cap, double price = 1.0, bool reuse = false) {
+    std::vector<int> shares(const std::vector<std::vector<double>>& joint, int most, int cap, double price = 1.0, bool reuse = false,
+                            DraftCuts* cuts = nullptr) {
         const int n = (int) joint.size();
         std::vector<int> out((size_t) n, 1);
         ++rounds_;
@@ -513,8 +542,13 @@ public:
                 }
                 previous = v;
             }
-            if (reuse && take > 0 && reuse_window_width(n + take, last_rows_, smaller, best)) --take;
+            if (cuts) cuts->confidence += room - take;   // the marginals below the pay point, skipped
+            if (reuse && take > 0 && reuse_window_width(n + take, last_rows_, smaller, best)) {
+                --take;
+                if (cuts) cuts->budget += 1;
+            }
         }
+        if (cuts) cuts->budget += (cap - n) - take;
         for (int m = 0; m < take; ++m) ++out[(size_t) marg[(size_t) m].second];
         return out;
     }
