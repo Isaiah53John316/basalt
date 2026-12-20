@@ -11,7 +11,8 @@ $runtime = Join-Path $PSScriptRoot 'runtime/basalt-v0.7.3-windows-x64'
 if ($null -ne $config.engine.'kv-vram-mib' -or @($config.models | Where-Object { $null -ne $_.'kv-vram-mib' }).Count -gt 0) {
     $runtime = Join-Path $PSScriptRoot 'runtime/basalt-v0.7.3-live'
 }
-$candidate = Join-Path $PSScriptRoot 'runtime/basalt-v0.8.0-integration'
+$candidate = Join-Path $PSScriptRoot 'runtime/basalt-v0.10.0-integration'
+if (!(Test-Path -LiteralPath "$candidate/bin/basalt.exe")) { $candidate = Join-Path $PSScriptRoot 'runtime/basalt-v0.8.0-integration' }
 if (!(Test-Path -LiteralPath "$candidate/bin/basalt.exe")) { $candidate = Join-Path $PSScriptRoot 'runtime/basalt-v0.7.3-integration' }
 if ($Integration -or (($runtime -like '*-live') -and (Test-Path -LiteralPath "$candidate/bin/basalt.exe"))) {
     $runtime = $candidate
