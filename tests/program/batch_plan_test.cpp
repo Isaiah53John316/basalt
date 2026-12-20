@@ -150,6 +150,11 @@ void prompt_windows() {
               "no change to solo reads");
         check(plan_prompt_grid(7318, 15000, true, true, 8192, 0, kInf, true, true).end == 15000,
               "short reads stay in one piece");
+        // The bound gate forces the grid under contention so an oversized read chunks at the window.
+        check(plan_prompt_grid(0, 50000, true, true, 1024, 0, kInf).end == 1024,
+              "the bound forces a one-window chunk under contention");
+        check(plan_prompt_grid(0, 50000, false, true, 1024, 0, kInf).end == 50000,
+              "without the bound the same span runs whole");
     }
     {
         // A model with a least chunk: a shorter first or last one joins its neighbor, alone only.
