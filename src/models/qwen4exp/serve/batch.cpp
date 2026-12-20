@@ -23,6 +23,14 @@ uint64_t Engine::row_hash(int c, int t) {
 // Poll at most twice a second and only between windows or before an exclusive prompt read.
 // Spec and pool-workers in the startup file are the hard allocation ceilings.
 void Engine::tune_boundary(bool decode, int running) {
+    if (!live.live_applied_cleared && !o.live_tuning_file.empty()) {
+        // The readback belongs to this run: a previous run's snapshot must not survive into /v1/status.
+        live.live_applied_cleared = true;
+        std::ofstream cleared(o.live_tuning_file + ".applied", std::ios::trunc);
+        if (cleared.fail())
+            basalt::log::warn("basalt live", "the stale applied snapshot beside %s could not be cleared",
+                              o.live_tuning_file.c_str());
+    }
     if (o.live_tuning_file.empty() || !df_on || !batch_spec || o.reproducible || multi_gpu || o.no_pool || turns) return;
     const auto now = std::chrono::steady_clock::now();
     const int total = pool.workers();
@@ -68,6 +76,10 @@ void Engine::tune_boundary(bool decode, int running) {
                             << ",\"moe-cfg\":" << (next.moe_cfg >= 0 ? std::to_string(next.moe_cfg) : "null")
                             << ",\"hc-2cta\":" << (next.hc_2cta >= 0 ? std::to_string(next.hc_2cta) : "null")
                             << ",\"mid-db\":" << (next.mid_db >= 0 ? std::to_string(next.mid_db) : "null") << "}\n";
+                    applied.flush();
+                    if (applied.fail())
+                        basalt::log::warn("basalt live", "the applied snapshot could not be written beside %s",
+                                          o.live_tuning_file.c_str());
                 }
                 basalt::log::info("basalt live", "spec=%s (ceiling %d) pool-workers=%s (ceiling %d) prefill-cpu-share=%s draft-aggressiveness=%d moe-cfg=%s hc-2cta=%s mid-db=%s",
                     next.spec ? std::to_string(next.spec).c_str() : "auto", S,

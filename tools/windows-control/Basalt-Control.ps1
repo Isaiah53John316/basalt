@@ -182,9 +182,10 @@ Add-Setting 0 'live.pool-workers' 'Expert workers' 'Auto learns separate worker 
 Add-Setting 0 'live.prefill-cpu-share' 'Prefill CPU share' 'Auto balances CPU and GPU time and adjusts prompt chunks during shared decode. A fixed share is 0 to 1.' 'afloat' 0 1 auto
 Add-Setting 0 'live.max-running' 'Concurrent requests' 'Queue extra requests. All slots remain available for prefix reuse.' 'int' 1 256
 Add-Setting 0 'live.max-context' 'Context per request' 'Total tokens for input and output. Minimum 128.' 'int' 128 1048576
-Add-Setting 0 'live.moe-cfg' 'MoE tile shape' '0 keeps the default tile shapes. 1-5 pick the 5060 Ti-tuned gate/up and down shapes. Takes effect at the next kernel launch.' 'int' 0 5 '0'
-Add-Setting 0 'live.hc-2cta' 'Head-compute CTA mode' '0, 1 or 2: the two-CTA head-compute mode. Takes effect at the next kernel launch.' 'int' 0 2 '2'
-Add-Setting 0 'live.mid-db' 'Mid-chain double buffer' 'Bit 1 double-buffers the 2048-wide int8-row output halves. Takes effect at the next kernel launch.' 'int' 0 3 '2'
+$knobDefaults=@{'moe-cfg'=0;'hc-2cta'=2;'mid-db'=2}   # single source of truth for the three kernel-knob defaults
+Add-Setting 0 'live.moe-cfg' 'MoE tile shape' '0 keeps the default tile shapes. 1-5 pick the 5060 Ti-tuned gate/up and down shapes. Takes effect at the next kernel launch.' 'int' 0 5 $knobDefaults['moe-cfg']
+Add-Setting 0 'live.hc-2cta' 'Head-compute CTA mode' '0, 1 or 2: the two-CTA head-compute mode. Takes effect at the next kernel launch.' 'int' 0 2 $knobDefaults['hc-2cta']
+Add-Setting 0 'live.mid-db' 'Mid-chain double buffer' 'Bit 1 double-buffers the 2048-wide int8-row output halves. Takes effect at the next kernel launch.' 'int' 0 3 $knobDefaults['mid-db']
 Add-Setting 1 'model.model' 'Local checkpoint' 'Existing .basalt file. No downloads.' 'file'
 Add-Setting 1 'model.alias' 'API model ID' 'Match the ID used in OpenCode.' 'text'
 Add-Setting 1 'model.drafter' 'Draft method' 'dflash2 or mtp. Live draft, worker and CPU share controls require dflash2.' 'enum' 'dflash2|mtp'
@@ -287,9 +288,9 @@ function Read-LiveSettings {
     if($null -eq $settings.PSObject.Properties['draft-aggressiveness']){
         $settings|Add-Member -NotePropertyName 'draft-aggressiveness' -NotePropertyValue 50
     }
-    foreach($pair in @(@('moe-cfg',0),@('hc-2cta',2),@('mid-db',2))){
-        if($null -eq $settings.PSObject.Properties[$pair[0]]){
-            $settings|Add-Member -NotePropertyName $pair[0] -NotePropertyValue $pair[1]
+    foreach($k in $knobDefaults.Keys){
+        if($null -eq $settings.PSObject.Properties[$k]){
+            $settings|Add-Member -NotePropertyName $k -NotePropertyValue $knobDefaults[$k]
         }
     }
     return $settings
@@ -335,7 +336,15 @@ function Get-Changes([bool]$isLive) {
         $rows[$group].$name=Read-Field $key
     }
     Test-Limits $limits $cfg
-    if($isLive){ return ($limits|ConvertTo-Json -Depth 12) }
+    if($isLive){
+        # A knob the file never carried and the panel left at its default stays out, so the --exp gate keeps charge.
+        $orig=$rawLive|ConvertFrom-Json
+        foreach($k in @('moe-cfg','hc-2cta','mid-db')){
+            $d=$knobDefaults[$k]
+            if($null -eq $orig.PSObject.Properties[$k] -and $limits.$k -eq $d){ $limits.PSObject.Properties.Remove($k) }
+        }
+        return ($limits|ConvertTo-Json -Depth 12)
+    }
     Save-Experiments $cfg
     return ($cfg|ConvertTo-Json -Depth 30)
 }

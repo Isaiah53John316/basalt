@@ -225,5 +225,6 @@ struct LiveTuning {
     std::chrono::steady_clock::time_point poll_after{};
     std::string previous;
     bool enabled = false, bad = false;
+    bool live_applied_cleared = false;   // the .applied readback is cleared once at the first boundary of a run
 };
 }  // namespace basalt::models::qwen4exp::serve

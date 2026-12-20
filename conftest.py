@@ -48,7 +48,8 @@ def pytest_configure(config):
         directory.mkdir(parents=True, exist_ok=True)
         config._stack_file = open(directory / f"{config.workerinput['workerid']}.stacks", "w")
         faulthandler.dump_traceback_later(WORKER_DUMP_SECONDS, repeat=True, file=config._stack_file)
-        faulthandler.register(signal.SIGUSR1, file=config._stack_file)    # kill -USR1 on a worker or its forked children
+        if hasattr(signal, "SIGUSR1"):    # Windows has no SIGUSR1; the worker stacks still reach the file
+            faulthandler.register(signal.SIGUSR1, file=config._stack_file)    # kill -USR1 on a worker or its forked children
         return
     faulthandler.dump_traceback_later(SESSION_BUDGET_SECONDS, exit=True, file=sys.stderr)
 
