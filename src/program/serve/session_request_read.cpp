@@ -194,7 +194,10 @@ Flow SessionRequest::read_to(int64_t to) {
     const int64_t mixed_target = rt_.session().prefill_mixed_chunk_rows() > 0
                                      ? (int64_t) rt_.session().prefill_mixed_chunk_rows()
                                      : 16384;
-    const bool cap_span = can_yield || blocks_.size() > 64;
+    // --exp bound_prompt_reads: with decoders running, bound the read's span so the handoff to decode fires between
+    // chunks instead of a long span running whole in one call.
+    const bool bound_reads = rt_.batch_running() && basalt::core::exp_flag("bound_prompt_reads", 0) != 0;
+    const bool cap_span = can_yield || blocks_.size() > 64 || bound_reads;
     const bool one_part = to - at < rt_.session().prefill_between_min_rows();
     // The outlier record's invariant half (host only): filled once per read, copied onto each chunk's request below.
     basalt::model::PrefillReadDiag diag;
@@ -298,10 +301,14 @@ Flow SessionRequest::read_to(int64_t to) {
             const bool gridded = admission_gridded(rt_.batch_on(), runtime_.admit_slot, rt_.bs.size(), slot_idle,
                                                     runtime_.o.prompt_cache);
             const bool batch_running = rt_.batch_running();
+            const int window_rows = rt_.session().prefill_window_rows();
             const int alone_rows = gridded && !batch_running ? rt_.session().prefill_alone_rows() : 0;
+            // bound_reads: the chunk ends at the next canonical grid boundary (at most window_rows), even where
+            // gridded or one_part would leave the whole span to one call.
+            const bool force_grid = bound_reads && window_rows > 0;
             const PromptGridSlice gs = plan_prompt_grid(
-                at, text_end, gridded, batch_running, rt_.session().prefill_window_rows(), alone_rows,
-                rt_.session().prefill_beside_rows(), one_part,
+                at, text_end, gridded || force_grid, batch_running, window_rows, alone_rows,
+                rt_.session().prefill_beside_rows(), one_part && !force_grid,
                 blocks_.empty() && rt_.session().balance_between_windows(), rt_.session().prefill_alone_min_rows());
             const int grid = gs.grid;
             const int64_t end = gs.end;
