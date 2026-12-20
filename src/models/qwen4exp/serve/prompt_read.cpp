@@ -380,7 +380,30 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     // never asks for a bigger one
     bool loaned = false;
     for (const PfPart& p : rt_.pf_parts) loaned = loaned || p.first >= 0;
-    const int64_t want = loaned && rt_.o.prefill_chunk > 0 ? std::min<int64_t>(want_full, rt_.o.prefill_chunk) : want_full;
+    int64_t want = loaned && rt_.o.prefill_chunk > 0 ? std::min<int64_t>(want_full, rt_.o.prefill_chunk) : want_full;
+    // `--exp loan_headroom=1`: a loan must not over-borrow past the free VRAM.  The chunk is cut to the largest
+    // whose loan bytes fit the free memory minus the headroom the own-buffer fit test keeps (the vram reserve plus
+    // kOwnHeadroom), so a big read loans only what fits and reads the rest in more chunks.  Off: byte-identical.
+    static const bool cap_loan = basalt::core::exp_flag("loan_headroom", 0) == 1;
+    if (cap_loan) {
+        int64_t fits = cap;
+        for (const PfPart& p : rt_.pf_parts) {
+            if (p.first < 0) continue;   // a part with no lendable slot lends nothing
+            const basalt::core::OnDevice on(p.dev);
+            size_t free_b = 0, total_b = 0;
+            if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) { (void) cudaGetLastError(); continue; }
+            const uint64_t headroom = ((uint64_t) std::max<int64_t>(0, rt_.o.vram_reserve_mib) << 20) + rt_.kOwnHeadroom;
+            const uint64_t room = free_b > headroom ? (uint64_t) free_b - headroom : 0;
+            fits = std::min(fits, engine_local::biggest_chunk(cap, [&](int64_t t) {
+                return basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, t) <= room;
+            }));
+        }
+        if (fits > 0 && fits < want) {
+            basalt::log::info("basalt batch", "a read caps its loan to %lld tokens: the free VRAM minus the headroom holds no more",
+                              (long long) fits);
+            want = fits;
+        }
+    }
     if (want <= 0) {
         e = "prefill: cannot lend buffers for an empty request segment";
         return false;
