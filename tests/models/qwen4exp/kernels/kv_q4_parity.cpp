@@ -368,17 +368,17 @@ int main() {
         uint8_t* d_vs_ref = dalloc<uint8_t>(pool_bytes);
         uint8_t* d_ks_new = dalloc<uint8_t>(pool_bytes);
         uint8_t* d_vs_new = dalloc<uint8_t>(pool_bytes);
-        // Host destinations must be accessible to the kernel even without pageable memory access.
-        uint8_t* mapped[4]{};
-        uint8_t* device[4]{};
-        for (int i = 0; i < 4; ++i) {
-            ck(cudaHostAlloc(&mapped[i], pool_bytes, cudaHostAllocMapped), "allocate mapped host pool");
-            std::memset(mapped[i], 0, pool_bytes);
-            ck(cudaHostGetDevicePointer(&device[i], mapped[i], 0), "map host pool");
-        }
+        // The host copies are device buffers, as in kv_nvfp4_parity: the kernels write them through a device pointer
+        // (the engine gives them mapped pinned memory), and a pageable vector is reachable from the GPU only under HMM.
+        uint8_t* d_kh_ref = dalloc<uint8_t>(pool_bytes);
+        uint8_t* d_vh_ref = dalloc<uint8_t>(pool_bytes);
+        uint8_t* d_kh_new = dalloc<uint8_t>(pool_bytes);
+        uint8_t* d_vh_new = dalloc<uint8_t>(pool_bytes);
+        std::vector<uint8_t> h_kh_ref(pool_bytes), h_vh_ref(pool_bytes);
+        std::vector<uint8_t> h_kh_new(pool_bytes), h_vh_new(pool_bytes);
         k::KvHostPools host_ref{}, host_new{}, stage_ref{}, stage_new{};
-        host_ref.k_q4 = device[0]; host_ref.v_q4 = device[1];
-        host_new.k_q4 = device[2]; host_new.v_q4 = device[3];
+        host_ref.k_q4 = d_kh_ref; host_ref.v_q4 = d_vh_ref;
+        host_new.k_q4 = d_kh_new; host_new.v_q4 = d_vh_new;
         stage_ref.k_q4 = d_ks_ref; stage_ref.v_q4 = d_vs_ref;
         stage_new.k_q4 = d_ks_new; stage_new.v_q4 = d_vs_new;
 
@@ -401,6 +401,10 @@ int main() {
         ck(cudaMemcpy(stg_v_ref.data(), d_vs_ref, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
         ck(cudaMemcpy(stg_k_new.data(), d_ks_new, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
         ck(cudaMemcpy(stg_v_new.data(), d_vs_new, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(h_kh_ref.data(), d_kh_ref, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(h_vh_ref.data(), d_vh_ref, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(h_kh_new.data(), d_kh_new, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(h_vh_new.data(), d_vh_new, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
 
         const bool eq_vram = vram_k_ref == vram_k_new && vram_v_ref == vram_v_new;
         const bool eq_host = std::memcmp(mapped[0], mapped[2], pool_bytes) == 0 &&
@@ -416,7 +420,7 @@ int main() {
         }
         for (void* p : {(void*) d_kb, (void*) d_vb, (void*) d_kf, (void*) d_vf, (void*) d_k_ref, (void*) d_v_ref,
                         (void*) d_k_new, (void*) d_v_new, (void*) d_ks_ref, (void*) d_vs_ref, (void*) d_ks_new,
-                        (void*) d_vs_new})
+                        (void*) d_vs_new, (void*) d_kh_ref, (void*) d_vh_ref, (void*) d_kh_new, (void*) d_vh_new})
             cudaFree(p);
     }
 

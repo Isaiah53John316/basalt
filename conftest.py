@@ -25,8 +25,14 @@ WORKER_DUMP_SECONDS = int(os.environ.get("BASALT_TEST_WORKER_DUMP", "600"))
 # server.main() in-process install its SIGTERM handler; processes forked later by an unrelated test inherit it. A
 # multiprocessing.Pool's terminate() then signals workers that ignore it and joins them for ever (the converter tests
 # fork pools), and the controller never learns, since the orphaned workers still hold the pipes.
-_RESTORED = tuple(s for s in (signal.SIGTERM, signal.SIGINT, getattr(signal, 'SIGHUP', None),
-                              getattr(signal, 'SIGPIPE', None)) if s is not None)
+_SIGNAL_NAMES = ("SIGTERM", "SIGINT", "SIGHUP", "SIGPIPE")
+
+
+def _restored_signals(sig=signal):
+    return tuple(getattr(sig, name) for name in _SIGNAL_NAMES if hasattr(sig, name))
+
+
+_RESTORED = _restored_signals()
 
 
 @pytest.fixture(autouse=True)
@@ -48,13 +54,20 @@ def pytest_configure(config):
         directory.mkdir(parents=True, exist_ok=True)
         config._stack_file = open(directory / f"{config.workerinput['workerid']}.stacks", "w")
         faulthandler.dump_traceback_later(WORKER_DUMP_SECONDS, repeat=True, file=config._stack_file)
-        if hasattr(signal, "SIGUSR1"):    # Windows has no SIGUSR1; the worker stacks still reach the file
+        if hasattr(faulthandler, "register") and hasattr(signal, "SIGUSR1"):    # Windows has no SIGUSR1; the worker stacks still reach the file
             faulthandler.register(signal.SIGUSR1, file=config._stack_file)    # kill -USR1 on a worker or its forked children
         return
     faulthandler.dump_traceback_later(SESSION_BUDGET_SECONDS, exit=True, file=sys.stderr)
 
 
 def pytest_unconfigure(config):
-    if not hasattr(config, "workerinput"):
-        import faulthandler
-        faulthandler.cancel_dump_traceback_later()
+    import faulthandler
+    faulthandler.cancel_dump_traceback_later()
+    stack_file = getattr(config, "_stack_file", None)
+    if stack_file is not None:
+        try:
+            if hasattr(faulthandler, "unregister") and hasattr(signal, "SIGUSR1"):
+                faulthandler.unregister(signal.SIGUSR1)
+        finally:
+            stack_file.close()
+            config._stack_file = None
