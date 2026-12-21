@@ -56,10 +56,12 @@ New observations:
 ## 4. The confluence (negative result)
 
 `rows>window` needs gridded=0 AND timed — a large read admitted while the READING slot is active with
-others decoding. Ten engineered shapes never reproduced it: the server moves a same-conversation
-follow-up to a FREE slot, so the reading slot is idle at admission and gridded stays 1. The original
-`rows=63990 pos=9590` case exists only as an older-build `prefill turn` line. Not reproducible by
-load on the current build.
+others decoding. Thirteen engineered shapes never reproduced it: the server moves a same-conversation
+follow-up to a FREE slot (pick_slot takes only not-busy slots), so the reading slot is idle at
+admission and gridded stays 1. Mechanism verdict: `bs[b].active` is only set when a request continues
+into a batch slot and Python only BGENs non-busy slots, so the reading slot is always idle at plan
+time — **the confluence is structurally closed on this build.** The original `rows=63990 pos=9590`
+case exists only as an older-build `prefill turn` line.
 
 ## 5. Next candidates
 
@@ -70,4 +72,7 @@ load on the current build.
 - ~~Full-width draft dead weight~~ — done (`b2ab6f618`): `--exp width_policy` caps full-width drafts
   when the interval's match rate < 0.5. Note the observed busy interval is 48/51 (~0.94), so it does
   not engage there; it is a guard for when full-width genuinely rarely matches.
-- The duplicated live-tuning contract (documented, not consolidated).
+- ~~Live-tuning contract consolidation~~ — done (`ef98f22ec`): `data/live_tuning.json` + generator;
+  C++/Python/PowerShell/docs all read it.
+- ~~Confluence load~~ — done: structurally closed on this build (see §4); the bound gate is a
+  defensive guard for a state the current admission logic does not produce.
