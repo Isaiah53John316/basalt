@@ -303,9 +303,6 @@ Flow SessionRequest::read_to(int64_t to) {
     diag.resumed_from0 = resumed_from0;
     diag.read_from = read_from;
     diag.part = to == root_at ? 1 : to == media_prefix_at ? 2 : to == media_at ? 3 : to == turn_at ? 4 : 5;
-    for (const auto& sl : runtime_.bs)
-        if (sl.active) ++diag.active_decoders;
-    diag.byield_pending = yield_slot >= 0 && prompt_yield_pending(runtime_.in_lines, yield_slot);
     while (at < to) {
         const bool has_block_in_span = next_block_ < blocks_.size() && blocks_[next_block_].at < to &&
                                        blocks_[next_block_].at + blocks_[next_block_].n_rows <= to;
@@ -317,6 +314,21 @@ Flow SessionRequest::read_to(int64_t to) {
         // Every span reports from its own start, even when the model reuses a prompt workspace.
         basalt::model::PrefillRequest pr;
         pr.diag = diag;
+        for (const auto& sl : runtime_.bs)
+            if (sl.active) ++pr.diag.active_decoders;
+        pr.diag.byield_pending = yield_slot >= 0 && prompt_yield_pending(runtime_.in_lines, yield_slot);
+        const int occ = std::min(pr.diag.active_decoders, 5);
+        const int depth = at == 0 ? 0 : at < 32768 ? 1 : at < 131072 ? 2 : 3;
+        const auto account = [&](Clock::time_point start, int64_t rows) {
+            if (!r.ok() || rows <= 0 || runtime_.halted()) return;
+            const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
+            ++runtime_.occ_turns[occ];
+            runtime_.occ_rows[occ] += rows;
+            runtime_.occ_us[occ] += us;
+            ++runtime_.depth_turns[depth];
+            runtime_.depth_rows[depth] += rows;
+            runtime_.depth_us[depth] += us;
+        };
         const int64_t base = at;
         pr.progress = [this, base](int k) {
             runtime_.pp_reached = std::max(runtime_.pp_reached, base + k);
@@ -370,7 +382,9 @@ Flow SessionRequest::read_to(int64_t to) {
             {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
                 mark_first_phase(FirstTokenTiming::Other);
+                const auto read_start = Clock::now();
                 r = rt_.session().prefill_chunk(pr);
+                account(read_start, pr.n_tokens);
                 mark_first_phase(FirstTokenTiming::Read);
             }
             if (!runtime_.halted()) at = end;
@@ -379,7 +393,9 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.diag.remaining = to - at;
             ++runtime_.prefill_image;
             mark_first_phase(FirstTokenTiming::Other);
+            const auto read_start = Clock::now();
             r = rt_.session().prefill_embeddings(b.rows->data(), b.n_rows, at, b.grid, pr);
+            account(read_start, b.n_rows);
             mark_first_phase(FirstTokenTiming::Read);
             at += b.n_rows;
         } else {
@@ -436,7 +452,9 @@ Flow SessionRequest::read_to(int64_t to) {
             {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
                 mark_first_phase(FirstTokenTiming::Other);
+                const auto read_start = Clock::now();
                 r = beside ? read_beside(pr, failed) : rt_.session().prefill_chunk(pr);
+                if (!failed) account(read_start, give_way.tokens > 0 ? give_way.tokens : pr.n_tokens);
                 mark_first_phase(FirstTokenTiming::Read);
             }
             if (failed) return Flow::error;

@@ -225,10 +225,8 @@ void Engine::warm_prompt_path(Session& s) {
         read_n[k++ & 1] = n;
         if (slot_room_wanted(0, n) > 0) return false;
         std::vector<int32_t> ids((size_t) n);
-        uint32_t x = 12345u;
-        for (int32_t& t : ids) {   // a small band of ordinary ids: the PLE rows stay in a few pages
-            x = x * 1664525u + 1013904223u;
-            t = (int32_t) (1000 + (x >> 8) % 4000);
+        for (size_t idx = 0; idx < ids.size(); ++idx) {   // repeating cycle so hashed n-grams touch <100 PLE rows
+            ids[idx] = (int32_t) (1000 + (idx % 64));
         }
         basalt::model::PrefillRequest r;
         r.tokens = ids.data();
@@ -242,30 +240,38 @@ void Engine::warm_prompt_path(Session& s) {
         std::string ke;
         return kv_release(slot_state(0), cells0, ke) && ok;   // the slot's cells back to what the start gave it
     };
-    // (msi fork) The warm passes are capped at a 4096-token chunk (BASALT_WARM_CHUNK overrides; 0 = the full chunk, as
-    // upstream).  A full 32K chunk lends ~7 GiB of expert slots that must then be refilled from the file before the start
-    // is ready (~15 s on every gate load at full residency); 4096 warms the same kernels, usually in the card's own
-    // memory, and the first long prompt lays out its bigger chunk itself.
+    // (msi fork) Default warm-up to a single 1024-token pass with repeating tokens and PLE cache insertion
+    // paused to limit startup I/O.  BASALT_WARM_CHUNK overrides
+    // (0 = the full chunk, as upstream); BASALT_WARM_TWO=1 restores the second pass.
     int64_t warm_chunk = o.prefill_chunk;
     {
         const char* v = std::getenv("BASALT_WARM_CHUNK");
-        const int64_t cap_tokens = v != nullptr ? std::atoll(v) : 4096;
+        const int64_t cap_tokens = v != nullptr ? std::atoll(v) : 1024;
         if (cap_tokens > 0) warm_chunk = std::min<int64_t>(warm_chunk, std::max<int64_t>(cap_tokens, 512));
     }
+    const char* two_env = std::getenv("BASALT_WARM_TWO");
+    const bool run_two = two_env != nullptr && std::atoi(two_env) != 0;
     const int64_t cap = o.max_context - 2;   // (the slot's cells end there)
-    // upstream's own rule keeps ordinary auto warmups at 16384; the msi cap above (default 4096) bounds both the
+    // upstream's own rule keeps ordinary auto warmups at 16384; the msi cap above (default 1024) bounds both the
     // explicit and the auto shapes - it is lower by default, and BASALT_WARM_CHUNK can raise it back
     int64_t chunk = warm_chunk;
     if (o.prefill_auto) chunk = std::min<int64_t>(chunk, 16384);
     const int64_t n1 = std::min<int64_t>(chunk + 1, cap), n2 = std::min<int64_t>(chunk / 2 + 257, cap);
+    ple_table.set_cache_insert(false);
     const bool a = pass(n1);
-    const bool b = pass(n2);
+    const bool b = run_two ? pass(n2) : true;
+    ple_table.set_cache_insert(true);
     drive.d.usage = usage;
     cudaDeviceSynchronize();
     (void) cudaGetLastError();
-    basalt::log::info("basalt serve", "prompt path warmed by two internal prompts of %lld and %lld tokens (%s) in %.1f s",
-                      (long long) read_n[0], (long long) read_n[1], a && b ? "both read" : "one or both skipped",
-                      std::chrono::duration<double>(Clock::now() - t0).count());
+    if (run_two)
+        basalt::log::info("basalt serve", "prompt path warmed by two internal prompts of %lld and %lld tokens (%s) in %.1f s",
+                          (long long) read_n[0], (long long) read_n[1], a && b ? "both read" : "one or both skipped",
+                          std::chrono::duration<double>(Clock::now() - t0).count());
+    else
+        basalt::log::info("basalt serve", "prompt path warmed by one internal prompt of %lld tokens (%s) in %.2f s",
+                          (long long) read_n[0], a ? "read" : "skipped",
+                          std::chrono::duration<double>(Clock::now() - t0).count());
 }
 
 // The elastic KV's ceiling with everything loaded, warmed and reserved: the start states it once, as the log line and as

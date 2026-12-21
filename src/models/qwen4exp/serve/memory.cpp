@@ -101,8 +101,9 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
     // `VRAM` alone: the reserve the engine started with (--vram-reserve-mib)
     char* end = nullptr;
     const bool bare = cmd.find_first_not_of(' ', 4) == std::string::npos;
-    const long long reserve = bare ? (long long) o.vram_reserve_mib : std::strtoll(cmd.c_str() + 4, &end, 10);
+    const long long reserve = bare ? (long long) (for_sleep ? effective_reserve_mib() : o.vram_reserve_mib) : std::strtoll(cmd.c_str() + 4, &end, 10);
     if (!bare && (end == cmd.c_str() + 4 || reserve < 0)) { e = "expected: VRAM [reserve_mib]"; return false; }
+    if (reserve > INT32_MAX) { e = "VRAM reserve is too large"; return false; }
     if (reserve < vram_floor_mib() && !for_sleep) {
         e = "VRAM: a reserve below " + std::to_string(vram_floor_mib()) + " MiB is too small for what is allocated "
             "after loading; the smallest safe value is " + std::to_string(vram_floor_mib());
@@ -289,6 +290,9 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
                   "ram_homes_mib=%lld\n", reserve, (long long) gpu_slots(), (long long) xcache.full_slots(),
                   (long long) (xcache.mapped_bytes() >> 20), (long long) (xcache.full_bytes() >> 20),
                   (long long) (free_b >> 20), (long long) o.prefill_chunk, (long long) (src.homes_bytes() >> 20));
+    // Publish only after the resize succeeds. SLEEP's huge placeholder
+    // reserve is transient and WAKE must restore the user's previous hold.
+    if (!for_sleep) file_vram_hold_mib = bare ? 0 : reserve;
     if (reply != nullptr) *reply = line;
     else std::fputs(line, stdout);
     return true;

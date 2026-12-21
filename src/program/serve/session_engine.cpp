@@ -1,6 +1,7 @@
 // src/program/serve/session_engine.cpp - the session server's start: its model and slots, the info lines, the memory
 // commands, and run_session.
 #include "session_runtime.hpp"
+#include "basalt/core/graph_stats.hpp"
 
 namespace basalt::program::serve {
 
@@ -115,6 +116,7 @@ int SessionRuntime::init_after_input() {
     std::printf("INFO %s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
                 sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1 media_cache=1" : " media_cache=1");
     kv_ceiling_note();
+    graph_at_ready = basalt::core::graph_captures.load(std::memory_order_relaxed);
     std::printf("READY %lld stop\n", (long long) o.max_context);
     std::fflush(stdout);
     basalt::core::progress_at("idle");
@@ -153,14 +155,14 @@ bool SessionRuntime::read_window_ready() {
 bool SessionRuntime::vram_command(const std::string& cmd, std::string& e, bool, std::string* reply) {
     char* end = nullptr;
     const long long reserve = cmd.size() > 4 ? std::strtoll(cmd.c_str() + 4, &end, 10) : -1;
-    if (cmd.size() > 4 && (end == cmd.c_str() + 4 || reserve < 0)) { e = "expected: VRAM [reserve_mib]"; return false; }
+    if (cmd.size() > 4 && (end == cmd.c_str() + 4 || cmd.find_first_not_of(" \t\r\n", (size_t) (end - cmd.c_str())) != std::string::npos || reserve < 0)) { e = "expected: VRAM [reserve_mib]"; return false; }
     if (reserve >= 0) {
         const int floor = vram_floor_mib();
         if (reserve < floor) {
             e = "VRAM reserve is below " + std::to_string(floor) + " MiB";
             return false;
         }
-        if ((uint64_t) reserve > (UINT64_MAX >> 20)) {
+        if (reserve > INT32_MAX) {
             e = "VRAM reserve is too large";
             return false;
         }

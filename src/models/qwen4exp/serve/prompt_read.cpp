@@ -309,7 +309,8 @@ std::optional<uint64_t> Engine::own_chunk_shortfall(int64_t chunk) {
     }
     // the held region goes back before a bigger one is taken (lend), so its bytes count as free
     const uint64_t free_now = (uint64_t) free_b + (p.own != nullptr ? p.own_bytes : 0);
-    const uint64_t floor = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) + kOwnHeadroom;
+    const uint64_t floor = ((uint64_t) std::max<int64_t>(0, effective_reserve_mib()) << 20) +
+                           prompt_margin();
     return own_buffers_fit(free_now, floor, need) ? 0 : floor + need - std::min<uint64_t>(free_now, floor + need);
 }
 
@@ -369,6 +370,24 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             basalt::prefill::Prefill::set_ring_depth(kFullRing);
         }
     }
+    static const bool own_split = basalt::core::exp_flag("own_split", 0) == 1;
+    if (own_split && !beside_ && chunk <= 0 && rt_.stages.empty() && rt_.pf_parts.size() == 1 &&
+        tokens <= 32768 && !rt_.o.reproducible) {
+        PfPart& p0 = rt_.pf_parts[0];
+        const basalt::core::OnDevice on0(p0.dev);
+        size_t fb = 0, tb = 0;
+        if (basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess) {
+            const uint64_t free_now = (uint64_t) fb + (p0.own != nullptr ? p0.own_bytes : 0);
+            const uint64_t floor = ((uint64_t) std::max<int64_t>(0, rt_.effective_reserve_mib()) << 20) +
+                                   rt_.prompt_margin();
+            const int64_t own_cap = engine_local::biggest_chunk(cap, [&](int64_t t) {
+                return own_buffers_fit(free_now, floor, basalt::prefill::Prefill::bytes_needed(rt_.g, *p0.ses, t));
+            });
+            if (own_cap >= 2048) cap = std::min(cap, own_cap);
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
     auto [want_full, head_tok] = serve_loans::one_card_chunks(tokens, cap, !beside_ && rt_.stages.empty(),
                                                            rt_.o.prefill_auto_fit);
     // a chunk the read must have: a split read's, or the one the read this continues had (if it fits)
@@ -394,7 +413,7 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             const basalt::core::OnDevice on(p.dev);
             size_t free_b = 0, total_b = 0;
             if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) { (void) cudaGetLastError(); continue; }
-            const uint64_t headroom = ((uint64_t) std::max<int64_t>(0, rt_.o.vram_reserve_mib) << 20) + rt_.kOwnHeadroom;
+            const uint64_t headroom = ((uint64_t) std::max<int64_t>(0, rt_.effective_reserve_mib()) << 20) + rt_.kOwnHeadroom;
             const uint64_t room = free_b > headroom ? (uint64_t) free_b - headroom : 0;
             fits = std::min(fits, engine_local::biggest_chunk(cap, [&](int64_t t) {
                 return basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, t) <= room;
@@ -429,9 +448,10 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             const uint64_t need = basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, want);
             size_t free_b = 0, total_b = 0;        // the free memory the fit test read; 0 when it did not read it
             bool mem_read = false;
-            const uint64_t reserve = (uint64_t) std::max<int64_t>(0, rt_.o.vram_reserve_mib) << 20;
+            const uint64_t reserve = (uint64_t) std::max<int64_t>(0, rt_.effective_reserve_mib()) << 20;
             // the headroom the slots' cells and any other allocation need while the read runs
-            const uint64_t own_floor = reserve + rt_.kOwnHeadroom;
+            const uint64_t own_floor = reserve + (beside_ ? rt_.kOwnHeadroom
+                                                          : rt_.prompt_margin());
             // a bigger region than the part holds: the held one goes back first, so its bytes count as free below
             // (the prompt path is idle inside `lend`, and `relayout` needs nothing of an earlier layout)
             if (p.own != nullptr && p.own_bytes < need) free_own(p);

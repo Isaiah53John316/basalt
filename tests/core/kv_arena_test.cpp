@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <numeric>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -24,7 +25,10 @@ int fail(const char* what, const std::string& err = "") {
 
 size_t free_vram() {
     size_t f = 0, t = 0;
-    basalt::core::gpu_mem_info(&f, &t);
+    // On WDDM the board-wide NVML sample can trail a new mapping, even after
+    // synchronization. Compare changes to the CUDA budget of this process instead.
+    const auto rc = basalt::platform::gpu_memory_pages() ? cudaMemGetInfo(&f, &t) : basalt::core::gpu_mem_info(&f, &t);
+    if (rc != cudaSuccess) throw std::runtime_error("reading GPU memory failed");
     return f;
 }
 
@@ -104,7 +108,7 @@ int main() {
     const size_t before = free_vram();
     const uint64_t add = a.grow_bytes(200000);
     if (add == 0 || !a.map(200000, err) || a.cells() < 200000) return fail("map more", err);
-    if (before - free_vram() + (4u << 20) < add) return fail("VRAM taken");
+    if (before + (4u << 20) < free_vram() + add) return fail("VRAM taken");
     for (size_t i = 0; i < page_bytes.size(); ++i) {
         if (a.array(i) != base[i]) return fail("address moved");
         const uint64_t b0 = (uint64_t) c0 / kPage * page_bytes[i], b1 = (uint64_t) 200000 / kPage * page_bytes[i];
@@ -114,7 +118,7 @@ int main() {
     // give back down to 10000: the VRAM back, the first cells as they were
     const size_t mid = free_vram();
     if (!a.unmap(10000, err) || a.cells() != c0) return fail("unmap", err);
-    if (free_vram() - mid + (4u << 20) < add) return fail("VRAM not given back");
+    if (free_vram() + (4u << 20) < mid + add) return fail("VRAM not given back");
     for (size_t i = 0; i < page_bytes.size(); ++i)
         if (!all(a.array(i), (uint64_t) c0 / kPage * page_bytes[i], (uint8_t) (i + 1))) return fail("kept after unmap");
     // to nothing, then the whole context
@@ -239,14 +243,16 @@ int main() {
         constexpr int64_t kGrid = 128 * kPage;
         const uint64_t gran = basalt::core::vmm::granularity();
         uint64_t created = 0, released = 0;
+        // Wrap the actual production source so WDDM exercises the held mapping too.
+        const auto driver = basalt::core::vmm_page_source();
         const basalt::core::PageSource pages{
             [&](uint64_t bytes, bool* oom) {
-                const auto handle = basalt::core::vmm::create(bytes, oom);
+                const auto handle = driver.create(bytes, oom);
                 if (handle) created += bytes;
                 return handle;
             },
             [&](unsigned long long handle) {
-                basalt::core::vmm::release(handle);
+                driver.release(handle);
                 released += gran;
             },
         };

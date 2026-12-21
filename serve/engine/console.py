@@ -20,11 +20,12 @@
 from __future__ import annotations
 
 import collections
+import math
 import re
 import threading
 import time
 
-LINES = ("XSLOT ", "XMAP ", "XGAP ")
+LINES = ("XSLOT ", "XMAP ", "XGAP ", "XPREF ")
 HISTORY = 60            # seconds of tokens per window kept per slot
 RATE_SPAN_S = 2.0       # the lookup rates are over the lines of the last seconds
 STALE_S = 2.5           # no line for this long: no window runs (a prompt read, or idle), the rates are 0
@@ -117,6 +118,45 @@ def parse_xgap(line: str) -> dict | None:
         return None
 
 
+def parse_xpref(line: str) -> dict | None:
+    """Read cumulative prompt diagnostics. Older engines omit the bucket and graph fields."""
+    words = line.split()
+    if not words or words[0] != "XPREF":
+        return None
+    counts = ("mixed", "image", "text_between", "text_beside", "text_whole", "fold")
+    arrays = {"occ_t": 6, "occ_r": 6, "occ_us": 6, "depth_t": 4, "depth_r": 4, "depth_us": 4}
+    result = {}
+    try:
+        for item in words[1:]:
+            key, sep, value = item.partition("=")
+            if not sep or key in result:
+                return None
+            if key in counts or key in ("graph_cap", "graph_drop", "graph_after_ready"):
+                if not value.isdecimal():
+                    return None
+                result[key] = int(value)
+            elif key in arrays:
+                parts = value.split(",")
+                if len(parts) != arrays[key] or not all(p.isdecimal() for p in parts):
+                    return None
+                result[key] = [int(p) for p in parts]
+            elif key in ("next_decode_ms", "read_ms_per_turn"):
+                ms = None if value == "-" else float(value)
+                if ms is not None and (not math.isfinite(ms) or ms < 0):
+                    return None
+                result[key] = ms
+    except ValueError:
+        return None
+    if not all(k in result for k in (*counts, "next_decode_ms", "read_ms_per_turn")):
+        return None
+    if any(k in result for k in arrays) and not all(k in result for k in ("occ_t", "occ_r", "depth_t", "depth_r")):
+        return None
+    if any(k in result for k in ("occ_us", "depth_us", "graph_after_ready", "graph_drop")):
+        if not all(k in result for k in (*arrays, "graph_cap", "graph_drop", "graph_after_ready")):
+            return None
+    return result
+
+
 class ConsoleLines:
     """The latest XSLOT counts of each slot, the recent deltas behind their rates, the expert map and the latest
     XGAP."""
@@ -129,13 +169,14 @@ class ConsoleLines:
         self.deltas: dict[int, collections.deque] = {}      # slot -> (time, d counts)
         self.per_s: dict[int, collections.deque] = {}       # slot -> (second, d tokens, d windows)
         self.map: dict | None = None
+        self._prefill: dict | None = None
         self.gap: tuple[dict, float] | None = None       # the latest XGAP and the time it was received
         self._expert_totals = {"vram": 0, "peer": 0, "ram": 0, "ssd": 0}
         self._has_expert_lookups = False
         self._accept_pos: list[list[int]] = []           # [accepted, offered] per 0-based draft position
 
     def feed(self, line: str) -> bool:
-        """Take an XSLOT, XMAP or XGAP line; False for any other line."""
+        """Take an XSLOT, XMAP, XPREF or XGAP line; False for any other line."""
         if not line.startswith(LINES):
             return False
         now = self.clock()
@@ -147,12 +188,23 @@ class ConsoleLines:
             got = parse_xmap(line)
             if got is not None:
                 self._map(*got, now)
+        elif line.startswith("XPREF "):
+            got = parse_xpref(line)
+            if got is not None:
+                with self.lock:
+                    self._prefill = got
         else:
             got = parse_xgap(line)
             if got is not None:
                 with self.lock:
                     self.gap = (got, now)
         return True
+
+    def prefill(self) -> dict | None:
+        with self.lock:
+            if self._prefill is None:
+                return None
+            return {k: v[:] if isinstance(v, list) else v for k, v in self._prefill.items()}
 
     def _slot(self, b: int, c: dict, now: float) -> None:
         with self.lock:

@@ -228,6 +228,26 @@ class Hardware(unittest.TestCase):
 
 
 class Served(unittest.TestCase):
+    def test_prefill_stats_are_telemetry_and_bad_samples_do_not_replace_them(self):
+        c = ConsoleLines()
+        old = ("XPREF mixed=0 image=0 text_between=1 text_beside=0 text_whole=0 fold=0 "
+               "next_decode_ms=- read_ms_per_turn=16.5")
+        self.assertIsNone(c.prefill())
+        self.assertTrue(c.feed(old))
+        self.assertIsNone(c.prefill()["next_decode_ms"])
+        full = (old + " occ_t=0,0,0,0,0,1 occ_r=0,0,0,0,0,123 depth_t=0,0,1,0 depth_r=0,0,123,0"
+                " occ_us=0,0,0,0,0,16500 depth_us=0,0,16500,0 graph_cap=11 graph_drop=1 graph_after_ready=3")
+        self.assertTrue(c.feed(full + " future=on"))
+        saved = c.prefill()
+        self.assertEqual(saved["occ_r"][5], 123)
+        self.assertEqual(saved["depth_us"][2], 16500)
+        c.prefill()["occ_r"].clear()
+        for bad in (full.replace("16.5", "nan"), full.replace("0,0,123,0", "1,-1"),
+                    full + " graph_cap=10", full.rsplit(" ", 1)[0], "XPREF mixed=1"):
+            self.assertTrue(c.feed(bad))
+            self.assertEqual(c.prefill(), saved)
+        self.assertFalse(c.feed("READY 262144 stop"))
+
     def test_slots_and_metrics_carry_the_fields(self):
         tok = ByteTokenizer()
         eng = MockEngine(tok, "Hi.")
@@ -241,6 +261,9 @@ class Served(unittest.TestCase):
         self.assertEqual(row["accept_pos"], [0.8])
         self.assertEqual(row["hit"]["vram"], 0.6)
         self.assertEqual(svc.metrics()["experts_map"]["tier"], [0, 1, 2, 2])
+        eng.console.feed("XPREF mixed=0 image=0 text_between=1 text_beside=0 text_whole=0 fold=0 "
+                         "next_decode_ms=- read_ms_per_turn=16.5")
+        self.assertEqual(svc.metrics()["prefill"]["read_ms_per_turn"], 16.5)
 
     def test_a_running_slot_shows_its_start_path_and_read_time(self):
         tok = ByteTokenizer()

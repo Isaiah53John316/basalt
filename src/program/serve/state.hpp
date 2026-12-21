@@ -178,6 +178,15 @@ public:
     int64_t prefill_fold = 0;         ///< a folded window read (read_windows)
     double prefill_next_decode_ms = -1;   ///< the last turn-end to next-batch-window gap, stamped at the window's entry
     double prefill_read_ms = 0;       ///< cumulative net prompt-read ms over every request, the XPREF aggregate's numerator
+    int64_t graph_at_ready = 0;
+    // Completed chunks by live decoders and starting position. Yielded reads
+    // contribute only their completed prefix, never the whole requested tail.
+    int64_t occ_us[6] = {};
+    int64_t depth_us[4] = {};
+    int64_t occ_turns[6] = {};         ///< reads per active-decoder bucket (0,1,2,3,4,5+)
+    int64_t occ_rows[6] = {};          ///< rows read per active-decoder bucket
+    int64_t depth_turns[4] = {};       ///< reads per history-depth bucket (at 0, <32K, <128K, >=128K)
+    int64_t depth_rows[4] = {};        ///< rows read per history-depth bucket
     size_t park_warm_credit(int64_t positions, int slot);
     void prefault_during_idle();
     // Signal the worker to stop before prompt reads and parks, without waiting for it.

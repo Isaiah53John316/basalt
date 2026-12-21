@@ -36,7 +36,7 @@ basalt::program::KvCeiling Engine::kv_ceiling_side(const KvSide& sd, int64_t cap
     const basalt::core::OnDevice on(sd.dev);
     // signed, as kv_fit reads it: VRAM short of the reserve and the headroom comes back out of the cache's tail before
     // the tail pays for any cell
-    int64_t spare = read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom());
+    int64_t spare = read_kv_vram_room(sd.idx, (effective_reserve_mib() << 20) + pool_headroom());
     if (sd.cache->segmented()) {
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
         spare += gran * basalt::program::kv_cache_spare_granules(
@@ -262,7 +262,7 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
     }
     const int64_t cushion = basalt::platform::gpu_memory_pages() ? (64LL << 20) : 0;   // absorb paged-driver jitter without thrashing
     const int64_t room = xc.mapped_bytes() >= xc.full_bytes() ? 0 :
-        read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom() + cushion);
+        read_kv_vram_room(sd.idx, (effective_reserve_mib() << 20) + pool_headroom() + cushion);
     if (room <= 0 && !owed) return true;
     if (!pipe_land(e)) return false;
     const int64_t before = xc.slots();
@@ -496,7 +496,7 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
     // a pool of slots needs window graphs (up to a few row counts at once) beyond the reserve: a slot is admitted only with
     // room left for them, so the requests past what memory admits wait instead of starving the windows
     const int64_t headroom = pool_headroom();
-    int64_t reserve_b = ((int64_t) o.vram_reserve_mib << 20) + headroom;
+    int64_t reserve_b = (effective_reserve_mib() << 20) + headroom;
     // Signed: the shrink frees any shortfall below the reserve and headroom as well as the grow.
     int64_t room = read_kv_vram_room(sd.idx, reserve_b);
     // a grow fits the room when its new device memory does; a grow the floor's free pages or an exhausted
@@ -684,7 +684,7 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
                 std::string ge;
                 if (pipe_give_back(ge)) {   // last resort: chain B's memory is the KV's now
                     driver_oom = false;
-                    reserve_b = ((int64_t) o.vram_reserve_mib << 20) + headroom;
+                    reserve_b = (effective_reserve_mib() << 20) + headroom;
                     room = read_kv_vram_room(sd.idx, reserve_b);
                     continue;
                 }
@@ -800,7 +800,7 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
     // the side's own card, so the free memory read is that card's (side 0 is CUDA0)
     std::optional<basalt::core::OnDevice> dev_on;
     if (sd.dev >= 0) dev_on.emplace(sd.dev);
-    int64_t reserve = ((int64_t) o.vram_reserve_mib << 20) + keep_free;
+    int64_t reserve = (effective_reserve_mib() << 20) + keep_free;
     const auto read_live_free = [&](size_t& out) -> cudaError_t {
         const size_t base_res = o.vram_reserve_mib > 0 ? ((size_t) o.vram_reserve_mib << 20) : 0;
         size_t avail = 0, tb = 0;
@@ -832,7 +832,7 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
     if (!kv_drain(e)) return false;
     std::string ge;
     if (pipe_give_back(ge)) {   // chain B's memory is free now: the room is read again
-        reserve = ((int64_t) o.vram_reserve_mib << 20) + keep_free;
+        reserve = (effective_reserve_mib() << 20) + keep_free;
         if (const cudaError_t me = read_live_free(free_b); me != cudaSuccess) {
             (void) cudaGetLastError();
             e = std::string(what) + ": the free VRAM recheck failed (" + cudaGetErrorString(me) + ")";

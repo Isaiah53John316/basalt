@@ -577,6 +577,11 @@ private:
     SwapRankInput rank_input();
     bool rank_swaps(const SwapRankInput& input, bool across, size_t base, size_t cap, size_t saturation,
                     std::vector<Swap>& swaps);
+    int64_t file_vram_hold_mib = 0;   ///< an idle VRAM hold set by a vram command, honored by KV growth and loans
+    uint64_t prompt_margin() const {
+        return std::max<uint64_t>(kOwnHeadroom, (uint64_t) pool_headroom() + (128ull << 20));
+    }
+    int64_t effective_reserve_mib() const { return std::max<int64_t>(o.vram_reserve_mib, file_vram_hold_mib); }
     void rank_ahead();
     bool adapt();
     void xq_settle();

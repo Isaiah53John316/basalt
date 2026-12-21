@@ -107,7 +107,7 @@ public:
         ++owned_;
         return h;
     }
-    /// A page back, unmapped everywhere: kept while the floor is not whole, released otherwise.
+    /// A page back, unmapped from every session: kept while the floor is not whole, released otherwise.
     void give(unsigned long long h) {
         if (h == 0) return;
         const std::lock_guard<std::mutex> lk(mu_);

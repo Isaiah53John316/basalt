@@ -1,4 +1,5 @@
 // src/program/serve/commands.cpp - scheduling and protocol command dispatch.
+#include "basalt/core/graph_stats.hpp"
 #include "park_due.hpp"
 #include "state.hpp"
 #include "sleep_order.hpp"
@@ -135,6 +136,18 @@ void Runtime::trace_on_gap(const WindowRecord& rec) {
     if (const uint64_t t = r.request_dump("gap")) trace_gap_ticket_.store(t);   // trace_reply says it in the log
 }
 
+namespace {
+// A counter array as a compact comma list for the stats line.
+std::string occ_line(const int64_t* v, int n = 6) {
+    std::string s;
+    for (int i = 0; i < n; ++i) {
+        if (i) s += ",";
+        s += std::to_string(v[i]);
+    }
+    return s;
+}
+}  // namespace
+
 void Runtime::stats_tick(bool force) {
     gaps_flush();   // after every solo window and every batch round, never inside one
     if (!stats.due(Clock::now(), force)) return;
@@ -158,12 +171,18 @@ void Runtime::stats_tick(bool force) {
     }
     const int64_t prefill_turns = prefill_mixed + prefill_image + prefill_text_between + prefill_text_beside +
                                   prefill_text_whole + prefill_fold;
+    const auto captures = basalt::core::graph_captures.load(std::memory_order_relaxed);
     out += "XPREF mixed=" + std::to_string(prefill_mixed) + " image=" + std::to_string(prefill_image) +
            " text_between=" + std::to_string(prefill_text_between) + " text_beside=" + std::to_string(prefill_text_beside) +
            " text_whole=" + std::to_string(prefill_text_whole) + " fold=" + std::to_string(prefill_fold) +
            " next_decode_ms=" + (prefill_next_decode_ms >= 0 ? std::to_string(prefill_next_decode_ms) : "-") +
            " read_ms_per_turn=" + (prefill_turns > 0 ? std::to_string(prefill_read_ms / (double) prefill_turns) : "-") +
-           "\n";
+           " occ_t=" + occ_line(occ_turns) + " occ_r=" + occ_line(occ_rows) +
+           " depth_t=" + occ_line(depth_turns, 4) + " depth_r=" + occ_line(depth_rows, 4) +
+           " occ_us=" + occ_line(occ_us) + " depth_us=" + occ_line(depth_us, 4) +
+           " graph_cap=" + std::to_string(captures) +
+           " graph_drop=" + std::to_string(basalt::core::graph_releases.load(std::memory_order_relaxed)) +
+           " graph_after_ready=" + std::to_string(captures - graph_at_ready) + "\n";
     if (out.empty()) return;
     std::fputs(out.c_str(), stdout);
     std::fflush(stdout);

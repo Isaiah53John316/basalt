@@ -50,8 +50,8 @@ bool Engine::solo_enter(int b, int64_t pos) {
         if (fresh) {
             size_t fb = 0, tb = 0;
             basalt::core::gpu_mem_info(&fb, &tb);
-            const int64_t keep = sets == 0 ? (int64_t) vram_floor_mib() << 20
-                                           : ((int64_t) o.vram_reserve_mib << 20) + o.first_request_bytes + kSoloSpareBytes;
+            const int64_t keep = sets == 0 ? std::max<int64_t>(vram_floor_mib(), file_vram_hold_mib) << 20
+                                           : (effective_reserve_mib() << 20) + o.first_request_bytes + kSoloSpareBytes;
             fresh = (kv_floor > 0 || (int64_t) fb >= keep + (int64_t) kSoloGraphBytes) && graph_room(kSoloGraphBytes, e);
             if (!fresh && sets == 0 && e.empty() && !solo_short_noted_) {   // (graph_room names its own refusal)
                 solo_short_noted_ = true;
@@ -349,6 +349,7 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
         basalt::kernels::ngram_rows(&anchor, state->ple_prev, 1, state->ple.consts, rows);
         state->ple.table->prefetch_batch(rows, 1);
     }
+    rank_ahead();   // rank on the host after submitting the block, before waiting for it
     if (!dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e)) {
         clear_solo_proposal();
         return {Status::Error, e};
@@ -403,6 +404,7 @@ Result Engine::solo_draft_dmtp(int32_t anchor, int64_t pos) {
             state->ple.table->prefetch_rows(rows);
         }
     }
+    rank_ahead();
     solo_n_ = dmtp.take(s, solo_draft_, solo_conf_, 1 + dmtp.drafts());
     return {};
 }

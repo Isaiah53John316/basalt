@@ -1,3 +1,5 @@
+#include <cstdlib>
+#include <string_view>
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "context.hpp"
@@ -38,7 +40,16 @@ int resident_load(Context& context) {
     // bytes are the file's bytes and the placement is the same, so the answers are the plain mmap mode's; the
     // share-of-pinned figure above (which sizes the prompt path) is left as the mmap mode's for the same reason.
     const bool tp_all_vram = context.tp != nullptr && context.tp->active && cache_fill_bytes >= expert_total_bytes;
-    if (o.resident_cpu_experts && !tp_all_vram) {
+    // Opt in only after loading has proved full residency. The startup planner
+    // still reserves for a complement in case the actual cache fit falls short.
+    const char* skip = std::getenv("BASALT_SKIP_FULL_COMPLEMENT");
+    const bool full_gpu_mmap = skip && std::string_view(skip) == "1" && o.mmap_experts &&
+                               expert_total_bytes > 0 && cache_fill_bytes >= expert_total_bytes &&
+                               stages.empty() && !peer.valid() && !o.vram_elastic;
+    if (o.resident_cpu_experts && !tp_all_vram && full_gpu_mmap) {
+        basalt::log::info("basalt generate", "RAM floor: all %lld experts fit in VRAM; skipping pinned host cache complement",
+                          (long long) xcache.resident());
+    } else if (o.resident_cpu_experts && !tp_all_vram) {
         // the RAM copy is sized from the available RAM: without a reading the experts would silently stay in the file
         if (basalt::platform::HostMemory hm; !basalt::platform::host_available_memory(hm))
             return fatal_start_error(

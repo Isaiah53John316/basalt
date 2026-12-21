@@ -1,5 +1,6 @@
 // src/core/graph.cpp - the GraphRegistry implementation.
 #include "basalt/core/graph.hpp"
+#include "basalt/core/graph_stats.hpp"
 #include "basalt/core/window_clock.hpp"
 
 #include "basalt/platform/compiler.hpp"
@@ -40,7 +41,11 @@ void CapturedGraph::reset() {
     // destroying it before the event is harmless but destroying it after a spin that was supposed to observe
     // completion would silently become the thing that caused it.  A test that destroys the exec first can
     // wrongly conclude that captured graphs make a doorbell visible and direct launches do not.
-    if (exec_) { cudaGraphExecDestroy(exec_); exec_ = nullptr; }
+    if (exec_) {
+        cudaGraphExecDestroy(exec_);
+        exec_ = nullptr;
+        if (done_) graph_releases.fetch_add(1, std::memory_order_relaxed);
+    }
     if (graph_) { cudaGraphDestroy(graph_); graph_ = nullptr; }
     if (done_) { cudaEventDestroy(done_); done_ = nullptr; }
     nodes_ = 0;
@@ -72,6 +77,7 @@ bool CapturedGraph::end(void* stream, std::string& err, Priority priority) {
     // what makes `wait_ms` a query rather than a sync.
     e = cudaEventCreateWithFlags(&done_, cudaEventDisableTiming);
     if (e != cudaSuccess) { status_ = e; reset(); return fail(err, "cudaEventCreateWithFlags", e); }
+    graph_captures.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
