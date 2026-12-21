@@ -76,3 +76,17 @@ case exists only as an older-build `prefill turn` line.
   C++/Python/PowerShell/docs all read it.
 - ~~Confluence load~~ — done: structurally closed on this build (see §4); the bound gate is a
   defensive guard for a state the current admission logic does not produce.
+
+## 6. Runtime notes
+
+- **Pillow env drift (fixed by ChatGPT, 7:58 PM).** `basalt serve` errored: "the Python environment
+  of D:\LLM\Basalt\venv\Scripts\python.exe has pillow 12.3.0 (uv.lock: 13.0.0); run `uv sync`."
+  Cause: the dependency requirements were bumped (pyproject/uv.lock pin `pillow==13.0.0`) but the venv
+  still held 12.3.0. Fix: sync the venv to the lock (Pillow 12.3.0 → 13.0.0), verified all Python
+  deps, restarted; Qwen4 loaded with six slots and 262,144-token context. Lesson: after any change to
+  dependency requirements, run `uv sync` in the runtime dir before starting the engine. No repo change
+  was needed — pyproject already pinned 13.0.0.
+- **Upstream caught up.** Merged the 204-commit upstream/main gap (`50ada3777`) and the follow-on
+  vision-pipelining commit `f629e2053` (#3035, `c7462c774`). Now 0 behind upstream/main. The whole-file
+  conflicts were CRLF-vs-LF artifacts, re-merged three-way against the merge-base; our seg_ read
+  instrumentation was ported into upstream's extracted slot_read.cpp.
