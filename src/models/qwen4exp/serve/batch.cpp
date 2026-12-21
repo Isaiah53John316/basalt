@@ -7,6 +7,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
 
+#include <algorithm>
 #include <fstream>
 
 namespace basalt::models::qwen4exp::serve {
@@ -279,7 +280,7 @@ bool Engine::round_begin(int running, std::string& e) {
         // held captures nothing)
         int why = 0, why_v = -1, why_r = 0;
         if (!pipe_batch_on || n_stages != 2) why = 1;
-        else if (!mrope_host.empty()) why = 2;
+        else if (std::any_of(vis_slot.begin(), vis_slot.end(), [](const SlotVision& s) { return !s.imgs.empty(); })) why = 2;
         else if (xq_stage != 0 || ba_job || !pending.empty()) why = 3;
         else if (!pipe_experts_home()) why = 7;
         else {
