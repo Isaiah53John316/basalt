@@ -22,3 +22,7 @@ tools/convert/fp4q_cuda.lib
 
 # Local-only ops runbook; never commit it.
 /UPDATING.md
+
+/FINDINGS.md
+/FORK-SCAN.md
+/qwen4-draft-roadmap.md
