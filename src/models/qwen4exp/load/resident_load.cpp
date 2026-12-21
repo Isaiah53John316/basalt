@@ -40,7 +40,7 @@ int resident_load(Context& context) {
     // bytes are the file's bytes and the placement is the same, so the answers are the plain mmap mode's; the
     // share-of-pinned figure above (which sizes the prompt path) is left as the mmap mode's for the same reason.
     const bool tp_all_vram = context.tp != nullptr && context.tp->active && cache_fill_bytes >= expert_total_bytes;
-    // Opt in only after loading has proved full residency. The startup planner
+    // (experiment, off by default) Opt in only after loading has proved full residency. The startup planner
     // still reserves for a complement in case the actual cache fit falls short.
     const char* skip = std::getenv("BASALT_SKIP_FULL_COMPLEMENT");
     const bool full_gpu_mmap = skip && std::string_view(skip) == "1" && o.mmap_experts &&

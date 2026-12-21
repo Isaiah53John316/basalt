@@ -249,6 +249,7 @@ void Engine::warm_prompt_path(Session& s) {
         const int64_t cap_tokens = v != nullptr ? std::atoll(v) : 1024;
         if (cap_tokens > 0) warm_chunk = std::min<int64_t>(warm_chunk, std::max<int64_t>(cap_tokens, 512));
     }
+    // (experiment, off by default) a second warm pass only when asked; the first pass warms the same kernels.
     const char* two_env = std::getenv("BASALT_WARM_TWO");
     const bool run_two = two_env != nullptr && std::atoi(two_env) != 0;
     const int64_t cap = o.max_context - 2;   // (the slot's cells end there)
