@@ -270,7 +270,7 @@ bool Runtime::batch_round() {
             for (int i = 0; i < n_local; ++i)
                 chance[(size_t) i] = bpolicy->chance_rate(bs[(size_t) slots_in[(size_t) i]].dprob[0]);
             const int hot = hottest_confident_slot(chance, bar);
-            if (hot < 0) return;
+            if (hot < 0 || share[(size_t) hot] >= per_slot_cap) return;   // at the cap: no extra row to charge
             hot_local = hot;
             hot_T0 = share[(size_t) hot];
             share[(size_t) hot] += 1;
