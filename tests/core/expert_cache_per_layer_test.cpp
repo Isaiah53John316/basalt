@@ -38,6 +38,13 @@ int main() {
                 }
             }
         }
+        // Exercise the last logical slot after the sized arena has been partitioned.
+        cache.set_hot_admission(true);
+        cache.slot_of(2, 0);
+        if (cache.admit(2, 3) != 5 || cache.slot_of(2, 1) != -1) {
+            std::fputs("last slot was not tracked for eviction\n", stderr);
+            return 1;
+        }
     }
     std::puts("expert cache per-layer admission: uniform and sized caches passed");
     return 0;

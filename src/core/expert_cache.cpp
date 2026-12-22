@@ -435,16 +435,18 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
         off[i + 1] = off[i] + ((uint64_t) slot_bytes[i] + 255) / 256 * 256;
         mx = slot_bytes[i] > mx ? slot_bytes[i] : mx;
     }
-    // one allocation of the summed size and kReadPast more, through the uniform path's checks: n "slots" of 1 byte. open()
+    // one allocation of the summed size and kReadPast more, through the uniform path's checks: one slot spanning the entire arena. open()
     // zeroes all of it: a kernel's last loads read past a blob into the next slot (or past the last one) and multiply what
     // they find by zero activations, so an empty slot must hold finite values
-    if (!open((int64_t) (off.back() + kReadPast), n_layers, n_expert, 1, err, zero_stream)) return false;
+    // open also creates per-slot host metadata. Never pass the byte count as the slot count.
+    if (!open(1, n_layers, n_expert, (int64_t) (off.back() + kReadPast), err, zero_stream)) return false;
     slots_ = (int64_t) slot_bytes.size();
     live_slots_ = slots_;
     blob_ = mx;
     off_ = std::move(off);
-    // each layer's cursor at the bottom of its own range, as open() seeds it - open() above ran on byte-sized "slots",
-    // so its seeds are not slot indices
+    slot_owner_.assign(slot_bytes.size(), -1);
+    slot_use_.assign(slot_bytes.size(), 0);
+    // Rebuild per-layer cursors for the logical slots.
     layer_next_.assign((size_t) (n_layers > 0 ? n_layers : 0), 0);
     for (int64_t l = 0; l < n_layers; ++l) {
         int64_t lo = 0, hi = 0;
