@@ -247,6 +247,14 @@ public:
     /// embedding where non-null (an image's <|image_pad|> cells).  Null (default): every position embeds its token.
     const float* const* embd_rows = nullptr;
 
+    /// --kv-block-share: exact-position prefix KV reuse across sessions (core::KvBlockCache).  A prompt
+    /// block whose tokens and provenance match a cached block at the same absolute position is copied
+    /// byte-for-byte into this session's KV pool; divergent decode writes copy-on-write.
+    void set_kv_block_share(bool on) { kv_block_share_ = on; }
+    bool kv_block_share() const { return kv_block_share_; }
+    /// This run's block-cache provenance: model geometry seed, KV format, rope scale, control-vector state.
+    uint64_t kv_provenance() const;
+
     /// LAYER SPLIT (multi-GPU): this prompt path runs layers [layer_begin, layer_end) (-1: to the last) on the
     /// device `init` runs on.  A stage that does not start at layer 0 reads each chunk's residual rows from the
     /// previous stage instead of embedding the tokens; a stage that does not end at the last layer copies its rows
@@ -291,6 +299,7 @@ private:
     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
     bool rows_in_place_ = false;        ///< the next run's rows are in this stage's own buffers (continue_in_place)
     bool keep_last_ = false;            ///< set_keep_last
+    bool kv_block_share_ = false;       ///< --kv-block-share
 
     std::string next_err_;
     std::future<bool> next_run_;

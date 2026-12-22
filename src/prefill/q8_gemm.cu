@@ -55,7 +55,15 @@ struct Args {
     Seg seg[MAX_SEG];
     const float* a_scale;
     int nseg, ntok, tok_tiles, total_tiles, k_tiles, k_blocks, a_sc_ld, epi;
+    int epi4;   // the FP32 epilogue may store four columns per lane (every segment 16-byte aligned, ld and rows
+                // multiples of 4); else the two-column store
 };
+
+__device__ __forceinline__ uint64_t evict_last_policy() {
+    uint64_t p;
+    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(p));
+    return p;
+}
 
 __device__ __forceinline__ unsigned su(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm2(unsigned& r0, unsigned& r1, unsigned a) {
@@ -237,6 +245,7 @@ void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
         stage.template operator()<2>(full_kt & 1, (unsigned) ((full_kt / 2) & 1));
     }
 
+    const uint64_t pol = evict_last_policy();
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
 #pragma unroll
@@ -254,14 +263,33 @@ void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
                         *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<uint16_t*>(seg.dst) + (int64_t) tk * seg.ld + r) = b2;
                         continue;
                     }
-                    float2* dst = reinterpret_cast<float2*>(orow + r);
-                    if (p.epi == (int) Epilogue::Add) {
-                        float2 v = *dst;
-                        v.x += acc[mt][mr][2 * h];
-                        v.y += acc[mt][mr][2 * h + 1];
-                        *dst = v;
+                    if (p.epi4) {
+                        // one 16-byte store of columns r..r+3: this lane's pair and lane + 1's, skipping L1 and
+                        // kept in L2; the odd lanes' sums ride in the even lanes' store
+                        const float a0 = acc[mt][mr][2 * h], a1 = acc[mt][mr][2 * h + 1];
+                        const float b0 = __shfl_down_sync(0xffffffffu, a0, 1), b1 = __shfl_down_sync(0xffffffffu, a1, 1);
+                        if ((lane & 1) == 0) {
+                            float4* d4 = reinterpret_cast<float4*>(orow + r);
+                            if (p.epi == (int) Epilogue::Add) {
+                                const float4 v = *d4;
+                                asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;"
+                                             ::"l"(d4), "f"(v.x + a0), "f"(v.y + a1), "f"(v.z + b0), "f"(v.w + b1),
+                                             "l"(pol) : "memory");
+                            } else {
+                                asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;"
+                                             ::"l"(d4), "f"(a0), "f"(a1), "f"(b0), "f"(b1), "l"(pol) : "memory");
+                            }
+                        }
                     } else {
-                        *dst = make_float2(acc[mt][mr][2 * h], acc[mt][mr][2 * h + 1]);
+                        float2* dst = reinterpret_cast<float2*>(orow + r);
+                        if (p.epi == (int) Epilogue::Add) {
+                            float2 v = *dst;
+                            v.x += acc[mt][mr][2 * h];
+                            v.y += acc[mt][mr][2 * h + 1];
+                            *dst = v;
+                        } else {
+                            *dst = make_float2(acc[mt][mr][2 * h], acc[mt][mr][2 * h + 1]);
+                        }
                     }
                 }
             }
@@ -397,6 +425,7 @@ void gemm_128x128_u16_kernel(const __grid_constant__ Args p) {
     for (int kt = 0; kt < full_kt; ++kt) run_kt.template operator()<4>(kt);
     if (full_kt < p.k_tiles) run_kt.template operator()<2>(full_kt);
 
+    const uint64_t pol = evict_last_policy();
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
 #pragma unroll
@@ -414,14 +443,33 @@ void gemm_128x128_u16_kernel(const __grid_constant__ Args p) {
                         *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<uint16_t*>(seg.dst) + (int64_t) tk * seg.ld + r) = b2;
                         continue;
                     }
-                    float2* dst = reinterpret_cast<float2*>(orow + r);
-                    if (p.epi == (int) Epilogue::Add) {
-                        float2 v = *dst;
-                        v.x += acc[mt][mr][2 * h];
-                        v.y += acc[mt][mr][2 * h + 1];
-                        *dst = v;
+                    if (p.epi4) {
+                        // one 16-byte store of columns r..r+3: this lane's pair and lane + 1's, skipping L1 and
+                        // kept in L2; the odd lanes' sums ride in the even lanes' store
+                        const float a0 = acc[mt][mr][2 * h], a1 = acc[mt][mr][2 * h + 1];
+                        const float b0 = __shfl_down_sync(0xffffffffu, a0, 1), b1 = __shfl_down_sync(0xffffffffu, a1, 1);
+                        if ((lane & 1) == 0) {
+                            float4* d4 = reinterpret_cast<float4*>(orow + r);
+                            if (p.epi == (int) Epilogue::Add) {
+                                const float4 v = *d4;
+                                asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;"
+                                             ::"l"(d4), "f"(v.x + a0), "f"(v.y + a1), "f"(v.z + b0), "f"(v.w + b1),
+                                             "l"(pol) : "memory");
+                            } else {
+                                asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;"
+                                             ::"l"(d4), "f"(a0), "f"(a1), "f"(b0), "f"(b1), "l"(pol) : "memory");
+                            }
+                        }
                     } else {
-                        *dst = make_float2(acc[mt][mr][2 * h], acc[mt][mr][2 * h + 1]);
+                        float2* dst = reinterpret_cast<float2*>(orow + r);
+                        if (p.epi == (int) Epilogue::Add) {
+                            float2 v = *dst;
+                            v.x += acc[mt][mr][2 * h];
+                            v.y += acc[mt][mr][2 * h + 1];
+                            *dst = v;
+                        } else {
+                            *dst = make_float2(acc[mt][mr][2 * h], acc[mt][mr][2 * h + 1]);
+                        }
                     }
                 }
             }
@@ -709,6 +757,19 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     p.k_blocks = (int) (w_cols >> 5);
     p.a_sc_ld = (int) act_scale_ld(rows);
     p.epi = (int) epi;
+    // the four-column epilogue store needs every segment's rows 16-byte aligned at a multiple-of-4 ld and a
+    // multiple-of-4 row count (the last quad's store stays inside the segment)
+    p.epi4 = 0;
+    if (epi != Epilogue::StoreBF16) {
+        p.epi4 = 1;
+        for (int i = 0; i < nseg; ++i) {
+            const Segment& s = seg[i];
+            if (((uintptr_t) s.dst & 15) != 0 || (s.ld_dst & 3) != 0 || s.rows % 4 != 0) {
+                p.epi4 = 0;
+                break;
+            }
+        }
+    }
     const unsigned grid = (unsigned) (p.tok_tiles * p.total_tiles);
     if (use_128) {
         gemm_128x128_u16_kernel<<<grid, 512, smem_bytes<128, 128>(), (cudaStream_t) stream>>>(p);

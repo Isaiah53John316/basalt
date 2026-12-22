@@ -234,7 +234,9 @@ void grouped_streams(bool int8) {
     SessionState ss;
     void* sb = nullptr;
     cuda_check(cudaMalloc(&sb, session_bytes(g, cells, K)));
+    std::fprintf(stderr, "[diag] grouped_streams: before session_init\n");
     check(session_init(g, cells, K, sb, ss) > 0, "an elastic session");
+    std::fprintf(stderr, "[diag] grouped_streams: after session_init\n");
     qsa_set_kv_elastic(0);
     qsa_set_kv_int8(false);
     const QsaState& primary = ss.qsa_states[ss.qsa_primary()];
@@ -327,6 +329,26 @@ void full_session(int fmt, int mode, int experts) {
         cuda_check(cudaMemset(ss.gdn_state,0x5a,sizes.gdn));
         cuda_check(cudaDeviceSynchronize());
         check(deferral.finish(err) && deferral.pending()==nullptr,"finish deferred checkpoint save");
+        {
+            const auto cmp = [](const char* name, const CheckpointBytes& a, const CheckpointBytes& b) {
+                if (a.size() != b.size()) {
+                    std::fprintf(stderr, "[diag] %s size mismatch: deferred=%zu plain=%zu\n", name, a.size(), b.size());
+                    return;
+                }
+                for (size_t j = 0; j < a.size(); ++j) {
+                    if (a[j] != b[j]) {
+                        std::fprintf(stderr, "[diag] %s differs at byte %zu: deferred=%02x plain=%02x\n",
+                                     name, j, a[j], b[j]);
+                        return;
+                    }
+                }
+            };
+            cmp("state_a", deferred.state_a, checkpoint.state_a);
+            cmp("state_b", deferred.state_b, checkpoint.state_b);
+            cmp("state_c", deferred.state_c, checkpoint.state_c);
+            cmp("state_d", deferred.state_d, checkpoint.state_d);
+            cmp("state_e", deferred.state_e, checkpoint.state_e);
+        }
         check(deferred.state_a.size()==checkpoint.state_a.size() &&
               std::equal(deferred.state_a.begin(),deferred.state_a.end(),checkpoint.state_a.begin()) &&
               std::equal(deferred.state_b.begin(),deferred.state_b.end(),checkpoint.state_b.begin()) &&
@@ -486,7 +508,11 @@ void full_session(int fmt, int mode, int experts) {
         check(conversation_snapshot_save(fresh,view,ss,g,draft.state,err),"full capture reference after growth or rewind");
         size_t peak=0,reused=0;
         check(conversation_snapshot_capture_bytes(reuse,view,ss,g,draft.state,peak,err),"admit incremental capture peak");
-        check(conversation_snapshot_save(incremental,view,ss,g,draft.state,err,std::move(reuse),&reused),"capture with retained pages");
+        {
+            const bool ok = conversation_snapshot_save(incremental,view,ss,g,draft.state,err,std::move(reuse),&reused);
+            if (!ok) std::fprintf(stderr, "[diag] incremental save failed: %s\n", err.c_str());
+            check(ok,"capture with retained pages");
+        }
         check(incremental.bytes() <= peak,"incremental allocation stays within admitted bound");
         check(incremental.live.state_a==fresh.live.state_a && incremental.live.state_b==fresh.live.state_b &&
               incremental.live.state_d==fresh.live.state_d && equal(incremental.kv[0],fresh.kv[0]) &&
@@ -581,8 +607,11 @@ int main() {
           "the model and shared request path see the same conversation pool switch");
     int devices=0;
     if (cudaGetDeviceCount(&devices)!=cudaSuccess || !devices) return 77;
+    std::fprintf(stderr, "[diag] before elastic_backing\n");
     elastic_backing();
+    std::fprintf(stderr, "[diag] before ring_pages\n");
     ring_pages();
+    std::fprintf(stderr, "[diag] before grouped_streams(false)\n");
     grouped_streams(false);
     grouped_streams(true);
     for (int fmt : std::array<int,5>{kKvF16,kKvInt8,kKvQ4,3,5}) for (int mode : {0,1,2}) {

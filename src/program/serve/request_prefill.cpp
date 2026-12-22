@@ -89,6 +89,15 @@ Flow Request::read_prompt() {
         // at a picture's edge
         if (end > std::max(resume, root_at) && end < last) media_at = end;
     }
+    // --exp prompt_spread=1: message-boundary checkpoints at every turn-token position in the prompt's history.
+    // When a conversation turn is rewritten mid-way, the engine resumes from the closest boundary instead of the
+    // last whole-turn checkpoint, reusing more of the valid prefix. Bit-exact: KV below each boundary is untouched.
+    spread_ats.clear();
+    if (runtime_.o.prompt_cache > 0 && basalt::core::exp_flag("prompt_spread", 0.0) > 0 && turn_at > resume) {
+        for (int64_t i = resume; i < turn_at; ++i)
+            if (ids[(size_t) i] == runtime_.o.turn_token) spread_ats.push_back(i);
+        std::sort(spread_ats.begin(), spread_ats.end());
+    }
     limit_parts();
     at = read_from;
     // the last window of the last windowed part carries the last prompt token too: the first generated
@@ -96,7 +105,10 @@ Flow Request::read_prompt() {
     fold_p0 = n - 1;
     defer_read = -1;
     prompt_parts_begin();
-    for (const int64_t to : {root_at, media_prefix_at, media_at, turn_at, n - 1}) {
+    std::vector<int64_t> part_bounds{root_at, media_prefix_at, media_at, turn_at, n - 1};
+    part_bounds.insert(part_bounds.end(), spread_ats.begin(), spread_ats.end());
+    std::sort(part_bounds.begin(), part_bounds.end());
+    for (const int64_t to : part_bounds) {
         if (to <= at) continue;
         const bool time_media = first_token_timing && !runtime_.req_imgs.empty();
         const auto start = time_media ? Clock::now() : Clock::time_point{};

@@ -40,6 +40,9 @@ credentials and prompt data. Review any backtraces for sensitive values before s
 | `--image FILE`, `--image-at N`, `--image-pad-id ID` | CLI, serve | | A picture for the one-shot prompt: its embedding block goes before the prompt token at index N (every `--image` needs an `--image-at`; they rise and stay inside the prompt). `--image-pad-id` is the prompt token that stands for a picture's rows (`--serve`; default the pack's). |
 | `--vision-external` | serve | off | The server takes images whose embeddings come from `basalt-vision --model FILE` (the server's `vision` with a GPU number starts it). |
 | `--list-flags` | engine | | Print the flags this build accepts and exit, touching no GPU; the server asks for them to check a config. |
+| `--kv-block-share` | | off | Qwen4-35B-A3B. Reuses precomputed KV for prompt prefixes shared with earlier sessions at identical absolute positions. Exact reuse is bitwise; divergent writes copy-on-write. |
+| `--decode-cpu-share` | | 0.0 | Qwen4-35B-A3B. The decode-time share of distinct expert-cache misses the GPU reads over PCIe instead of the CPU pool computing them. 0 (default): today's cpu_us/(cpu_us+bus_us) selection. |
+| `--pcie-share` | | 0.0 | Qwen4-35B-A3B. The GPU share of expert-cache misses read over PCIe instead of computed by the CPU pool. 0.0 (default): CPU computes all misses. 1.0: GPU reads all misses over PCIe. |
 | `--gpu-plan` | engine | | Print the `--gpu`, `--gpu-mode` and `--gpu-share` choice as JSON, with what the start would place on each card and in RAM ([the memory section](gpus.md#what-fits-the-plans-memory-section)), and exit. |
 | `--plan-reclaim-mib CARD:MIB,..` | engine | none | With `--gpu-plan`: memory per card, in MiB and by `--gpu` number, to count as free on top of what the driver reports, for a start that replaces processes running now (a server it restarts). [GPUs](gpus.md#a-start-that-replaces-a-running-server) |
 
@@ -185,6 +188,20 @@ To inspect the engine command before a run, use `bin/basalt-bench --config basal
 - `concur9_logit_hash=1`: print a hash of each accepted row's head logits on stderr.
 - `spec_log=1`: with `--draft-log`, also write each row's target distribution.
 - `host_ev=1`: print GPU time per window's verify, commit and draft, and the idle gap.
+- `dec_bs=1`: decode MoE experts through the direct block-scaled MMA path (W8A8 `e4m3×e4m3`, W4A8 `e4m3×e2m1`, ue8m0
+  scales) instead of decoding weights to f16/bf16 per element. Numerics change (8-bit activations); default off.
+- `attn_f16qk=1`: decode attention's S = Q K^T accumulates on the full-rate f16 MMA instead of fp32. Numerics change;
+  default off.
+- `coprune=1`: window-coherent expert pruning for `--route-tail-skip`: only tail entries whose expert appears once in
+  the window, carries weight under 0.16, and is outside the window's top-4 core experts are dropped, and the token's
+  remaining weights are renormalized to their exact prior sum. Lossy; default off.
+- `expert_evict=1`: hotness-aware expert-cache admission: a full layer's range gives its coldest slot (least recently
+  seen) to a routed expert instead of refusing the admission. Default off.
+- `park_kv_int8=1`: conversation parks compress their K/V to INT8 per 64-value group (codes plus group scales) in
+  place of the live format's bytes; a restore decompresses and re-encodes. About 1.78x more conversations per RAM
+  byte at equal budget. Default off.
+- `tokenizer_parallel=1`: requests over 128 KiB merge their pretokenized pieces on up to eight threads, each with its
+  own memo copy. Exact (pieces merge independently); default off.
 
 ## `basalt-plan`
 

@@ -82,9 +82,10 @@ class EngineBatch:
         # Hints never choose a slot, reduce the prompt, or affect the context bound.
         hint = None
         work = max(1, n)
-        if not embeddings and isinstance(ids, PromptText) and n >= 4096 and getattr(self, "slot_hints", None):
+        hints = getattr(self, "slot_hints", None)
+        if not embeddings and isinstance(ids, PromptText) and n >= 4096 and hints:
             with self.slot_cv:
-                idle = [h for h, busy in zip(self.slot_hints, self.slot_busy) if not busy and h]
+                idle = [h for h, busy in zip(hints, self.slot_busy) if not busy and h]
             work = prompt_work(ids.text, n, idle)
             hint = prompt_hint(ids.text, n)
 

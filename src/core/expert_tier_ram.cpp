@@ -423,6 +423,15 @@ int ExpertTier::ranked(int layer, int r) const {
     return rank_.empty() ? r : rank_[(size_t) layer * n_expert_ + r];
 }
 
+// The device alias of a layer's pinned RAM span: its registration's mapped address through the pin's slice
+// aliases, null when the span was not registered mapped (the fill seam then copies H2D as before).
+const uint8_t* ExpertTier::ram_alias(int layer) const {
+    if (layer < 0 || (size_t) layer >= ram_pins_.size()) return nullptr;
+    const core::RamPin& p = ram_pins_[(size_t) layer];
+    if (p.registered_bytes == 0 || p.slice_devices.empty()) return nullptr;
+    return ram_pin_alias(p.slice_starts, p.slice_devices, 0);
+}
+
 // The routing order from the profile file: per layer, the order its pairs come in.  A tier that owns a SLICE of the
 // model's layers (ExpertTierSpec::profile_*, a gpu-mode split card) reads the full profile and keeps the ranking of
 // its own layers - the same slice core::build_expert_rank applies in the CPU unit tests.

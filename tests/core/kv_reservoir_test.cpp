@@ -6,6 +6,7 @@
 #include "basalt/core/kv_reservoir.hpp"
 
 #include <cstdio>
+#include <map>
 #include <set>
 #include <vector>
 
@@ -23,6 +24,33 @@ struct Fake {
     int alive = 0, created = 0, released = 0;
     int limit = 1 << 30;   // pages the "card" can give
     std::set<unsigned long long> live;
+    // a refcounting source: retain adds an owner, release hands the page to the driver with its last owner
+    std::map<unsigned long long, unsigned> refs;
+    basalt::core::PageSource counted() {
+        basalt::core::PageSource s = source();
+        auto create = s.create;
+        s.create = [this, create](uint64_t bytes, bool* oom) -> unsigned long long {
+            const unsigned long long h = create(bytes, oom);
+            if (h != 0) refs[h] = 1;   // the creator owns the page, as the driver's source does
+            return h;
+        };
+        s.retain = [this](unsigned long long h) -> unsigned {
+            auto it = refs.find(h);
+            return it == refs.end() ? 0u : ++it->second;
+        };
+        s.unretain = [this](unsigned long long h) {
+            auto it = refs.find(h);
+            if (it != refs.end() && --it->second == 0) refs.erase(it);
+        };
+        s.release = [this](unsigned long long h) {
+            auto it = refs.find(h);
+            if (it != refs.end() && --it->second != 0) return;   // an owner remains: the page stays
+            if (it != refs.end()) refs.erase(it);
+            check(live.erase(h) == 1, "a page is released once");
+            --alive, ++released;
+        };
+        return s;
+    }
     basalt::core::PageSource source() {
         basalt::core::PageSource s;
         s.create = [this](uint64_t, bool* oom) -> unsigned long long {
@@ -117,6 +145,21 @@ int main() {
         check(r.hold(5 * G, G, f.source(), err) && f.created == 8 && r.free_pages() == 0 && r.floor_pages() == 5, "a floor below the pages out creates none");
         for (const unsigned long long h : got) r.give(h);
         check(f.released == 3 && f.alive == 5 && r.free_pages() == 5, "the gives release down to the floor");
+    }
+    {   // a page the block cache pins (a retain) is not evicted by a give above the floor: release frees a page
+        // only with its last owner, so the cache's source page outlives the arena that gave it back
+        Fake f;
+        KvReservoir r;
+        check(r.hold(G, G, f.counted(), err), "hold a one-page floor");
+        const unsigned long long h = r.take();
+        const unsigned long long g2 = r.take();
+        check(f.refs[h] == 1 && f.refs[g2] == 1, "each page starts with its creator as its only owner");
+        check(r.retain(h) == 2 && r.retain(g2) == 2, "the block cache retains both");
+        r.give(h);   // owned above the floor: the release path, which an owner count holds back
+        check(f.released == 0 && f.alive == 2 && f.live.count(h) == 1, "a retained page survives a give above the floor");
+        r.unretain(h);
+        r.unretain(g2);
+        check(f.refs.count(h) == 0 && f.refs[g2] == 1, "the cache's retain is the last owner left on g2");
     }
     {   // a floor the card cannot give after open: the pages out stay their users', no floor is held
         Fake f;

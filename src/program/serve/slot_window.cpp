@@ -187,9 +187,36 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     const int T = w.T;
     std::vector<int32_t>& win_ = w.win;
     std::vector<int32_t>& out_ = w.out;
+    // --exp spec_coupled: at temperature > 0 the accepted prefix is no longer just the run of drafts equal to the
+    // target's pick; a draft the target rates at least as high as its own pick is typical and is kept. The residual
+    // resample that would make the kept set exact is the TODO at the rejection below.
+    const basalt::kernels::SamplerParams& csp = slot_sampling[(size_t) b];
+    const bool coupled = basalt::core::exp_flag("spec_coupled", 0) != 0 && !csp.greedy && csp.temperature > 0.0f;
+    std::vector<float> clog;
+    std::string cwhy;
+    bool cbad = false;
+    const auto accept_run = [&](int from) {
+        int a = from;
+        while (a < T - 1) {
+            const int32_t x = win_[(size_t) a + 1];
+            const int32_t pk = out_[(size_t) a];
+            if (x == pk) { ++a; continue; }
+            if (!coupled) break;
+            // The target's row-a logits: keep the draft when the target rates it at least as high as its own pick.
+            // TODO(spec_coupled): residual resample - on rejection, redraw from max(p - q*1[R], 0) renormalized,
+            // which needs the drafter's proposal q; MTP exposes only a scalar chance per draft. The sampler's
+            // drawn-drafts path (sampler.hpp draw_drafts) is the exact residual resample and is already exact for
+            // DFlash2; MTP's coupled resample routes through it once the drafter exposes per-draft q.
+            clog.resize((size_t) n_vocab);
+            if (const basalt::model::Result r = s.copy_logits(a, clog.data()); !r.ok()) { cwhy = r.message; cbad = true; return a; }
+            if (clog[(size_t) x] < clog[(size_t) pk]) break;
+            ++a;
+        }
+        return a;
+    };
     int a = 0;
     if (w.tree_acc >= 0) a = w.tree_acc;
-    else while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
+    else { a = accept_run(0); if (cbad) return failed(cwhy); }
     const int64_t ctx = slot_context(b);
     int emit_a = a;   // last row whose pick is emitted (-1 if grammar hits a dead end on row 0)
     if (sl.script_guard.on && script_vocab) {
@@ -273,7 +300,8 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
                 sl.produced + (miss + 1) >= sl.max_new || sl.p + (miss + 1) + 2 > ctx)
                 break;
             a = miss + 1;
-            while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
+            a = accept_run(a);
+            if (cbad) return failed(cwhy);
             emit_a = a;
             scan_from = miss + 1;
         }

@@ -136,6 +136,7 @@ __device__ void resolve_part(const KvStreamMap& m, const int32_t* __restrict__ i
             const int sl = m.page_table[b];
             if (sl >= 0) {
                 m.slot_stamp[sl] = epoch;
+                if (m.host_stamp) m.host_stamp[sl] = epoch;
                 m.slot_ref[sl] = 1;
             } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
                 const int idx = atomicAdd(&m.ctl[10], 1);
@@ -174,6 +175,7 @@ __device__ void resolve_part(const KvStreamMap& m, const int32_t* __restrict__ i
         if (cand && rank < want) {
             m.miss_slot[got + rank] = j;
             m.slot_stamp[j] = epoch;   // taken: a sweep that wraps around must not take it twice
+            if (m.host_stamp) m.host_stamp[j] = epoch;
         } else if (threadIdx.x < cut && !mine) {
             m.slot_ref[j] = 0;
         }
@@ -191,6 +193,7 @@ __device__ void resolve_part(const KvStreamMap& m, const int32_t* __restrict__ i
         if (old >= 0) m.page_table[old] = -1;
         m.slot_block[sl] = b;
         m.slot_stamp[sl] = epoch;
+        if (m.host_stamp) m.host_stamp[sl] = epoch;
         m.slot_ref[sl] = 1;
         m.page_table[b] = sl;
     }

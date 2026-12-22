@@ -68,6 +68,9 @@ struct SessionState {
     /// The doorbell the host loop polls.  Null until a caller provides one - the engine runs without it, and
     /// neither `session_token` nor `session_replay` looks at it.
     const Doorbell* db = nullptr;
+    /// --exp kv_offload: the last issued layer's prefetch-done event, waited on before the next graph launch so the
+    /// prefetched blocks are resident before the attention that reads them. Null when no layer issued one.
+    void* pf_wait = nullptr;
 
     // ================================ THE PLE, AND IT IS SEQUENCE STATE ================================
     //

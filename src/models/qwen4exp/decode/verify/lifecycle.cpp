@@ -482,9 +482,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     {
         int least = 0, greatest = 0;
-        if (cudaDeviceGetStreamPriorityRange(&least, &greatest) != cudaSuccess ||
+        const bool range_ok = cudaDeviceGetStreamPriorityRange(&least, &greatest) == cudaSuccess;
+        // --exp graph_prio_low: the shared expert's up-projection stream, the streamed operand beside the decode
+        // windows, takes the LOWEST priority instead of the greatest; default off keeps it at the greatest.
+        const int sh2_prio = exp_flag("graph_prio_low", 0) != 0 ? least : greatest;
+        if (!range_ok ||
             cudaStreamCreateWithPriority(&sh_hi_, cudaStreamNonBlocking, greatest) != cudaSuccess ||
-            cudaStreamCreateWithPriority(&sh_hi2_, cudaStreamNonBlocking, greatest) != cudaSuccess ||
+            cudaStreamCreateWithPriority(&sh_hi2_, cudaStreamNonBlocking, sh2_prio) != cudaSuccess ||
             cudaEventCreateWithFlags(&ev_sh2_, cudaEventDisableTiming) != cudaSuccess ||
             cudaStreamCreateWithPriority(&ring_hi_, cudaStreamNonBlocking, greatest) != cudaSuccess ||
             cudaEventCreateWithFlags(&ev_ring_, cudaEventDisableTiming) != cudaSuccess ||

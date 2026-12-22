@@ -6,7 +6,8 @@
 // The tile design is adapted from ingine-batch's batch/moe.cu (Apache-2.0): few entries an expert, so a work item is ROWS
 // weight rows (warps of 16) x one tile of up to TT entries of one expert over the whole K; each weight is decoded once a
 // tile, straight from the staged codes into A fragments in registers; K streams in chunks of 128 values through NS
-// shared-memory stages (cp.async, weights read once: evict-first), two or more blocks an SM.
+// shared-memory stages (cp.async, weights read once: evict-first), sized to the SM's shared memory (the C::SMEM
+// static assert below).
 //
 // Numerics. A weight decodes exactly into the MMA's A type: NVFP4 as E2M1 times its UE4M3 sub-block scale in f16 (at
 // most 5 significant bits, |w| in [2^-10, 2688]); MXFP8 as E4M3 times its UE8M0 block scale in bf16. The activations
@@ -62,6 +63,12 @@ __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) 
 __device__ __forceinline__ uint64_t evict_first_policy() {
     uint64_t p;
     asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+    return p;
+}
+// the epilogue stores' L2 policy: the result stream is kept (evict last) so it does not evict the hot operands
+__device__ __forceinline__ uint64_t evict_last_policy() {
+    uint64_t p;
+    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(p));
     return p;
 }
 // (the 8-byte copy takes no L2 cache hint: the hinted form traps on sm_120)
@@ -310,6 +317,193 @@ __device__ __forceinline__ void item_loop(uint8_t* smem, const uint8_t* const* r
 
 __device__ __forceinline__ float chains(const float (&a)[4][4], int i) {
     return __fadd_rn(__fadd_rn(a[0][i], a[1][i]), __fadd_rn(a[2][i], a[3][i]));
+}
+
+// ---- block-scaled MMA (sm_120a mxf8f6f4.block_scale, the prefill moe_mxfp8.cu instruction set) -----------------------
+// m16n8k32 row.col f32 accumulate: A = 16 tokens x 32 values in e4m3 codes (four registers, four values each),
+// B = 8 weight rows x 32 values in e2m1 codes (two registers) or e4m3 (two registers), scale vectors ue8m0 one byte
+// per 32 values per row/column.  The two .b16 immediates after the scales select the scale byte and the quad lane that
+// supplies it per k group (the prefill path's proven operands: (0, k step) for e2m1 B, (0, 0) for e4m3 B).
+template<bool B_E4M3>
+__device__ __forceinline__ void mma_bs32(float* d, const uint32_t* a, uint32_t b0, uint32_t b1, uint32_t sfa,
+                                          uint32_t sfb) {
+    if constexpr (B_E4M3)
+        asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
+                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
+                       "r"(sfa), "h"((unsigned short) 0), "h"((unsigned short) 0), "r"(sfb), "h"((unsigned short) 0), "h"((unsigned short) 0));
+    else
+        asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
+                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
+                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
+                       "r"(sfa), "h"((unsigned short) 0), "h"((unsigned short) 0), "r"(sfb), "h"((unsigned short) 0), "h"((unsigned short) 0));
+}
+
+// ue4m3's bits as a float (0x7F as 0, sign ignored: the magnitude is what the block scale needs)
+__device__ __forceinline__ float ue4m3_bits_f32(uint32_t u) {
+    const uint32_t m = u & 0x7F;
+    if (m == 0x7F) return 0.0f;
+    // E4M3: bits 6..3 exponent (bias 7), bits 2..0 mantissa; 0 as denormal-free zero
+    const int e = (int) ((m >> 3) & 0xF);
+    const int mm = (int) (m & 0x7);
+    if (e == 0) return (float) mm * 0.0078125f;   // denormals: mantissa x 2^-7
+    return (float) ((8 + mm) << (e - 1));
+}
+
+// ue8m0 as a float: 0xFF as 0, else 2^(u - 127) (0 as 2^-127, the denormal floor)
+__device__ __forceinline__ float ue8m0_byte_f32(uint32_t u) {
+    if (u == 0xFFu) return 0.0f;
+    return __uint_as_float(((u & 0xFF) + 127) << 23);
+}
+
+// the ue8m0 byte for a float: the exponent rounded to the NEAREST power of two (__float2int_rn, so a scale may sit
+// half a step below the value it scales - the codes are e4m3/e2m1 and saturate, never clip past it),
+// encoded as exponent + 127; 0 as 0
+__device__ __forceinline__ uint32_t ue8m0_encode(float x) {
+    if (x <= 0.0f) return 0u;
+    const int e = (int) __float2int_rn(__log2f(x));   // nearest power of two
+    const uint32_t b = (uint32_t) (e + 127);
+    return b < 255u ? b : 254u;
+}
+
+// 1 / ue8m0(amax), or 0 when amax is 0 (the codes stay 0)
+__device__ __forceinline__ float ue8m0_inv(float amax) {
+    const uint32_t b = ue8m0_encode(amax);
+    return b == 0u ? 0.0f : ue8m0_byte_f32(b);
+}
+
+// a float to an e4m3 code, saturating at 448 (the block's scale keeps it in range)
+__device__ __forceinline__ uint32_t float_to_e4m3_sat(float x) {
+    return (uint32_t) __nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3);
+}
+
+// round x down to a power of two (x > 0); the ue8m0 stand-in for a ue4m3 sub-block scale.  ldexpf, not a shift:
+// e is negative for any x below 1 (the ue4m3 scales reach down to 2^-9), and 1u << e is undefined there.
+__device__ __forceinline__ float pow2_floor(float x) {
+    const int e = (int) __float2int_rd(__log2f(x));
+    return ldexpf(1.0f, e);
+}
+
+// round a non-negative float to the nearest e2m1 value {0, .5, 1, 1.5, 2, 3, 4, 6}, ties to the smaller
+__device__ __forceinline__ float e2m1_round(float x) {
+    return x < 0.25f ? 0.0f : x < 0.75f ? 0.5f : x < 1.25f ? 1.0f : x < 1.75f ? 1.5f
+         : x < 2.5f ? 2.0f : x < 3.5f ? 3.0f : x < 5.0f ? 4.0f : 6.0f;
+}
+
+// the ue4m3 sub-block scale bytes of one row's 32-value block q as ue8m0 bytes, and the per-code scaling ratios: the
+// block's ue8m0 scale is the largest sub-block scale rounded down to a power of two, each sub-block's codes scaled by
+// its own ue4m3 scale over it (at most 1, so no code grows past its block's range).  Returns the ue8m0 byte; ratios0,
+// ratios1 get the two sub-blocks' ratios.
+__device__ __forceinline__ uint32_t ue4m3_block_to_ue8m0(const uint8_t* blk, float& ratio0, float& ratio1) {
+    const float s0 = ue4m3_bits_f32(blk[0]), s1 = ue4m3_bits_f32(blk[1]);
+    const float S = pow2_floor(fmaxf(s0, s1));
+    ratio0 = S > 0.0f ? s0 / S : 0.0f;
+    ratio1 = S > 0.0f ? s1 / S : 0.0f;
+    // the ue8m0 byte of S: S is a power of two 2^e, e in [-127, 127]
+    const int e = S > 0.0f ? (int) __float2int_rd(__log2f(S)) : -127;
+    return (uint32_t) (e + 127);
+}
+
+// a signed e2m1 code (bit 3 sign, bits 2..0 the magnitude index) re-quantized by a ratio onto the e2m1 grid: the
+// magnitude rounds to the nearest grid value, the sign is kept
+__device__ __forceinline__ uint32_t e2m1_quant(uint32_t code, float ratio) {
+    const uint32_t sign = (code >> 3) & 1u;
+    // the e2m1 magnitude grid indexed by the code's bits 2..0
+    const float mag = (code & 7u) == 0u ? 0.0f : (code & 7u) == 1u ? 0.5f : (code & 7u) == 2u ? 1.0f
+                      : (code & 7u) == 3u ? 1.5f : (code & 7u) == 4u ? 2.0f : (code & 7u) == 5u ? 3.0f
+                      : (code & 7u) == 6u ? 4.0f : 6.0f;
+    const float r = e2m1_round(mag * ratio);
+    uint32_t mi;
+    if (r == 0.0f) mi = 0;
+    else if (r == 0.5f) mi = 1;
+    else if (r == 1.0f) mi = 2;
+    else if (r == 1.5f) mi = 3;
+    else if (r == 2.0f) mi = 4;
+    else if (r == 3.0f) mi = 5;
+    else if (r == 4.0f) mi = 6;
+    else mi = 7;
+    return sign << 3 | mi;
+}
+
+// One k32 block's B fragment for the NVFP4 weights of output column `g`: the native 64-value block q/2's sub-block
+// q % 2, its codes re-quantized to e2m1 by the joined ue8m0 scale over the sub-block's ue4m3 scale. Returns b0, b1
+// (the MMA's two .b32 registers, codes in bits 5..2) and sfb (the ue8m0 byte).
+__device__ __forceinline__ void bs_nvfp4_b32(const uint8_t* wrow, int q, int g, int c, uint32_t& b0, uint32_t& b1,
+                                             uint32_t& sfb) {
+    const uint8_t* blk = wrow + (q >> 1) * 36;   // the native 64-value block holding values 32q..32q+31
+    float ratio0, ratio1;
+    sfb = ue4m3_block_to_ue8m0(blk, ratio0, ratio1);
+    const float ratio = (q & 1) ? ratio1 : ratio0;   // values 32q..32q+31 live in the block's sub-block q & 1
+    const uint8_t* codes = blk + 2;   // the block's 32 code bytes: value v at byte v >> 1, nibble v & 1
+    // b0's codes: values 32q+4c..32q+4c+3 at bytes 2+16q+2c (low, high nibbles) and 2+16q+2c+1 (low, high)
+    const uint8_t cb0 = codes[16 * q + 2 * c], cb1 = codes[16 * q + 2 * c + 1];
+    const uint32_t e0 = e2m1_quant(cb0 & 0xF, ratio), e1 = e2m1_quant(cb0 >> 4, ratio);
+    const uint32_t e2 = e2m1_quant(cb1 & 0xF, ratio), e3 = e2m1_quant(cb1 >> 4, ratio);
+    b0 = e0 << 2 | e1 << 10 | e2 << 18 | e3 << 26;
+    // b1's codes: values 32q+16+4c..32q+16+4c+3 at bytes 2+16q+8+2c and +1
+    const uint8_t cb2 = codes[16 * q + 8 + 2 * c], cb3 = codes[16 * q + 8 + 2 * c + 1];
+    const uint32_t e4 = e2m1_quant(cb2 & 0xF, ratio), e5 = e2m1_quant(cb2 >> 4, ratio);
+    const uint32_t e6 = e2m1_quant(cb3 & 0xF, ratio), e7 = e2m1_quant(cb3 >> 4, ratio);
+    b1 = e4 << 2 | e5 << 10 | e6 << 18 | e7 << 26;
+}
+
+// ---- the block-scaled item loop (--exp dec_bs): the staged weight rows are consumed raw, no per-element decode; the
+// activations come as e4m3 codes with ue8m0 scales per 32 values.  NVFP4 weights: each 32-value block's ue8m0 scale is
+// the largest ue4m3 sub-block scale rounded down to a power of two, the sub-block's codes re-quantized to e2m1 by that
+// ratio (double quantization, the gate's known cost).  MXFP8 weights: raw ue8m0 + e4m3 blocks.  K accumulates as four
+// chains of K/128 sequential k32 products, summed as (c0 + c1) + (c2 + c3).
+template<int TY, int K, bool GU, class C, int NB>
+__device__ __forceinline__ void bs_item_loop(const uint8_t* const* rowp, int n, const int* s_arow,
+                                             const uint8_t* Xc, const uint8_t* Xs, float (&acc)[NB][C::ROWS / 8][4]) {
+    constexpr bool E4M3_B = TY != kNvfp4;
+    const int tid = threadIdx.x, lane = tid & 31, g = lane >> 2, c = lane & 3;
+    constexpr int KB = K / 32;
+#pragma unroll
+    for (int nb = 0; nb < NB; ++nb)
+#pragma unroll
+        for (int rr = 0; rr < C::ROWS / 8; ++rr)
+#pragma unroll
+            for (int ch = 0; ch < 4; ++ch) acc[nb][rr][ch] = 0.0f;
+#pragma unroll 1
+    for (int q = 0; q < KB; ++q) {
+#pragma unroll
+        for (int nb = 0; nb < NB; ++nb) {
+            const int t0 = nb * 8 + g, t1 = t0 + 8;
+            if (t0 >= n && t1 >= n) continue;
+            const int row0 = s_arow[t0], row1 = s_arow[t1];
+            const uint8_t* a0c = Xc + (size_t) row0 * K;
+            const uint8_t* a1c = Xc + (size_t) row1 * K;
+            // the MMA's A fragment: a0 = row g's bytes 4c..4c+3 of this k32 block, a1 = row g+8's, a2 = row g's
+            // bytes 16+4c.., a3 = row g+8's
+            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(a0c + q * 32 + 4 * c);
+            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(a1c + q * 32 + 4 * c);
+            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(a0c + q * 32 + 16 + 4 * c);
+            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(a1c + q * 32 + 16 + 4 * c);
+            const uint32_t af[4] = {a0, a1, a2, a3};
+            // sfa: byte 0 = row g's ue8m0 scale for this block, byte 1 = row g+8's
+            const uint32_t sfa = Xs[(size_t) row0 * (K / 32) + q] | (Xs[(size_t) row1 * (K / 32) + q] << 8);
+#pragma unroll
+            for (int rr = 0; rr < C::ROWS / 8; ++rr)
+#pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    // the MMA output element (m) of tile rr is output column rr * 8 + c + 4 * (m >> 1), whose weight
+                    // row is that column itself
+                    const uint8_t* wrow = rowp[rr * 8 + c + 4 * (m >> 1)];
+                    uint32_t b0, b1, sfb;
+                    if constexpr (E4M3_B) {   // raw ue8m0 + e4m3 blocks: sub-block q % 4 of the row's q / 4-th 128-value block
+                        const uint8_t* blk = wrow + (q >> 2) * 132 + (q & 3) * 32 + 4;
+                        sfb = wrow[(q >> 2) * 132 + (q & 3)];
+                        b0 = *reinterpret_cast<const uint32_t*>(blk + 4 * c);
+                        b1 = *reinterpret_cast<const uint32_t*>(blk + 16 + 4 * c);
+                    } else {   // NVFP4: ue4m3 sub-blocks joined into one ue8m0 block, codes re-quantized
+                        bs_nvfp4_b32(wrow, q, g, c, b0, b1, sfb);
+                    }
+                    mma_bs32<E4M3_B>(acc[nb][rr], af, b0, b1, sfa, sfb);
+                }
+        }
+    }
 }
 
 /// One work item of gate/up with the SwiGLU: tile `tile`, weight row block `rblk` (a grid of tiles x 2 n_ff / ROWS items,

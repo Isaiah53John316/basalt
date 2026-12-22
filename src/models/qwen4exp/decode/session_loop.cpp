@@ -1,7 +1,9 @@
 // src/models/qwen4exp/decode/session_loop.cpp - the session's token loop and the single-token graph.
 #include "basalt/models/qwen4exp/decode/session.hpp"
+#include "layer_internal.hpp"
 #include "session_internal.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include <algorithm>
@@ -64,6 +66,12 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
     const int64_t k = s.k;
     const size_t parts_bytes = (size_t) k * g.n_embd * 4;
     ++gr.calls_total;
+    // --exp kv_offload: the importance prefetch. A streamed layer's resolve also runs on its own stream after the
+    // window's graph, pulling the blocks this window's indexer picked from the host copy while the rest of the
+    // window computes; the next graph waits for it, so the attention reads resident blocks. The graphs are unchanged.
+    const bool pf_on = basalt::core::exp_flag("kv_offload", 0) != 0;
+    const int64_t pf_cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, qsa_shapes(g));
+    int64_t pf_qi = 0;
 
     // ================================ THE POSITION, WHICH THIS LOOP NEVER STAGED ================================
     //
@@ -129,6 +137,10 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
             err = "session_loop: dump the input residual: " + std::string(cudaGetErrorString(de));
             return false;
         }
+    }
+    if (pf_on && s.pf_wait != nullptr) {   // the last window's last layer's prefetch must land before this one reads
+        cudaStreamWaitEvent(cs, (cudaEvent_t) s.pf_wait, 0);
+        s.pf_wait = nullptr;
     }
     {
         const auto t0 = std::chrono::steady_clock::now();
@@ -211,6 +223,18 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
                 return false;
             }
         }
+        if (pf_on && is_qsa_layer(g, l)) {
+            QsaState& st = s.qsa_states[(size_t) pf_qi];
+            if (st.pf_stream != nullptr) {
+                cudaEventRecord((cudaEvent_t) st.pf_e1, cs);
+                cudaStreamWaitEvent((cudaStream_t) st.pf_stream, (cudaEvent_t) st.pf_e1, 0);
+                qsa_kv_resolve(st, g, s.qsa_bufs.ids, st.step, 1, pf_cap, st.pf_stream);
+                cudaEventRecord((cudaEvent_t) st.pf_e2, (cudaStream_t) st.pf_stream);
+                ++st.pf_window;
+                s.pf_wait = st.pf_e2;
+            }
+            ++pf_qi;
+        }
         // ---- the layer oracle.  `s.R` now holds layer `l`'s residual and keeps it until `post[l+1]` writes it, so
         // a copy enqueued HERE - after `post[l]`, before `pre[l+1]` - is ordered correctly by the stream alone.
         // Nothing is synchronised: the loop's existing final sync is what completes these.  See the note on
@@ -235,6 +259,10 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
         // ---- and layer l+1's routing starts.  `pre[l+1]` touches none of the buffers `post[l]` reads, because
         // the two are ordered on one stream and `pre[l+1]`'s first use of `bb.mixed`/`bb.inject` is its own
         // `gr_read`, which comes after `post[l]` has consumed them.
+        if (pf_on && s.pf_wait != nullptr) {   // layer l's prefetch lands before layer l+1's graph reads any of it
+            cudaStreamWaitEvent(cs, (cudaEvent_t) s.pf_wait, 0);
+            s.pf_wait = nullptr;
+        }
         if (l + 1 < g.n_layers) {
             const cudaError_t ne = cudaGraphLaunch(gr.execs[l + 1], cs);
             if (ne != cudaSuccess) {

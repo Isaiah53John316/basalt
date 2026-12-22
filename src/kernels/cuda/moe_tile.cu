@@ -294,6 +294,168 @@ void down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, 
                        h, y);
 }
 
+// ---- the block-scaled decode path (--exp dec_bs=1): weights consumed raw by the sm_120a block-scaled MMA
+// (mxf8f6f4.block_scale m16n8k32, the prefill moe_mxfp8.cu instruction set), activations quantized to e4m3 with ue8m0
+// scales per 32 values.  NVFP4 weights' ue4m3 sub-block scales are joined into ue8m0 per 32 and the codes re-quantized
+// (double quantization); MXFP8 weights are already ue8m0 + e4m3.  Numerics differ from the f16/bf16 decode path.
+template<int TY, int K, class C>
+__global__ void __launch_bounds__(C::NT, 1) bs_gate_up_kernel(xt::Plan P, NativeExpertLayout L, const uint8_t* __restrict__ Xc,
+                                                              const uint8_t* __restrict__ Xs, uint16_t* __restrict__ H16) {
+    extern __shared__ __align__(128) uint8_t smem[];
+    const int nblk = (int) L.n_ff / 32;   // one item per 32 gate columns, paired with their up columns
+    const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
+    __shared__ int s_t[3];
+    __shared__ int s_arow[C::TT];
+    __shared__ const uint8_t* s_rowp[64];
+    pdl_wait();
+    pdl_launch_dependents();
+    if (threadIdx.x < 32) xt::find_tile<C::TT>(P, tile, s_t);
+    __syncthreads();
+    const int gi = s_t[0];
+    if (gi < 0) return;
+    const int e0 = s_t[1], n = s_t[2], i0 = rblk * 32;
+    const uint8_t* blob = reinterpret_cast<const uint8_t*>(P.ptr[gi]);
+    constexpr int ROWB = TY == xt::kNvfp4 ? K / 64 * 36 : K / 128 * 132;
+    // rows 0..31: gate columns i0..i0+31; rows 32..63: the paired up columns i0+512..i0+512+31
+    for (int r = threadIdx.x; r < 64; r += C::NT)
+        s_rowp[r] = blob + (size_t) (i0 + (r < 32 ? r : r - 32) + (r < 32 ? 0 : L.up_off / ROWB)) * ROWB;
+    if (threadIdx.x < C::TT) s_arow[threadIdx.x] = (int) threadIdx.x < n ? P.tok[e0 + threadIdx.x] : 0;
+    __syncthreads();
+    const auto run = [&](auto nbc) {
+        constexpr int NB = decltype(nbc)::value;
+        float acc[NB][8][4];   // 64 output columns: 0..31 gate, 32..63 the paired up
+        xt::bs_item_loop<TY, K, true, C, NB>(s_rowp, n, s_arow, Xc, Xs, acc);
+#pragma unroll
+        for (int nb = 0; nb < NB; ++nb)
+#pragma unroll
+            for (int rr = 0; rr < 4; ++rr)
+#pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    const int col = (threadIdx.x & 3) + 4 * (m >> 1);
+                    const int tok = nb * 8 + (threadIdx.x >> 2) + 8 * (m >> 1);
+                    if (tok >= n) continue;
+                    const int f = rr * 8 + col;   // gate output column 0..31
+                    // the up half is tiles 4..7: the same within-tile column and token
+                    const float hv = xt::swiglu(L, acc[nb][rr][m], acc[nb][rr + 4][m]);
+                    H16[(size_t) (e0 + tok) * L.n_ff + i0 + f] = __float2half_rn(hv);
+                }
+    };
+    switch ((n + 7) >> 3) {
+        case 1: run(std::integral_constant<int, 1>{}); break;
+        case 2: if constexpr (C::TT >= 16) run(std::integral_constant<int, 2>{}); break;
+        case 3: if constexpr (C::TT >= 24) run(std::integral_constant<int, 3>{}); break;
+        default: if constexpr (C::TT >= 32) run(std::integral_constant<int, 4>{}); break;
+    }
+}
+
+// quantizes the gate/up BS output rows (f16) to e4m3 codes + ue8m0 scales per 32 values: one block per token row,
+// each warp its 32-value block (the lane's 8 values), the block's ue8m0 scale from the block's amax
+__global__ void bs_h_quant_kernel(const uint16_t* __restrict__ H16, int n, int K, uint8_t* __restrict__ Hc,
+                                  uint8_t* __restrict__ Hs) {
+    const int t = blockIdx.x;
+    if (t >= n) return;
+    const int lane = threadIdx.x & 31;
+    const uint16_t* h = H16 + (size_t) t * K;
+    uint8_t* hc = Hc + (size_t) t * K;
+    uint8_t* hs = Hs + (size_t) t * (K / 32);
+#pragma unroll
+    for (int q = 0; q < K / 32; ++q) {
+        const uint4 raw = *reinterpret_cast<const uint4*>(h + q * 32 + 8 * lane);
+        float v[8];
+        const __half2* hh = reinterpret_cast<const __half2*>(&raw);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const __half2 p = hh[j];
+            v[2 * j] = __half2float(p.x);
+            v[2 * j + 1] = __half2float(p.y);
+        }
+        float amax = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(v[j]));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 16));
+        const float inv = xt::ue8m0_inv(amax);
+        if (lane == 0) hs[q] = (uint8_t) xt::ue8m0_encode(amax);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) hc[q * 32 + 8 * lane + j] = (uint8_t) xt::float_to_e4m3_sat(v[j] * inv);
+    }
+}
+
+template<int TY, int K, class C>
+__global__ void __launch_bounds__(C::NT, 1) bs_down_kernel(xt::Plan P, NativeExpertLayout L, const uint8_t* __restrict__ Hc,
+                                                           const uint8_t* __restrict__ Hs, float* __restrict__ out) {
+    extern __shared__ __align__(128) uint8_t smem[];
+    const int nblk = (int) L.n_embd / C::ROWS;
+    const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
+    __shared__ int s_t[3];
+    __shared__ int s_arow[C::TT];
+    __shared__ const uint8_t* s_rowp[C::ROWS];
+    if (threadIdx.x < 32) xt::find_tile<C::TT>(P, tile, s_t);
+    __syncthreads();
+    const int gi = s_t[0];
+    if (gi < 0) return;
+    const int e0 = s_t[1], n = s_t[2], n0 = rblk * C::ROWS;
+    const uint8_t* blob = reinterpret_cast<const uint8_t*>(P.ptr[gi]);
+    constexpr int ROWB = TY == xt::kNvfp4 ? K / 64 * 36 : K / 128 * 132;
+    for (int r = threadIdx.x; r < C::ROWS; r += C::NT) s_rowp[r] = blob + L.down_off + (size_t) (n0 + r) * ROWB;
+    if (threadIdx.x < C::TT) s_arow[threadIdx.x] = e0 + threadIdx.x;
+    __syncthreads();
+    const float sd = xt::expert_scale<xt::kNvfp4>(blob, L, 2);
+    const auto run = [&](auto nbc) {
+        constexpr int NB = decltype(nbc)::value;
+        float acc[NB][4][4];
+        xt::bs_item_loop<TY, K, false, C, NB>(s_rowp, n, s_arow, Hc, Hs, acc);
+#pragma unroll
+        for (int nb = 0; nb < NB; ++nb)
+#pragma unroll
+            for (int rr = 0; rr < 4; ++rr)
+#pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    const int col = (threadIdx.x & 3) + 4 * (m >> 1);
+                    const int tok = nb * 8 + (threadIdx.x >> 2) + 8 * (m >> 1);
+                    if (tok >= n) continue;
+                    out[(size_t) P.dst[e0 + tok] * L.n_embd + n0 + rr * 8 + col] = __fmul_rn(acc[nb][rr][m], sd);
+                }
+    };
+    switch ((n + 7) >> 3) {
+        case 1: run(std::integral_constant<int, 1>{}); break;
+        case 2: if constexpr (C::TT >= 16) run(std::integral_constant<int, 2>{}); break;
+        case 3: if constexpr (C::TT >= 24) run(std::integral_constant<int, 3>{}); break;
+        default: if constexpr (C::TT >= 32) run(std::integral_constant<int, 4>{}); break;
+    }
+}
+
+// quantizes the f16 activation rows (xh_pos pair layout) to e4m3 codes + ue8m0 scales per 32 values: one warp per
+// token row, each lane its 4 bytes of every 32-value block
+__global__ void bs_quant_rows_kernel(const uint16_t* __restrict__ X, int rows, int K, uint8_t* __restrict__ Xc,
+                                     uint8_t* __restrict__ Xs) {
+    const int t = blockIdx.x;
+    if (t >= rows) return;
+    const int lane = threadIdx.x & 31;
+    const uint16_t* x = X + (size_t) t * K;
+    uint8_t* xc = Xc + (size_t) t * K;
+    uint8_t* xs = Xs + (size_t) t * (K / 32);
+#pragma unroll
+    for (int q = 0; q < K / 32; ++q) {
+        const uint32_t w = *reinterpret_cast<const uint32_t*>(x + q * 32 + 4 * lane);
+        const __half2 lo = *reinterpret_cast<const __half2*>(&w);
+        const __half2 hi = *reinterpret_cast<const __half2*>(&w + 1);
+        float v[4] = {__half2float(lo.x), __half2float(lo.y), __half2float(hi.x), __half2float(hi.y)};
+        float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        const float inv = xt::ue8m0_inv(amax);
+        if (lane == 0) xs[q] = (uint8_t) xt::ue8m0_encode(amax);
+        xc[q * 32 + 4 * lane + 0] = (uint8_t) xt::float_to_e4m3_sat(v[0] * inv);
+        xc[q * 32 + 4 * lane + 1] = (uint8_t) xt::float_to_e4m3_sat(v[1] * inv);
+        xc[q * 32 + 4 * lane + 2] = (uint8_t) xt::float_to_e4m3_sat(v[2] * inv);
+        xc[q * 32 + 4 * lane + 3] = (uint8_t) xt::float_to_e4m3_sat(v[3] * inv);
+    }
+}
+
 void check_shape(const Experts& e, const TilePlan& p, const char* what) {
     if (e.hidden != kHidden || (e.ff != kFf && e.ff != 256) || e.n_expert <= 0 || e.n_expert > xt::kMaxGroups ||
         p.pairs > kPlanMaxPairs || (e.type != xt::kNvfp4 && e.type != xt::kMxfp8)) {
@@ -305,10 +467,98 @@ void check_shape(const Experts& e, const TilePlan& p, const char* what) {
 
 }  // namespace
 
+namespace {
+
+// the block-scaled decode path's scratch: quantized activation rows (e4m3 codes + ue8m0 scales per 32) and the
+// gate/up output's f16 rows and their quantized planes, sized for the call's pairs (reallocated when a wider window
+// arrives)
+struct BsScratch {
+    uint8_t* xc = nullptr;
+    uint8_t* xs = nullptr;
+    uint8_t* hc = nullptr;
+    uint8_t* hs = nullptr;
+    uint16_t* h16 = nullptr;
+    int cap = 0;
+    void ensure(int rows, int gu_w, int act_w) {
+        if (cap >= rows) return;
+        if (xc) {
+            cudaFree(xc); cudaFree(xs); cudaFree(hc); cudaFree(hs); cudaFree(h16);
+        }
+        cap = rows;
+        // a null plane below would be a kernel fault with no story; say it where the scratch is made
+        const bool ok = cudaMalloc(&xc, (size_t) rows * act_w) == cudaSuccess &&
+                        cudaMalloc(&xs, (size_t) rows * (act_w / 32)) == cudaSuccess &&
+                        cudaMalloc(&h16, (size_t) rows * gu_w * 2) == cudaSuccess &&
+                        cudaMalloc(&hc, (size_t) rows * gu_w) == cudaSuccess &&
+                        cudaMalloc(&hs, (size_t) rows * (gu_w / 32)) == cudaSuccess;
+        if (!ok) {
+            basalt::log::error("basalt", "moe block-scaled scratch: %d rows of quantized activations could not be allocated", rows);
+            std::abort();
+        }
+    }
+};
+
+// the BS kernels stage no weights (they read each weight row straight from global memory per MMA), so their shared
+// memory is just the plan scratch; NT and the row tile are all they need
+struct BsGuCfg {
+    static constexpr int NT = 128, ROWS = 64, TT = 32, SMEM = 0;
+};
+struct BsDownCfg {
+    static constexpr int NT = 64, ROWS = 32, TT = 32, SMEM = 0;
+};
+
+void bs_gate_up_one(const Experts& e, const TilePlan& p, const uint16_t* xh, uint16_t* h16, uint8_t* xc, uint8_t* xs,
+                    uint8_t* hc, uint8_t* hs, cudaStream_t s) {
+    constexpr int K = kHidden;
+    constexpr int ROWS = 64;
+    using C = BsGuCfg;
+    bs_quant_rows_kernel<<<(unsigned) p.pairs, 32, 0, s>>>(xh, p.pairs, K, xc, xs);
+    const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * e.ff / ROWS);
+    const xt::Plan pl = plan_of(p);
+    const NativeExpertLayout L = layout_of(e);
+    if (e.type == xt::kMxfp8)
+        launch_pdl(bs_gate_up_kernel<xt::kMxfp8, K, C>, dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s,
+                   pl, L, xc, xs, h16);
+    else
+        launch_pdl(bs_gate_up_kernel<xt::kNvfp4, K, C>, dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s,
+                   pl, L, xc, xs, h16);
+}
+
+void bs_down_one(const Experts& e, const TilePlan& p, const uint8_t* hc, const uint8_t* hs, float* out, cudaStream_t s) {
+    constexpr int ROWS = 32;
+    using C = BsDownCfg;
+    const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (e.hidden / ROWS);
+    const xt::Plan pl = plan_of(p);
+    const NativeExpertLayout L = layout_of(e);
+    // the activation row is e.ff wide: a tensor-parallel ff == 256 window quantizes 256 values per row, not the
+    // built-in 512, so the kernel's K follows the window's width
+    if (e.ff == 256) {
+        if (e.type == xt::kMxfp8)
+            launch_pdl(bs_down_kernel<xt::kMxfp8, 256, C>, dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, pl, L, hc, hs, out);
+        else
+            launch_pdl(bs_down_kernel<xt::kNvfp4, 256, C>, dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, pl, L, hc, hs, out);
+    } else {
+        constexpr int K = kFf;
+        if (e.type == xt::kMxfp8)
+            launch_pdl(bs_down_kernel<xt::kMxfp8, K, C>, dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, pl, L, hc, hs, out);
+        else
+            launch_pdl(bs_down_kernel<xt::kNvfp4, K, C>, dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, pl, L, hc, hs, out);
+    }
+}
+
+}  // namespace
+
 void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h, void* stream) {
     if (p.pairs <= 0) return;
     check_shape(e, p, "moe gate_up_tile");
     const cudaStream_t s = (cudaStream_t) stream;
+    if ((int) basalt::core::exp_flag("dec_bs", 0) != 0) {
+        static BsScratch bs;
+        bs.ensure(p.pairs, e.ff, kHidden);
+        bs_gate_up_one(e, p, xh, bs.h16, bs.xc, bs.xs, bs.hc, bs.hs, s);
+        check("moe gate_up_tile (bs)");
+        return;
+    }
     if (e.type == xt::kMxfp8) {
         const int words = rows * kHidden / 2;
         launch_pdl(rows_bf16_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words,
@@ -347,6 +597,15 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
     if (p.pairs <= 0) return;
     check_shape(e, p, "moe down_tile");
     const cudaStream_t s = (cudaStream_t) stream;
+    if ((int) basalt::core::exp_flag("dec_bs", 0) != 0) {
+        static BsScratch bs;
+        bs.ensure(p.pairs, e.ff, kHidden);
+        // quantize the gate/up BS output's f16 rows, then run the block-scaled down on the e4m3 planes
+        bs_h_quant_kernel<<<(unsigned) p.pairs, 128, 0, s>>>(h, p.pairs, e.ff, bs.hc, bs.hs);
+        bs_down_one(e, p, bs.hc, bs.hs, y, s);
+        check("moe down_tile (bs)");
+        return;
+    }
     if (e.type == xt::kMxfp8) {
         if (e.ff == 256) {
             if (p.pairs < kMxNarrow) mx_down_one<256, MxNarrow<256>>(e, p, h, y, s);

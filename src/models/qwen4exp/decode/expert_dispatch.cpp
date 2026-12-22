@@ -181,7 +181,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
             const double bus_us = (double) expert_layout().blob_bytes(d.layers) / ((d.bus_gbps > 0 ? d.bus_gbps : 25.0) * 1e3);
             uint8_t sel[kMaxWindowEntries];
-            ExpertTier::bus_by_rows(mrows, mcopy, nm, d.cpu_us_expert, bus_us, d.pcie_num >= 256, kGroupMaxEntries,
+            // --decode-cpu-share: a fixed share F of the distinct misses goes over the bus.  Expressed through
+            // bus_by_rows' own share math by passing cpu_us = F and bus_us = 1 - F, so share = F/(F + 1 - F) = F
+            // exactly; 0 keeps the measured cpu_us/(cpu_us+bus_us) selection untouched.
+            const double fixed_share = d.decode_cpu_share;
+            const double cpu_for_share = fixed_share > 0.0 ? fixed_share : d.cpu_us_expert;
+            const double bus_for_share = fixed_share > 0.0 ? std::max(1e-6, 1.0 - fixed_share) : bus_us;
+            ExpertTier::bus_by_rows(mrows, mcopy, nm, cpu_for_share, bus_for_share, d.pcie_num >= 256, kGroupMaxEntries,
                                     (int) std::min<int64_t>(P.staging_cap, 64), sel);
             for (int j = 0; j < nm; ++j) to_bus[mq[j]] = sel[j];
         }
@@ -433,8 +439,10 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
                 // `blob` is asked ONLY for an expert about to be filled, so the source's read counter stays a
                 // count of distinct experts moved rather than of looks.
                 const uint8_t* b = d.src->blob(d.layers, e);
+                // the source's registered+mapped device alias when it has one: the fill copies D2D from it
+                const uint8_t* alias = d.src->device_alias(d.layers, e);
                 std::string ferr;
-                if (b == nullptr || !d.cache->fill_slot(cand, b, cs, ferr, (int64_t) basalt::kernels::cpu::expert_layout().blob_size(d.layers, e))) {
+                if (b == nullptr || !d.cache->fill_slot(cand, b, cs, ferr, (int64_t) basalt::kernels::cpu::expert_layout().blob_size(d.layers, e), alias)) {
                     d.failed = true;
                     d.fail = "the expert cache could not fill a slot";
                     d.fail_layer = d.layers;

@@ -58,6 +58,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
         o.prefill_chunk = o.prefill_auto ? o.prefill_auto_max : n.number;
         break;
     }
+    case Flag::kv_block_share: o.kv_block_share = true; break;
     case Flag::vram_elastic: o.vram_elastic = true; break;
     case Flag::conversation_vram: o.conversation_vram = true; break;
     case Flag::vram_segment_mib: o.vram_segment_mib = value.number; break;
@@ -76,6 +77,11 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::adapt_every: o.adapt_every = (int) value.number; o.adapt_every_given = true; break;
     case Flag::adapt_decay: o.adapt_decay = (float) value.real; o.adapt_decay_set = true; break;
     case Flag::prefill_cpu_share: o.prefill_cpu_share = value.real; break;
+    case Flag::decode_cpu_share: o.decode_cpu_share = value.real; break;
+    case Flag::pcie_share:   // the GPU's share of the missed experts read over PCIe, fixed (no link probe)
+        o.pcie_frac = value.real;
+        o.pcie_frac_given = true;
+        break;
     case Flag::relaxed_drafting:   // the value is optional: a number in (0, 1] when one follows
         o.relaxed_drafting = kRelaxedDraftingDefault;
         if (args.peek() != nullptr) {

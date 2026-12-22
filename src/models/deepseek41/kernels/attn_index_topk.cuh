@@ -104,7 +104,7 @@ __device__ void topk_block_impl(const float* __restrict__ s, int n, int K, int32
     int local_valid = 0;
     if (tid < head) {
         const float v = s[tid];
-        if (v > -INFINITY) {
+        if (v > (float)-INFINITY) {
             ++local_valid;
             atomicAdd(&hist[order_key(v) >> 21], 1u);
         }
@@ -116,14 +116,14 @@ __device__ void topk_block_impl(const float* __restrict__ s, int n, int K, int32
         const float vals[4] = {fv.x, fv.y, fv.z, fv.w};
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
-            const bool ok = in_b && (vals[q] > -INFINITY);
+            const bool ok = in_b && (vals[q] > (float)-INFINITY);
             if (ok) ++local_valid;
             hist_add_warp(ok, ok ? (order_key(vals[q]) >> 21) : 0u);
         }
     }
     if (tid < (n - tail_start)) {
         const float v = s[tail_start + tid];
-        if (v > -INFINITY) {
+        if (v > (float)-INFINITY) {
             ++local_valid;
             atomicAdd(&hist[order_key(v) >> 21], 1u);
         }
@@ -183,7 +183,7 @@ __device__ void topk_block_impl(const float* __restrict__ s, int n, int K, int32
 
     // Pass 2: coalesced float4 compaction of strictly-above (> thr_bin) and boundary (== thr_bin) entries.
     auto emit_val = [&](float v, int idx) {
-        if (!(v > -INFINITY)) return;
+        if (!(v > (float)-INFINITY)) return;
         if (all) {
             const int p = atomicAdd(&s_gt_cnt, 1);
             if (p < kTopkMax) ids[p] = idx;
@@ -263,7 +263,7 @@ __device__ void topk_block_impl(const float* __restrict__ s, int n, int K, int32
                 const uint32_t prefix = s_prefix;
                 for (int i = tid; i < n; i += kTopkThreads) {
                     const float v = s[i];
-                    if (!(v > -INFINITY)) continue;
+                    if (!(v > (float)-INFINITY)) continue;
                     const uint32_t key = order_key(v);
                     if ((key >> (shift + 7)) == (prefix >> (shift + 7))) atomicAdd(&hist[(key >> shift) & 127u], 1u);
                 }
@@ -283,7 +283,7 @@ __device__ void topk_block_impl(const float* __restrict__ s, int n, int K, int32
             const int need_eq = s_need;
             for (int i0 = 0; i0 < n; i0 += kTopkThreads) {
                 const int i = i0 + tid;
-                const bool ok = i < n && s[i] > -INFINITY && (order_key(s[i]) >> 21) == thr_bin && order_key(s[i]) > thr;
+                const bool ok = i < n && s[i] > (float)-INFINITY && (order_key(s[i]) >> 21) == thr_bin && order_key(s[i]) > thr;
                 int tot;
                 const int r = block_scan(ok ? 1 : 0, tot, wsum);
                 if (ok) ids[s_gt_cnt + r] = i;
@@ -293,7 +293,7 @@ __device__ void topk_block_impl(const float* __restrict__ s, int n, int K, int32
             }
             for (int i0 = 0; i0 < n && s_base < need_eq; i0 += kTopkThreads) {
                 const int i = i0 + tid;
-                const bool eq = i < n && s[i] > -INFINITY && order_key(s[i]) == thr;
+                const bool eq = i < n && s[i] > (float)-INFINITY && order_key(s[i]) == thr;
                 int tot;
                 const int r = block_scan(eq ? 1 : 0, tot, wsum);
                 if (eq && s_base + r < need_eq) ids[s_gt_cnt + s_base + r] = i;
@@ -462,7 +462,7 @@ __device__ void topk_one(const float* __restrict__ s, int n, int K, int32_t* __r
 #pragma unroll 4
         for (int i = threadIdx.x; i < n; i += kOneThreads) {
             const float v = s[i];
-            if (!(v > -INFINITY)) continue;
+            if (!(v > (float)-INFINITY)) continue;
             const uint32_t key = order_key(v);
             if (pass == 0 || (key >> (shift + 8)) == (prefix >> (shift + 8))) atomicAdd(&wh[warp][(key >> shift) & 255], 1u);
         }
@@ -485,7 +485,7 @@ __device__ void topk_one(const float* __restrict__ s, int n, int K, int32_t* __r
 #pragma unroll 4
     for (int i = r0; i < r1; ++i) {
         const float v = s[i];
-        if (!(v > -INFINITY)) continue;
+        if (!(v > (float)-INFINITY)) continue;
         const uint32_t key = order_key(v);
         if (all || key > thr) ++gt;
         else if (key == thr) ++eq;
@@ -497,7 +497,7 @@ __device__ void topk_one(const float* __restrict__ s, int n, int K, int32_t* __r
 #pragma unroll 4
     for (int i = r0; i < r1; ++i) {
         const float v = s[i];
-        if (!(v > -INFINITY)) continue;
+        if (!(v > (float)-INFINITY)) continue;
         const uint32_t key = order_key(v);
         if (all || key > thr) out[o++] = i;
         else if (key == thr) {
@@ -597,7 +597,7 @@ __global__ void __launch_bounds__(kSelThreads) select_pass_kernel(const float* _
     const int shift = 24 - 8 * pass;
     for (int base = blockIdx.x * kSelThreads; base < n; base += gridDim.x * kSelThreads) {
         const int j = base + threadIdx.x;
-        if (j >= n || !(s[j] > -INFINITY)) continue;
+        if (j >= n || !(s[j] > (float)-INFINITY)) continue;
         const uint32_t key = order_key(s[j]);
         if (pass == 0 || (key >> (shift + 8)) == (prefix >> (shift + 8))) atomicAdd(&wh[warp][(key >> shift) & 255], 1u);
     }
@@ -634,7 +634,7 @@ __global__ void __launch_bounds__(kSelThreads) select_mask_kernel(const float* _
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     for (int base = blockIdx.x * kSelThreads; base < n; base += gridDim.x * kSelThreads) {
         const int j = base + threadIdx.x;
-        const bool valid = j < n && s[j] > -INFINITY;
+        const bool valid = j < n && s[j] > (float)-INFINITY;
         const uint32_t key = valid ? order_key(s[j]) : 0u;
         const uint32_t bg = __ballot_sync(0xffffffffu, valid && (all || key > thr));
         const uint32_t be = __ballot_sync(0xffffffffu, valid && !all && key == thr);

@@ -745,6 +745,10 @@ bool Runtime::batch_round() {
             if (wins[i].reading) return true;
         return false;
     };
+    // --exp spec_dynamic_width: the spec decode's draft width grows from the fixed kSpecMax toward the slot's free
+    // KV room (its context less its position) when the slot's acceptance history supports it; the width only decides
+    // how many tokens are proposed, verification still decides, so the change is lossless.
+    const bool dyn_width = basalt::core::exp_flag("spec_dynamic_width", 0) != 0;
     for (const std::vector<size_t>& group : groups) {
         const Clock::time_point t0 = Clock::now();
         stats_lookups_begin();
@@ -830,6 +834,14 @@ bool Runtime::batch_round() {
             if (confident && wins[i].want > 0)
                 wins[i].want = n_act * (kSpecMin + 1) > cap ? std::max(0, (cap + n_act - 1) / n_act - 1) : kSpecMax;
             else wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
+            // --exp spec_dynamic_width: the width grows toward the slot's free KV room (slot_max) when its acceptance
+            // history supports it, capped by the round's rows; verification still decides, so this is lossless.
+            if (dyn_width && wins[i].want > 0) {
+                const BSlot& sl = bs[(size_t) act[i]];
+                const int64_t slot_max = slot_context(act[i]) - sl.p;
+                if (sl.drafts_offered > 0 && 2 * sl.drafts_accepted >= sl.drafts_offered)
+                    wins[i].want = (int) std::min<int64_t>(slot_max, std::max<int64_t>(wins[i].want, cap));
+            }
             // (with no draft row next round the slot keeps this round's ask: its chain still advances its draft K/V)
             if (wins[i].want > 0 && full_windows && !draft_cost_on() && next_most > 0) wins[i].want = next_most;
             if (wins[i].want > 0) {

@@ -31,8 +31,10 @@ struct TmaCfg {
     static constexpr int KS = KS_, RS = KS_ / 64 * 36;      ///< bytes of a weight row's stage
     static constexpr int ROWB = K / 64 * 36;                ///< bytes of a weight row
     static constexpr int KC = K / KS_;
-    /// a staged activation row's stride (a row and 16 or 64 bytes more: no bank conflicts)
-    static constexpr int AST = F32 ? KS_ / 16 * kTmaGroupF32 + 64 : 2 * KS_ + 16;
+    /// a staged activation row's stride (a row and 16 or 64 bytes more: no bank conflicts). F32 stages the row as
+    /// KS_/16 16-value groups at kTmaGroupF32 bytes each; the consumer reads them at those strides, so the stride must
+    /// be exactly KS_/16 * kTmaGroupF32.
+    static constexpr int AST = F32 ? KS_ / 16 * kTmaGroupF32 : 2 * KS_ + 16;
     static constexpr int W_SLOT = ROWS * RS, A_SLOT = TT * AST;
     static constexpr int SLOT = W_SLOT + A_SLOT + 16;       ///< + the item header {group, first entry, entries}
     static constexpr int SMEM = NS * SLOT + 2 * NS * 8;
@@ -257,6 +259,9 @@ __device__ __forceinline__ int consume_item(uint8_t* smem, uint64_t* full, uint6
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(P.ptr[gi]);
     const float s0 = expert_scale<kNvfp4>(blob, L, GU ? 0 : 2), s1 = GU ? expert_scale<kNvfp4>(blob, L, 1) : 0.0f;
     const int pos = GU ? xh_pos(rblk * C::ROWS / 2 + 8 * w + g) : rblk * C::ROWS + 16 * w + 2 * g;
+    // the down rows' 16-byte stores need the row base 16-byte aligned: the buffer is and n_embd a multiple of 4
+    const bool wide = ((reinterpret_cast<uintptr_t>(out) & 15u) == 0) && ((L.n_embd & 3) == 0);
+    const uint64_t pol = evict_last_policy();
     const auto run = [&](auto nbc) {
         constexpr int NB = decltype(nbc)::value;
         float acc[NB][4][4];
@@ -266,13 +271,24 @@ __device__ __forceinline__ int consume_item(uint8_t* smem, uint64_t* full, uint6
 #pragma unroll
             for (int p = 0; p < 2; ++p) {
                 const int t = nb * 8 + 2 * c + p;
-                if (t >= n) continue;
                 if constexpr (GU) {
+                    if (t >= n) continue;
                     const float hv = swiglu(L, __fmul_rn(chains(acc[nb], p), s0), __fmul_rn(chains(acc[nb], 2 + p), s1));
                     H[(size_t) (e0 + t) * L.n_ff + pos] = __half_as_ushort(__float2half_rn(hv));
                 } else {
-                    const float2 v = make_float2(__fmul_rn(chains(acc[nb], p), s0), __fmul_rn(chains(acc[nb], 2 + p), s0));
-                    *reinterpret_cast<float2*>(out + (size_t) P.dst[e0 + t] * L.n_embd + pos) = v;
+                    // one 16-byte store of channels 16w + 2g..+3: this lane's pair and lane g + 1's (lane + 4),
+                    // skipping L1 and kept in L2; the odd lanes' products ride in the even lanes' store
+                    const float v0 = __fmul_rn(chains(acc[nb], p), s0), v1 = __fmul_rn(chains(acc[nb], 2 + p), s0);
+                    const float u0 = __shfl_down_sync(0xffffffffu, v0, 4), u1 = __shfl_down_sync(0xffffffffu, v1, 4);
+                    if ((g & 1) == 0 && t < n) {
+                        float* o = out + (size_t) P.dst[e0 + t] * L.n_embd + pos;
+                        if (wide) {
+                            asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;"
+                                         ::"l"(o), "f"(v0), "f"(v1), "f"(u0), "f"(u1), "l"(pol) : "memory");
+                        } else {
+                            *reinterpret_cast<float2*>(o) = make_float2(v0, v1);
+                        }
+                    }
                 }
             }
     };

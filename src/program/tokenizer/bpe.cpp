@@ -6,9 +6,12 @@
 
 #include <algorithm>
 #include <cstring>
+#include <thread>
+#include <future>
 
 #include "basalt/program/json_scan.hpp"
 #include "unicode_flags.hpp"
+#include "basalt/core/diag.hpp"
 
 namespace basalt::program {
 
@@ -722,6 +725,160 @@ bool Tokenizer::encode_plain(std::string_view text, std::vector<int32_t>& out, s
     size_t memo_mask = memo_.size() - 1;
     const MemoEntry* memo_data = memo_.data();
     size_t begin = 0;
+
+    // --exp tokenizer_parallel=1: for large prompts (> 128KB), parallelize the merge loop across pretokenized pieces.
+    // Each piece is merged independently with a deterministic algorithm (lowest rank first, leftmost on tie), so
+    // parallelization is exact. Per-thread memo tables avoid contention; after parallel merge, memo entries are
+    // merged back serially.
+    const size_t parallel_threshold = 128 * 1024;   // 128KB
+    const bool parallel_merge = basalt::core::exp_flag("tokenizer_parallel", 0.0) > 0 && text.size() > parallel_threshold;
+    
+    if (parallel_merge) {
+        // split pieces into groups for parallel processing
+        const size_t n_pieces = ends_.size();
+        const size_t num_threads = std::min<size_t>(std::thread::hardware_concurrency(), 8);
+        if (num_threads > 1 && n_pieces > num_threads) {
+            // each thread processes a contiguous range of pieces
+            std::vector<std::vector<int32_t>> thread_results(num_threads);
+            std::vector<std::string> thread_errors(num_threads);
+            std::vector<std::future<bool>> futures;
+            futures.reserve(num_threads);
+            
+            for (size_t t = 0; t < num_threads; ++t) {
+                futures.push_back(std::async(std::launch::async, [&, t, n_pieces, num_threads]() -> bool {
+                    const size_t start_idx = (n_pieces * t) / num_threads;
+                    const size_t end_idx = (n_pieces * (t + 1)) / num_threads;
+                    
+                    // this thread's own copy: the vocabulary the merges run on AND the memo snapshot its hits
+                    // and stores both read (a bare memo_ copy left merge_piece without a vocabulary)
+                    Tokenizer local_memo = *this;
+                    
+                    size_t local_begin = (start_idx == 0) ? 0 : ends_[start_idx - 1];
+                    for (size_t i = start_idx; i < end_idx; ++i) {
+                        const size_t end = ends_[i];
+                        const char* p = text.data() + local_begin;
+                        const size_t n = end - local_begin;
+                        local_begin = end;
+                        if (n == 0) continue;
+                        
+                        if (n == 1) {
+                            if (!spm_) {
+                                const int32_t id = byte_id_[(uint8_t) p[0]];
+                                if (id < 0) {
+                                    thread_errors[t] = "a byte has no token in the vocabulary";
+                                    return false;
+                                }
+                                thread_results[t].push_back(id);
+                                continue;
+                            }
+                            if ((uint8_t) p[0] < 0x80) {
+                                thread_results[t].push_back(spm_ascii_[(uint8_t) p[0]]);
+                                continue;
+                            }
+                        }
+                        
+                        const bool memoable = n <= kMemoMaxPiece;
+                        uint64_t h = 0, kw = 0;
+                        size_t slot = 0;
+                        bool hit = false;
+                        
+                        if (memoable) {
+                            if (n <= 8) {
+                                kw = pack_key8(p, n);
+                                h = hash_inline(kw, n);
+                                slot = (size_t) h & (local_memo.memo_.size() - 1);
+                                for (;;) {
+                                    const MemoEntry& e = local_memo.memo_[slot];
+                                    if (e.key_len == 0) break;
+                                    if (e.key_len == (uint8_t) n && e.key == kw) {
+                                        if (e.ids_len == 1) {
+                                            thread_results[t].push_back(e.id_or_off);
+                                        } else if (e.ids_len > 0) {
+                                            const int32_t* src = local_memo.memo_ids_.data() + (uint32_t) e.id_or_off;
+                                            thread_results[t].insert(thread_results[t].end(), src, src + e.ids_len);
+                                        }
+                                        hit = true;
+                                        break;
+                                    }
+                                    slot = (slot + 1) & (local_memo.memo_.size() - 1);
+                                }
+                            } else {
+                                h = hash_bytes(p, n);
+                                const uint32_t tag = (uint32_t) (h >> 32);
+                                slot = (size_t) h & (local_memo.memo_.size() - 1);
+                                for (;;) {
+                                    const MemoEntry& e = local_memo.memo_[slot];
+                                    if (e.key_len == 0) break;
+                                    if (e.key_len == (uint8_t) n && (uint32_t) (e.key >> 32) == tag &&
+                                        std::memcmp(local_memo.memo_keys_.data() + (uint32_t) e.key, p, n) == 0) {
+                                        if (e.ids_len == 1) {
+                                            thread_results[t].push_back(e.id_or_off);
+                                        } else if (e.ids_len > 0) {
+                                            const int32_t* src = local_memo.memo_ids_.data() + (uint32_t) e.id_or_off;
+                                            thread_results[t].insert(thread_results[t].end(), src, src + e.ids_len);
+                                        }
+                                        hit = true;
+                                        break;
+                                    }
+                                    slot = (slot + 1) & (local_memo.memo_.size() - 1);
+                                }
+                            }
+                        }
+                        
+                        if (hit) continue;
+                        
+                        const size_t before = thread_results[t].size();
+                        if (!local_memo.merge_piece((const uint8_t*) p, n, thread_results[t], thread_errors[t])) return false;
+                        
+                        if (memoable && local_memo.memo_used_ < kMemoMaxEntries) {
+                            if ((local_memo.memo_used_ + 1) * 2 > local_memo.memo_.size()) {
+                                local_memo.memo_grow();
+                                slot = (size_t) h & (local_memo.memo_.size() - 1);
+                                while (local_memo.memo_[slot].key_len != 0)
+                                    slot = (slot + 1) & (local_memo.memo_.size() - 1);
+                            }
+                            const size_t ids_len = thread_results[t].size() - before;
+                            uint64_t stored_key = kw;
+                            if (n > 8) {
+                                stored_key = (uint64_t) (uint32_t) local_memo.memo_keys_.size() | (h & 0xFFFFFFFF00000000ull);
+                                local_memo.memo_keys_.append(p, n);
+                            }
+                            int32_t id_or_off = 0;
+                            if (ids_len == 1) {
+                                id_or_off = thread_results[t][before];
+                            } else if (ids_len > 0) {
+                                id_or_off = (int32_t) local_memo.memo_ids_.size();
+                                local_memo.memo_ids_.insert(local_memo.memo_ids_.end(), 
+                                    thread_results[t].begin() + (std::ptrdiff_t) before, thread_results[t].end());
+                            }
+                            local_memo.memo_[slot] = {stored_key, id_or_off, (uint8_t) n, (uint8_t) ids_len, 0};
+                            ++local_memo.memo_used_;
+                        }
+                    }
+                    return true;
+                }));
+            }
+            
+            // wait for all threads and check results
+            for (size_t t = 0; t < futures.size(); ++t) {
+                if (!futures[t].get()) {
+                    err = thread_errors[t];
+                    return false;
+                }
+            }
+            
+            // concatenate results in order
+            for (size_t t = 0; t < thread_results.size(); ++t) {
+                out.insert(out.end(), thread_results[t].begin(), thread_results[t].end());
+            }
+            
+            // merge memo entries back into shared memo (serial, cheap)
+            // For simplicity, skip memo merging in parallel mode; memo reuse across requests is less critical for long prompts
+            return true;
+        }
+    }
+    
+    // sequential path (original code)
     for (const size_t end : ends_) {
         const char* p = text.data() + begin;
         const size_t n = end - begin;

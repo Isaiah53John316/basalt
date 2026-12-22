@@ -60,6 +60,9 @@ public:
     /// sessions share one floor.  Null clears it: the arenas opened from then on map their own.  The reservoir outlives
     /// the arenas opened with it.
     static void set_card_reservoir(int device, KvReservoir* reservoir);
+    /// Whether arenas opened from now on reserve their --kv-block-share CoW extension ranges (off by default: the
+    /// ranges are address space only, but a whole context's worth per array is not worth holding when no run shares).
+    static void set_cow_reserve(bool on);
 
     /// Reserves one range per array, `page_bytes[i] * pages + tail_bytes[i]` bytes each (rounded up to the
     /// granularity).  The tail is a few rows past the last page that an array keeps once it has any page (the
@@ -121,6 +124,14 @@ public:
     bool unmap(int64_t cells, std::string& err);
     /// The bytes `unmap(cells)` would release: whole mappings only, the same cut as `unmap`. 0: it changes nothing.
     uint64_t unmap_bytes(int64_t cells) const;
+    /// The card's KV reservoir (null: none): a session's CoW pages come from it.
+    KvReservoir* reservoir() const { return reservoir_; }
+    /// Array `i`'s copy-on-write extension range: contiguous address space right after the array's reserved
+    /// range, sized for `pages` whole pages, for shared-page CoW (--kv-block-share).  Null: none.
+    uint8_t* cow_base(size_t i) const { return i < arrays_.size() ? arrays_[i].cow_base : nullptr; }
+    /// The reservoir handle backing logical page `page` of array `i` (0: the page is not reservoir-backed or not
+    /// mapped).  A block-share cache entry retains it so the source page's bytes outlive the source arena.
+    unsigned long long res_handle(size_t i, int64_t page) const;
 
 private:
     struct Extent { uint64_t off, bytes; unsigned long long handle; bool host = false, res = false; };
@@ -138,6 +149,7 @@ private:
         std::vector<unsigned long long> res_handles;   // the reservoir pages behind the res extents, in order:
                                                         // a res extent of `bytes` holds bytes / gran_ of them
         bool res_paged = false;   // its device extents come from the card's reservoir until it holds none again
+        uint8_t* cow_base = nullptr;   // --kv-block-share CoW extension range, right after `reserved` (null: none)
         uint64_t mapped() const { return extents.empty() ? 0 : extents.back().off + extents.back().bytes; }
     };
     uint64_t need(const Array& a, int64_t cells) const;

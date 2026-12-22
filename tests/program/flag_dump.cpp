@@ -114,9 +114,10 @@ void dump_qwen4exp(const basalt::models::qwen4exp::Options& o) {
     put("qwen4exp.relax_special_from", o.relax_special_from); put("qwen4exp.relax_call_open", o.relax_call_open); put("qwen4exp.relax_call_close", o.relax_call_close);
     put("qwen4exp.spec_corrupt", o.spec_corrupt); put("qwen4exp.mtp", o.mtp); put("qwen4exp.dflash2", o.dflash2);
     put("qwen4exp.dmtp", o.dmtp); put("qwen4exp.drafter", o.drafter); put("qwen4exp.dmtp_weights", o.dmtp_weights);
-    put("qwen4exp.mtp_window", o.mtp_window); put("qwen4exp.pcie_frac", o.pcie_frac); put("qwen4exp.adapt_every", o.adapt_every);
+    put("qwen4exp.mtp_window", o.mtp_window); put("qwen4exp.pcie_frac", o.pcie_frac); put("qwen4exp.pcie_frac_given", o.pcie_frac_given); put("qwen4exp.adapt_every", o.adapt_every);
     put("qwen4exp.adapt_every_given", o.adapt_every_given); put("qwen4exp.peer_exclusive_given", o.peer_exclusive_given); put("qwen4exp.adapt_decay", o.adapt_decay);
-    put("qwen4exp.adapt_decay_set", o.adapt_decay_set); put("qwen4exp.prefill_cpu_share", o.prefill_cpu_share); put("qwen4exp.diag_fixed_experts", o.diag_fixed_experts);
+    put("qwen4exp.adapt_decay_set", o.adapt_decay_set); put("qwen4exp.prefill_cpu_share", o.prefill_cpu_share); put("qwen4exp.decode_cpu_share", o.decode_cpu_share); put("qwen4exp.diag_fixed_experts", o.diag_fixed_experts);
+    put("qwen4exp.kv_block_share", o.kv_block_share);
     put("qwen4exp.peer_device", o.peer_device); put("qwen4exp.peer_devices", o.peer_devices); put("qwen4exp.adapt_swaps", o.adapt_swaps);
     put("qwen4exp.adapt_swaps_given", o.adapt_swaps_given); put("qwen4exp.short_read", o.short_read); put("qwen4exp.cvec_files", o.cvec_files);
     put("qwen4exp.cvec_first", o.cvec_first); put("qwen4exp.cvec_last", o.cvec_last); put("qwen4exp.cvec_mode", o.cvec_mode);

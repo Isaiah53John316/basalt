@@ -113,6 +113,8 @@ struct Options : CommonOptions {
     /// The share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the pinned arena while the
     /// CPU computes the rest (host-planned verify windows).  Set from the startup link probe.
     double pcie_frac = -1.0;
+    /// --pcie-share explicitly given on the command line (vs auto-probed from link bandwidth).
+    bool pcie_frac_given = false;
     /// Every `adapt_every` rounds, swap up to `adapt_swaps` of the most-routed missing experts into the VRAM tier in
     /// place of the least-routed resident ones (decayed counts).  0 = static residency.
     int adapt_every = model::flag_default::adapt_every;
@@ -123,6 +125,9 @@ struct Options : CommonOptions {
     std::string live_tuning_file;    ///< optional local limits read between rounds, never reallocates a session
     /// the share of the streamed prompt experts the CPU computes (--prefill-cpu-share)
     double prefill_cpu_share = model::flag_default::prefill_cpu_share;
+    /// The decode-time share of distinct expert-cache misses the GPU reads over PCIe instead of the CPU pool
+    /// computing (--decode-cpu-share, 0..1).  0 (the default): the cpu_us/(cpu_us+bus_us) selection.
+    double decode_cpu_share = model::flag_default::decode_cpu_share;
     /// --diag-fixed-experts: every expert row runs the same way whatever the cards hold: a prompt's on the GPU (the
     /// missed experts read over PCIe, no CPU share), a window's on the CPU pool (the windows see no expert in VRAM), so
     /// placements that differ (a split and its reference on one card) compute the same rows
@@ -150,6 +155,10 @@ struct Options : CommonOptions {
     int64_t prompt_cache_every = model::flag_default::prompt_cache_every;
     /// --kv-disk DIR: back streamed INT8 K/V blocks on disk in this directory (empty = off).
     std::string kv_disk;
+    /// --kv-block-share: exact-position prefix KV reuse across sessions.  A prompt block whose token
+    /// content and provenance match a cached block at the same absolute position is copied byte-for-byte
+    /// into this session's pool (bitwise identical KV, no recompute).  Divergent writes copy-on-write.
+    bool kv_block_share = false;
 };
 
 /// The verifier's window rows (Options::window_rows once decided).

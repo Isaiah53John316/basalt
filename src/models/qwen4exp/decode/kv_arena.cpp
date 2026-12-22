@@ -61,7 +61,11 @@ std::vector<KvReservoir*>& card_reservoirs() {
     static std::vector<KvReservoir*> by_device;
     return by_device;
 }
+// --kv-block-share: whether open() reserves the CoW extension ranges (set before the sessions are made)
+bool g_cow_reserve = false;
 }  // namespace
+
+void KvArena::set_cow_reserve(bool on) { g_cow_reserve = on; }
 
 void KvArena::set_card_reservoir(int device, KvReservoir* reservoir) {
     if (device < 0) return;
@@ -115,6 +119,13 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
                         : "KvArena: cannot reserve the address range of a KV pool";
             close();
             return false;
+        }
+        // --kv-block-share: a copy-on-write extension range right after the pool, sized for `pages` whole
+        // pages, for shared pages this session must diverge from.  Mapped on first CoW, never reserved memory.
+        // Only when the run shares blocks (set_cow_reserve): without it the range is dead address space.
+        if (!flat_ && g_cow_reserve) {
+            const uint64_t cow_bytes = (a.page_bytes * (uint64_t) pages + gran_ - 1) / gran_ * gran_;
+            a.cow_base = cow_bytes ? vmm::reserve(cow_bytes) : nullptr;
         }
         arrays_.push_back(a);
     }
@@ -371,6 +382,22 @@ bool KvArena::unmap(int64_t cells, std::string& err) {
     }
     recount();
     return true;
+}
+
+unsigned long long KvArena::res_handle(size_t i, int64_t page) const {
+    if (i >= arrays_.size() || page < 0) return 0;
+    const Array& a = arrays_[i];
+    const uint64_t off = (uint64_t) page * a.page_bytes;
+    size_t h_at = 0;   // the reservoir handles of the extents before this one
+    for (const Extent& x : a.extents) {
+        if (off < x.off) break;
+        if (x.res) {
+            const uint64_t within = off - x.off;
+            if (within < x.bytes) return a.res_handles[h_at + within / gran_];
+        }
+        h_at += x.res ? x.bytes / gran_ : 0;
+    }
+    return 0;
 }
 
 uint64_t KvArena::unmap_bytes(int64_t cells) const {

@@ -199,6 +199,16 @@ public:
     /// rate that everything downstream is then sized against.
     int32_t admit(int64_t layer, int64_t expert);
 
+    /// **HOTNESS-AWARE ADMISSION.**  With `on`, a full cache takes over the coldest slot in the layer's range
+    /// instead of refusing: its expert returns to `kNotResident` and `(layer, expert)` fills the slot.  "Coldest"
+    /// is the slot least recently seen by `slot_of` or `admit`; never-touched slots go first.  Default off, so the
+    /// deliberate no-eviction rule - and with it the auto-sized tiers and the bitwise checks pinned on them -
+    /// is unchanged for every caller that predates the flag.
+    void set_hot_admission(bool on) { hot_admission_ = on; }
+    bool hot_admission() const { return hot_admission_; }
+    /// Slots taken over since `open` under hot admission: for observability and tests.
+    int64_t evictions() const { return evicted_; }
+
     /// A grow's refill put `(layer, expert)` back into `slot` (a live slot, the copy completed): the table names it
     /// again, as the shrink's retirement had cleared it.  False for a bad index or a slot past the live count.
     bool restore(int64_t layer, int64_t expert, int32_t slot);
@@ -230,7 +240,10 @@ public:
     /// Copies `(layer, expert)`'s blob from `host_blob` into `slot` on `stream`.  Asynchronous: the caller orders it.
     /// Returns false if the indices are out of range rather than reading past the arena.
     /// `bytes`: the blob's own size when it is smaller than the slot (a native pack); 0 = the slot.
-    bool fill_slot(int32_t slot, const uint8_t* host_blob, void* stream, std::string& err, int64_t bytes = 0);
+    /// `pinned_src`: a device alias of a registered RAM-tier span; when non-null the copy is D2D from it instead
+    /// of H2D from `host_blob` - the same bytes, a different transport.
+    bool fill_slot(int32_t slot, const uint8_t* host_blob, void* stream, std::string& err, int64_t bytes = 0,
+                   const uint8_t* pinned_src = nullptr);
 
     /// **THE SAME COPY, BUT BLOCKING, AND THE PROFILE FILL NEEDS IT.**  `fill_slot` is asynchronous because on
     /// the token path the fill and the kernel that reads it are ordered by one stream and waiting would be a
@@ -241,7 +254,9 @@ public:
     bool fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0);
     /// `fill_slot_blocking`'s copy on the same (legacy) stream, but queued: many slots are refilled with one
     /// `sync_queued` at the end instead of a wait per slot. Same ordering against earlier work, same bytes.
-    bool fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0);
+    /// `pinned_src`: as `fill_slot`'s - a device alias of a registered RAM-tier span, D2D when non-null.
+    bool fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0,
+                          const uint8_t* pinned_src = nullptr);
     bool sync_queued(std::string& err);
 
     /// Reads `slot` back to the host and compares it to `host_blob`, byte for byte.  **THE ONLY THING THAT SAYS
@@ -275,11 +290,20 @@ private:
     int64_t blob_ = 0;
     int64_t next_free_ = 0;
     std::atomic<int64_t> fills_{0};
+    /// The coldest owned slot in `[lo, hi)` is taken over for residency index `at` (hot admission only).
+    int32_t take_cold_slot(int64_t lo, int64_t hi, size_t at);
     /// `per_layer_` off (the default) leaves `next_free_` as the only admission counter.
     bool per_layer_ = false;
     std::vector<int32_t> layer_next_;   ///< [n_layers] -> that layer's next free slot
     std::vector<uint64_t> off_;   // slot offsets (slots + 1 entries) when sized
     int64_t admitted_ = 0;
+    /// hot admission (`set_hot_admission`): the owner of each slot and its last-touch clock.  `slot_of` is const
+    /// and stamps the clock, so the bookkeeping is mutable.
+    bool hot_admission_ = false;
+    int64_t evicted_ = 0;
+    std::vector<int64_t> slot_owner_;   ///< [slots] -> residency index (layer * n_expert + expert) or -1
+    mutable std::vector<uint64_t> slot_use_;   ///< [slots] -> the clock value when the slot was last read
+    mutable uint64_t use_clock_ = 0;
 };
 
 }  // namespace basalt::core

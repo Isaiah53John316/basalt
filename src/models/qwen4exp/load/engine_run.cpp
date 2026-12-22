@@ -3,9 +3,11 @@
 
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/platform/numa.hpp"
 #include "basalt/core/prompt_stage.hpp"
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -316,6 +318,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::qsa_set_kv_fp4(o.kv == "nvfp4");
     basalt::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
     basalt::core::qsa_set_kv_k8v5(o.kv == "k8v5");     // K8V5: rotated Q8_0 K + rotated Q5_1 V, 928 B/cell
+    basalt::core::qsa_set_kv_block_share(o.kv_block_share);   // --kv-block-share: the CoW and reuse paths read this
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
     if (const auto code = cli::validate_kv_disk(o, split_mode)) return *code;
     if (!o.kv_disk.empty()) o.conversation_cache_slots = 0;
@@ -504,6 +507,18 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         } else {
             o.pcie_frac = base;
             basalt::log::warn("basalt generate", "PCIe probe failed -> pcie_frac default %.2f", base);
+        }
+    }
+    // --exp numa_place: the thread that drives the card's copies sits on the node the card's host memory lives on.
+    if (basalt::core::exp_flag("numa_place", 0) != 0) {
+        int dev = 0;
+        (void) cudaGetDevice(&dev);
+        const int node = basalt::core::card_host_numa_id(dev);
+        const auto nodes = basalt::platform::cpu_numa_nodes();
+        if (node >= 0 && nodes.size() > 1 && node < (int) nodes.size()) {
+            basalt::log::info("basalt generate", "PCIe: card on NUMA node %d (%d cpus); host thread pinned to it "
+                             "(--exp numa_place)", node, (int) nodes[(size_t) node].cpus.size());
+            (void) basalt::platform::pin_current_thread_to_cpus(nodes[(size_t) node].cpus);
         }
     }
     // a server on one card: the adaptive round's swaps follow the probed link (their copies share it with the windows)

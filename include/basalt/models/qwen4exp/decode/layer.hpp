@@ -227,6 +227,19 @@ struct QsaState {
     /// back: for NVFP4, and for k8v5
     bool kv_rot = false;
     int32_t* page_table = nullptr;   ///< (n_pages,) logical page -> physical page (-1: not resident, streamed)
+    /// The host mirror of `page_table` for the paths that read or rewrite an entry on the host (the --kv-block-share
+    /// CoW and reuse checks): the identity at init (page * `page_mul`), then every CoW override.  The device table
+    /// is never dereferenced here; a rewritten entry goes back to the device with a one-int H2D.
+    std::vector<int32_t> page_table_host;
+    /// --kv-block-share: the session that computed each logical page's KV (-1: this session's own).  A page
+    /// marked shared is copied-on-write before the first divergent decode write, so the source session's
+    /// bytes are never mutated.
+    std::vector<int32_t> shared_from;
+    /// The CoW extension range: physical slots n_pages..2*n_pages-1 live here (contiguous with the pool),
+    /// for copy-on-write of shared pages.  Null: no CoW (flat KV).
+    uint8_t* cow_ext_base = nullptr;
+    /// The reservoir that can hand out fresh physical pages for CoW.  Null: no CoW.
+    struct KvReservoir* cow_reservoir = nullptr;
     /// The elastic KV (qsa_set_kv_elastic): the pool arrays above live in this arena's ranges, and only its first
     /// `cells()` cells are backed.  Null: the pools are carved from the session arena, all backed.
     KvArena* kv_arena = nullptr;
@@ -279,6 +292,14 @@ struct QsaState {
     void* host_pinned = nullptr;     ///< pinned backing for `host` pools (kv_mode != 0)
     basalt::kernels::KvDiskBacking* kv_disk = nullptr;   ///< non-owning; shared per SessionState when --kv-disk is active
     int kv_disk_layer = -1;
+    /// --exp kv_offload, a streamed layer (kv_mode 1): the importance-prefetch stream. After a window's graph the
+    /// layer's resolve runs on it (ordered by `pf_e1`, which the compute stream records), so the blocks the indexer
+    /// picked are pulled from the host copy while the rest of the window computes; the next window's graph waits
+    /// `pf_e2`. The graphs themselves are unchanged, so the output is the same bytes at the same addresses.
+    void* pf_stream = nullptr;
+    void* pf_e1 = nullptr;
+    void* pf_e2 = nullptr;
+    int64_t pf_window = 0;   ///< windows issued on the stream: the host's count of what the resolve has stamped
 };
 
 /// The state's K/V format as the `kv_mode` codes of the attention kernels (`kernels/qsa_dec_attn_body_verify.inc`'s
@@ -362,6 +383,9 @@ void qsa_set_kv_hybrid(bool enabled);
 bool qsa_kv_hybrid();
 /// K8V5 (`--kv k8v5`): K in rotated Q8_0 blocks, V in rotated Q5_1 blocks - 928 B per cell.
 void qsa_set_kv_k8v5(bool enabled);
+/// --kv-block-share: block-level prefix KV sharing is on for this run (the CoW and reuse paths read it; off, no
+/// state carries a `shared_from` and no page is ever copied-on-write).
+void qsa_set_kv_block_share(bool enabled);
 bool qsa_kv_k8v5();
 /// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvK8V5).
 inline int qsa_kv_format(const QsaState& st) {

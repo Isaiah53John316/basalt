@@ -579,6 +579,13 @@ int cache_size(Context& context) {
         basalt::log::info("basalt generate", "expert cache %lld slots, %.2f GiB of VRAM; policy is",
                      (long long) xcache.slots(), xcache.gib());
         xcache.set_per_layer_admission(false);
+        // --exp expert_evict=1: hotness-aware admission.  A full layer gives its coldest slot to a routed expert
+        // instead of refusing it; the default keeps the deliberate no-eviction policy the tiers are sized against.
+        if (const auto ev = basalt::core::diagnostics().exp.find("expert_evict");
+            ev != basalt::core::diagnostics().exp.end() && ev->second >= 0.5) {
+            xcache.set_hot_admission(true);
+            basalt::log::info("basalt generate", "expert cache: hotness-aware admission on (--exp expert_evict=1)");
+        }
         // A GPU expert and the CPU's compute the same quantized expert with different float order, so a near-tie can
         // flip against a cache-off run; neither output is more correct than the other.  (native_expert_parity,
         // expert_parity and the grouped kernels' tests check the kernels themselves.)

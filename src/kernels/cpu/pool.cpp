@@ -15,6 +15,7 @@
 #include <chrono>
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/cpu.hpp"
+#include "basalt/platform/numa.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -42,6 +43,30 @@ struct ExpertPool::Exl3PoolBuf {
 namespace {
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
+}
+
+// --exp numa_place: keep each worker on the NUMA node that owns its planned core, so a worker's reads of the
+// experts and of its own stack stay on the node its data lives on. A single-node machine gets the plan back.
+int node_of(const std::vector<basalt::platform::NumaNode>& nodes, int cpu) {
+    for (size_t i = 0; i < nodes.size(); ++i)
+        for (int c : nodes[i].cpus)
+            if (c == cpu) return (int) i;
+    return -1;
+}
+std::vector<std::vector<int>> numa_local_groups(std::vector<std::vector<int>> plan) {
+    const auto nodes = basalt::platform::cpu_numa_nodes();
+    if (nodes.size() < 2) return plan;
+    for (auto& g : plan) {
+        if (g.empty()) continue;
+        const int node = node_of(nodes, g.front());
+        if (node < 0) continue;
+        const auto& nc = nodes[(size_t) node].cpus;
+        std::vector<int> local;
+        for (int c : g)
+            if (std::find(nc.begin(), nc.end(), c) != nc.end()) local.push_back(c);
+        if (!local.empty()) g = std::move(local);
+    }
+    return plan;
 }
 }  // namespace
 
@@ -169,8 +194,12 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
         std::vector<int> allowed = topo_.worker_cores;
         if (topo_.host_core >= 0) allowed.push_back(topo_.host_core);
         const int hcpu = basalt::platform::current_cpu();
-        const auto plan = plan_l3_worker_groups(n_, hcpu >= 0 ? hcpu : topo_.host_core,
-                                                basalt::platform::cpu_l3_groups(), allowed);
+        auto plan = plan_l3_worker_groups(n_, hcpu >= 0 ? hcpu : topo_.host_core,
+                                          basalt::platform::cpu_l3_groups(), allowed);
+        if (basalt::core::exp_flag("numa_place", 0) != 0 && basalt::platform::cpu_numa_nodes().size() > 1) {
+            plan = numa_local_groups(std::move(plan));
+            basalt::log::info("basalt pool", "expert pool: workers pinned per NUMA node (--exp numa_place)");
+        }
         for (size_t i = 0; i < plan.size(); ++i)
             (void) basalt::platform::pin_thread_to_cpus(threads_[i], plan[i]);
     }
@@ -405,10 +434,12 @@ bool ExpertPool::split_by_groups(const std::vector<std::vector<int>>& groups) {
         for (int c : groups[(size_t) g]) cg[(size_t) c] = g;
     idle_stop();
     wait_parked("before pinning the workers to their groups");
+    std::vector<std::vector<int>> pinned = groups;
+    if (basalt::core::exp_flag("numa_place", 0) != 0) pinned = numa_local_groups(std::move(pinned));
     std::vector<int> wg((size_t) n_);
     for (int i = 0; i < n_; ++i) {
         wg[(size_t) i] = i % G;
-        if (!basalt::platform::pin_thread_to_cpus(threads_[(size_t) i], groups[(size_t) (i % G)])) {
+        if (!basalt::platform::pin_thread_to_cpus(threads_[(size_t) i], pinned[(size_t) (i % G)])) {
             basalt::log::warn("basalt", "expert pool: cannot pin worker %d to its L3 group", i);
             return false;
         }

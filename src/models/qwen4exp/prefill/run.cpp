@@ -1,6 +1,9 @@
 #include "run.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
+#include "basalt/models/qwen4exp/decode/layer.hpp"
+#include "basalt/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/core/kv_block_cache.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
@@ -14,6 +17,24 @@
 
 namespace basalt::prefill {
 using namespace detail;
+
+uint64_t Prefill::kv_provenance() const {
+    uint64_t seed = 0;
+    if (impl_ && impl_->g) {
+        const auto& g = *impl_->g;
+        seed = (uint64_t) g.n_layers * 0x9E3779B97F4A7C15ull + (uint64_t) g.n_embd * 31 +
+               (uint64_t) g.hc * 7 + (uint64_t) g.n_head_kv;
+    }
+    int fmt = 0;
+    if (impl_ && impl_->ss && impl_->ss->qsa_states) {
+        const auto& st = *impl_->ss->qsa_states;
+        if (st.kv_arena != nullptr) {
+            fmt = qsa_kv_format(st);
+        }
+    }
+    return basalt::core::kv_provenance(seed, fmt, 0.0f,
+                                       basalt::kernels::cvec().loaded() ? 1ull : 0ull);
+}
 
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     err.clear();

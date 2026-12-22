@@ -64,6 +64,10 @@ struct KvStreamMap {
     int32_t* miss_slot = nullptr;   ///< (n_slots,)
     int64_t n_blocks = 0;
     int64_t n_slots = 0;
+    /// --exp kv_offload: a pinned host mirror of `slot_stamp`, written by the resolve as it stamps, so the host can
+    /// see which slots a window used. Null when the gate is off: the resolve writes nothing extra. Last, so the
+    /// positional aggregate inits of the tests and callers keep their order.
+    int32_t* host_stamp = nullptr;
 };
 
 inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] overflow; u64 at [4] misses, [6] lookups, [8] calls; [10] misses found so far, [12] blocks arrived (both 0 between calls)

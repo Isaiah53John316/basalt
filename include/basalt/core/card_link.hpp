@@ -21,4 +21,8 @@ double probe_h2d_gbps(std::string* samples = nullptr);
 /// Bytes free on `device` now; 0 when it cannot be read.
 uint64_t card_free_bytes(int device);
 
+/// The host NUMA node the card's PCIe host memory lives on (the driver's HOST_NUMA_ID), or -1 when the driver does
+/// not report one: the node a thread driving the card's copies should sit on.
+int card_host_numa_id(int device);
+
 }  // namespace basalt::core

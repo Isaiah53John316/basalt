@@ -12,6 +12,15 @@
 
 namespace basalt::core {
 
+int card_host_numa_id(int device) {
+    int node = -1;
+    if (cudaDeviceGetAttribute(&node, cudaDevAttrHostNumaId, device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return -1;
+    }
+    return node;
+}
+
 int enable_peer_access(int n, int& tried) {
     int pairs = 0, prev = 0;
     tried = 0;

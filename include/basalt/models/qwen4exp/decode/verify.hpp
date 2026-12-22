@@ -789,7 +789,7 @@ private:
     cudaStream_t cs_ = nullptr;
     cudaStream_t sh_cs_ = nullptr;
     cudaStream_t sh_hi_ = nullptr;   // the shared expert's side stream at the greatest priority
-    cudaStream_t sh_hi2_ = nullptr;  // its up projection's, beside the gate projection
+    cudaStream_t sh_hi2_ = nullptr;  // its up projection's, beside the gate projection; --exp graph_prio_low puts it at the lowest priority
     cudaEvent_t ev_sh2_ = nullptr;
     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
     cudaEvent_t ev_rg_ = nullptr;   ///< the router's launch, which also dotted the shared expert's gate input

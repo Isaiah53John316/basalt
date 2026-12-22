@@ -296,6 +296,8 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                 if (2 * c + 1 + V2_PF < nu) prefetch_unit(myrow, 2 * c + 1 + V2_PF);
                 cp_commit();
                 if (c == 1) prefetch_next_item();
+                cp_wait<0>();                                           // units 2c and 2c+1 are both in flight
+                __syncthreads();
 #pragma unroll
                 for (int i = 0; i < 2; ++i)
 #pragma unroll

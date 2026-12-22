@@ -5,6 +5,7 @@
 #include "gqa_decode.cuh"
 #include "gqa_mma.cuh"
 
+#include "basalt/core/diag.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/kv_cells.cuh"
 #include "basalt/kernels/kv_fp4.cuh"
@@ -71,7 +72,8 @@ template <int HD, bool I8, bool F4, int NTL, class SegView = DecSegs>
 // three blocks an SM at head width 128, two blocks an SM at head width 256 with NTL=2 swizzled dynamic shared memory)
 // F4 (with I8): the quantized cache is NVFP4 (KvInt8::fp4), each 8 values from 4 code bytes and their group's scale byte
 __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
-    decode_mma_kernel(const float* q_all, int n_head, int n_kv, const SegView segs, int n_chunks, float scale, float* part_all) {
+    decode_mma_kernel(const float* q_all, int n_head, int n_kv, const SegView segs, int n_chunks, float scale, float* part_all,
+                      int f16qk_flag) {
     constexpr bool kDyn = (HD == 256 && NTL == 2);
     constexpr int LD = kDyn ? HD : (HD + 8);   // kDyn uses XOR bank-swizzle so two blocks fit in 100 KiB shared memory
     constexpr int NT = HD / 32;                // P V: a warp's 8-dim tiles
@@ -320,6 +322,7 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
 #pragma unroll
         for (int n = 0; n < HD / 16; ++n) acc2[n][0] = acc2[n][1] = acc2[n][2] = acc2[n][3] = 0.0f;
     }
+    const bool f16qk = f16qk_flag != 0;   // --exp attn_f16qk (Tier B #17): S = Q K^T on f16 accumulation; default off
     for (int chunk = blockIdx.x; chunk < n_chunks; chunk += gx) {
         const int64_t c0 = (base + chunk) * CHUNK;
         if (c0 >= hi_max) break;   // past every row's cells
@@ -351,7 +354,17 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
                         unsigned b0, b1;
                         const int rk = nc * 8 + (lane & 7);
                         ldsm_x2(b0, b1, &ks[rk][decode_smem_col<kDyn>(rk, k + ((lane >> 3) & 1) * 8)]);
-                        mma16816(s[nc], a0, a1, a2, a3, b0, b1);
+                        if (f16qk) {   // S on f16 accumulation (--exp attn_f16qk): the row max subtracted next makes the
+                                        // f16 score range safe
+                            unsigned sh[2] = {0u, 0u};
+                            mma16816_h(sh, a0, a1, a2, a3, b0, b1);
+                            s[nc][0] = __half2float(__ushort_as_half((uint16_t)(sh[0] & 0xFFFF)));
+                            s[nc][1] = __half2float(__ushort_as_half((uint16_t)(sh[0] >> 16)));
+                            s[nc][2] = __half2float(__ushort_as_half((uint16_t)(sh[1] & 0xFFFF)));
+                            s[nc][3] = __half2float(__ushort_as_half((uint16_t)(sh[1] >> 16)));
+                        } else {
+                            mma16816(s[nc], a0, a1, a2, a3, b0, b1);
+                        }
                     }
                 }
                 // rows ia (s[..][0..1]) and ib (s[..][2..3]), cell nc 8 + 2 c + e; a row's cells are its quad's
@@ -434,7 +447,16 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
                     unsigned a0, a1, a2, a3, b0, b1;
                     ldsm_x4(a0, a1, a2, a3, &qs[16 * j + (lane & 15)][k + (lane >> 4) * 8]);
                     ldsm_x2(b0, b1, &ks[nc * 8 + (lane & 7)][k + ((lane >> 3) & 1) * 8]);
-                    mma16816(s4, a0, a1, a2, a3, b0, b1);
+                    if (f16qk) {   // S on f16 accumulation (--exp attn_f16qk)
+                        unsigned sh[2] = {0u, 0u};
+                        mma16816_h(sh, a0, a1, a2, a3, b0, b1);
+                        s4[0] = __half2float(__ushort_as_half((uint16_t)(sh[0] & 0xFFFF)));
+                        s4[1] = __half2float(__ushort_as_half((uint16_t)(sh[0] >> 16)));
+                        s4[2] = __half2float(__ushort_as_half((uint16_t)(sh[1] & 0xFFFF)));
+                        s4[3] = __half2float(__ushort_as_half((uint16_t)(sh[1] >> 16)));
+                    } else {
+                        mma16816(s4, a0, a1, a2, a3, b0, b1);
+                    }
                 }
                 st_smem.ss[16 * j + g][nc * 8 + 2 * c] = s4[0];
                 st_smem.ss[16 * j + g][nc * 8 + 2 * c + 1] = s4[1];
@@ -614,8 +636,9 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
     }
     const dim3 grid((unsigned) gx, (unsigned) n_kv, (unsigned) segs.tile0[segs.n]);
     const size_t dyn_smem = ntl == 2 ? smem2 : 0;
+    const int f16qk = (int) basalt::core::exp_flag("attn_f16qk", 0);   // --exp attn_f16qk (Tier B #17), default off
     const auto run = [&](auto kernel) {
-        launch_pdl(kernel, grid, dim3(128), dyn_smem, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
+        launch_pdl(kernel, grid, dim3(128), dyn_smem, s, q, n_head, n_kv, segs, n_chunks, scale, scratch, f16qk);
     };
     if constexpr (HD == 128 || HD == 256) {
         if (ntl == 2) {

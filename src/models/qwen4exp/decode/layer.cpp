@@ -1,4 +1,5 @@
 // src/models/qwen4exp/decode/layer.cpp - the QSA layer's state: KV layout and pools, prompt layout, cell copy, attention pools.
+#include "basalt/core/diag.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "layer_internal.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
@@ -46,7 +47,8 @@
 #include <vector>
 #include "basalt/log.hpp"
 namespace basalt::core {
-namespace { bool g_kv_int8 = false, g_kv_q4 = false, g_kv_fp4 = false, g_kv_hybrid = false, g_kv_k8v5 = false; }
+namespace { bool g_kv_int8 = false, g_kv_q4 = false, g_kv_fp4 = false, g_kv_hybrid = false, g_kv_k8v5 = false,
+                  g_kv_block_share = false; }
 void qsa_set_kv_int8(bool enabled) { g_kv_int8 = enabled; }
 bool qsa_kv_int8() { return g_kv_int8; }
 void qsa_set_kv_fp4(bool enabled) { g_kv_q4 = g_kv_fp4 = enabled; }
@@ -55,6 +57,10 @@ void qsa_set_kv_hybrid(bool enabled) { g_kv_hybrid = enabled; }
 bool qsa_kv_hybrid() { return g_kv_hybrid; }
 void qsa_set_kv_k8v5(bool enabled) { g_kv_k8v5 = enabled; }
 bool qsa_kv_k8v5() { return g_kv_k8v5; }
+void qsa_set_kv_block_share(bool enabled) {
+    g_kv_block_share = enabled;
+    KvArena::set_cow_reserve(enabled);   // the extension ranges are reserved only for a sharing run
+}
 // ================================ the QSA mixer ================================
 namespace {
 // KV streaming: 0 keeps every cell in VRAM.
@@ -396,6 +402,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             return grouped ? grp->arena->array((size_t) tenant[i]) + (uint64_t) tenant_at[i] * kv_pb[i] : a->array(i);
         };
         st.kv_arena = a;
+        st.cow_ext_base = a != nullptr ? a->cow_base(0) : nullptr;   // --kv-block-share: CoW slots live right after the pool
+        st.cow_reservoir = a != nullptr ? a->reservoir() : nullptr;
         if (pooled_grouped) {
             st.idx_pooled = (float*) (grp->arena->array((size_t) grp->pooled) + (uint64_t) pooled_tenant * row);
             st.idx_pooled_stride = s.idx_dim * grp->layers;
@@ -441,6 +449,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.v_pool = c.take<uint16_t>(rows * s.head_dim);
     }
     st.page_table = p.mode == 0 ? identity_page_table(pages, st.page_mul) : c.take<int32_t>((uint64_t) pages);
+    // the host mirror of the table (the identity at init, then every CoW override): the CoW and reuse paths read and
+    // rewrite entries here, never through the device pointer
+    st.page_table_host.resize((size_t) pages);
+    for (int64_t i = 0; i < pages; ++i) st.page_table_host[(size_t) i] = (int32_t) (i * st.page_mul);
+    if (g_kv_block_share) st.shared_from.assign((size_t) pages, -1);   // --kv-block-share: no page shared yet
     if (st.page_table == nullptr) {
         basalt::log::error("basalt", "QSA state: no device memory for the %lld-page table", (long long) pages);
         qsa_state_release(st);
@@ -512,6 +525,29 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         }
         st.host_pinned = h;
         g_kv_host_bytes += bytes;
+        // --exp kv_offload: the prefetch stream and the host-visible stamp mirror of a streamed layer's slots
+        if (p.mode == 1 && basalt::core::exp_flag("kv_offload", 0) != 0) {
+            cudaStream_t pf = nullptr;
+            cudaEvent_t e1 = nullptr, e2 = nullptr;
+            int32_t* hs = nullptr;
+            const bool ok = cudaStreamCreateWithFlags(&pf, cudaStreamNonBlocking) == cudaSuccess &&
+                           cudaEventCreateWithFlags(&e1, cudaEventDisableTiming) == cudaSuccess &&
+                           cudaEventCreateWithFlags(&e2, cudaEventDisableTiming) == cudaSuccess &&
+                           cudaHostAlloc((void**) &hs, (size_t) p.slots * 4, cudaHostAllocMapped | cudaHostAllocPortable) ==
+                               cudaSuccess;
+            if (ok) {
+                st.pf_stream = pf;
+                st.pf_e1 = e1;
+                st.pf_e2 = e2;
+                st.map.host_stamp = hs;
+            } else {
+                if (pf) cudaStreamDestroy(pf);
+                if (e1) cudaEventDestroy(e1);
+                if (e2) cudaEventDestroy(e2);
+                if (hs) cudaFreeHost(hs);
+                basalt::log::warn("basalt", "--exp kv_offload: no prefetch stream for a layer; it keeps its in-graph resolve");
+            }
+        }
         Cursor hc{d};
         if (st.kv_k8v5) {
             st.host.k_q80 = hc.take<uint8_t>(hrows * k80_row);
@@ -588,6 +624,16 @@ void qsa_state_release(QsaState& st) {
         cudaFreeHost(st.host_pinned);
         st.host_pinned = nullptr;
         st.host = basalt::kernels::KvHostPools{};
+    }
+    if (st.pf_stream != nullptr) cudaStreamDestroy((cudaStream_t) st.pf_stream);
+    st.pf_stream = nullptr;
+    if (st.pf_e1 != nullptr) cudaEventDestroy((cudaEvent_t) st.pf_e1);
+    st.pf_e1 = nullptr;
+    if (st.pf_e2 != nullptr) cudaEventDestroy((cudaEvent_t) st.pf_e2);
+    st.pf_e2 = nullptr;
+    if (st.map.host_stamp != nullptr) {
+        cudaFreeHost(st.map.host_stamp);
+        st.map.host_stamp = nullptr;
     }
 }
 

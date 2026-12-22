@@ -304,6 +304,7 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
                 slot = kNotResident;
                 if (admitted_ > 0) --admitted_;
             }
+        for (size_t s = (size_t) live_slots_; s < slot_owner_.size(); ++s) slot_owner_[s] = -1;
     };
     for (int64_t i = mapped_segs_ - 1; i >= keep; --i) {
         if (!vmm::unmap(base_ + layout_.off[(size_t) i], (uint64_t) layout_.size[(size_t) i], segs_[(size_t) i])) {
@@ -409,6 +410,10 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     next_free_ = 0;
     fills_ = 0;
     admitted_ = 0;
+    evicted_ = 0;
+    use_clock_ = 0;
+    slot_owner_.assign((size_t) n_slots, -1);
+    slot_use_.assign((size_t) n_slots, 0);
     // Each layer starts at the bottom of its own range.  Built here rather than lazily so `admit`
     // stays allocation-free on the token path.
     layer_next_.assign((size_t) (n_layers > 0 ? n_layers : 0), 0);
@@ -466,6 +471,10 @@ void ExpertCache::close() {
     next_free_ = 0;
     fills_ = 0;
     admitted_ = 0;
+    evicted_ = 0;
+    use_clock_ = 0;
+    slot_owner_.clear();
+    slot_use_.clear();
     layer_next_.clear();
 }
 
@@ -482,21 +491,34 @@ void ExpertCache::layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) cons
 
 bool ExpertCache::restore(int64_t layer, int64_t expert, int32_t slot) {
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_ || slot < 0 || slot >= slots()) return false;
-    int32_t& at = residency_[(size_t) (layer * n_expert_ + expert)];
-    if (at == kNotResident) ++admitted_;   // the shrink's retirement counted it out
-    at = slot;
+    const size_t at = (size_t) (layer * n_expert_ + expert);
+    if (residency_[at] == kNotResident) ++admitted_;   // the shrink's retirement counted it out
+    // a slot still owned by another expert would leave that expert pointing here too: give it back first
+    if (slot < (int32_t) slot_owner_.size()) {
+        const int64_t prev = slot_owner_[(size_t) slot];
+        if (prev >= 0 && prev < (int64_t) residency_.size() && residency_[(size_t) prev] == slot)
+            residency_[(size_t) prev] = kNotResident;
+        slot_owner_[(size_t) slot] = (int64_t) at;
+    }
+    residency_[at] = slot;
     return true;
 }
 
 int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
-    return residency_[(size_t) (layer * n_expert_ + expert)];
+    const int32_t slot = residency_[(size_t) (layer * n_expert_ + expert)];
+    // hot admission reads this clock to choose its victim: a hit keeps the slot warm
+    if (hot_admission_ && slot >= 0 && slot < (int32_t) slot_use_.size()) slot_use_[(size_t) slot] = ++use_clock_;
+    return slot;
 }
 
 int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
     const size_t at = (size_t) (layer * n_expert_ + expert);
-    if (residency_[at] != kNotResident) return residency_[at];
+    if (residency_[at] != kNotResident) {
+        if (hot_admission_) slot_of(layer, expert);   // refresh the clock on a hit, as a read does
+        return residency_[at];
+    }
     // THE PER-LAYER PATH.  Same "no eviction" rule, but the ceiling is this layer's own range rather
     // than one counter shared by all layers, which would confine hits to the first few layers.
     if (per_layer_) {
@@ -504,14 +526,45 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
         int64_t lo = 0, hi = 0;
         layer_slot_range(layer, lo, hi);
         if (hi > slots()) hi = slots();   // a shrunk tail has no address to admit into
-        if ((int64_t) layer_next_[(size_t) layer] >= hi) return kNotResident;   // this layer's quota is full
-        residency_[at] = layer_next_[(size_t) layer]++;
+        if ((int64_t) layer_next_[(size_t) layer] >= hi) {
+            if (!hot_admission_) return kNotResident;   // this layer's quota is full
+            return take_cold_slot(lo, hi, at);   // the coldest slot in the layer's range is taken over
+        }
+        const int32_t slot = layer_next_[(size_t) layer]++;
+        residency_[at] = slot;
+        if (slot < (int32_t) slot_owner_.size()) slot_owner_[(size_t) slot] = (int64_t) at;
         ++admitted_;
-        return residency_[at];
+        return slot;
     }
-    if (next_free_ >= slots()) return kNotResident;   // full, or a shrunk tail: no eviction, deliberately - see the header
+    if (next_free_ >= slots()) {   // full, or a shrunk tail: no eviction, deliberately - see the header
+        if (!hot_admission_) return kNotResident;
+        return take_cold_slot(0, live_slots_, at);
+    }
     residency_[at] = (int32_t) next_free_;
+    if (next_free_ < (int64_t) slot_owner_.size()) slot_owner_[(size_t) next_free_] = (int64_t) at;
+    ++admitted_;   // as the per-layer path and restore count it: shrink's retire gives one back per retired slot
     return (int32_t) next_free_++;
+}
+
+/// The coldest slot in `[lo, hi)` (least recently seen; never-touched slots first, then the lowest index):
+/// its expert returns to `kNotResident` and `at` claims the slot.  Only called under `hot_admission_`.
+int32_t ExpertCache::take_cold_slot(int64_t lo, int64_t hi, size_t at) {
+    int64_t victim = -1;
+    uint64_t coldest = UINT64_MAX;
+    const int64_t top = hi < (int64_t) slot_use_.size() ? hi : (int64_t) slot_use_.size();
+    for (int64_t s = lo; s < top; ++s)
+        if (slot_use_[(size_t) s] < coldest && slot_owner_[(size_t) s] >= 0) {
+            coldest = slot_use_[(size_t) s];
+            victim = s;
+        }
+    if (victim < 0) return kNotResident;   // no owned slot in the range: nothing to take over
+    const int64_t old_at = slot_owner_[(size_t) victim];
+    if (old_at >= 0 && old_at < (int64_t) residency_.size()) residency_[(size_t) old_at] = kNotResident;
+    residency_[at] = (int32_t) victim;
+    slot_owner_[(size_t) victim] = (int64_t) at;
+    slot_use_[(size_t) victim] = ++use_clock_;
+    ++evicted_;
+    return (int32_t) victim;
 }
 
 uint8_t* ExpertCache::device_slot(int32_t slot) {
@@ -526,7 +579,8 @@ const uint8_t* ExpertCache::device_slot(int32_t slot) const {
     return base_ + (size_t) slot * (size_t) blob_;
 }
 
-bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream, std::string& err, int64_t bytes) {
+bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream, std::string& err, int64_t bytes,
+                            const uint8_t* pinned_src) {
     const size_t n = (size_t) (bytes > 0 && bytes <= blob_ ? bytes : blob_);
     uint8_t* dst = device_slot(slot);
     if (dst == nullptr) {
@@ -538,7 +592,9 @@ bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream
         err = "ExpertCache::fill_slot: the host blob is null";
         return false;
     }
-    const cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice,
+    // a registered+mapped alias as the source: the copy is D2D from it, not H2D from pageable host
+    const cudaError_t e = cudaMemcpyAsync(dst, pinned_src != nullptr ? pinned_src : host_blob, n,
+                                          pinned_src != nullptr ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice,
                                           (cudaStream_t) stream);
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::fill_slot: ") + cudaGetErrorString(e);
@@ -568,7 +624,8 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
     return true;
 }
 
-bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
+bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes,
+                                   const uint8_t* pinned_src) {
     const size_t n = (size_t) (bytes > 0 && bytes <= blob_ ? bytes : blob_);
     uint8_t* dst = device_slot(slot);
     if (dst == nullptr || host_blob == nullptr) {
@@ -576,7 +633,10 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
                              : "ExpertCache::fill_slot_queued: the host blob is null";
         return false;
     }
-    const cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice, (cudaStream_t) 0);
+    // a registered+mapped alias as the source: the copy is D2D from it, not H2D from pageable host
+    const cudaError_t e = cudaMemcpyAsync(dst, pinned_src != nullptr ? pinned_src : host_blob, n,
+                                          pinned_src != nullptr ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice,
+                                          (cudaStream_t) 0);
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::fill_slot_queued: ") + cudaGetErrorString(e);
         return false;

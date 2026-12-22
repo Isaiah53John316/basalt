@@ -30,6 +30,10 @@ struct PageSource {
     /// A page of `bytes` on the current device (0: failed; `out_of_memory` is set when the device lacked the memory).
     std::function<unsigned long long(uint64_t bytes, bool* out_of_memory)> create;
     std::function<void(unsigned long long)> release;
+    /// Take another reference on an existing page (0: no such page).  Shared pages (KV block reuse between
+    /// sessions) are released to the driver only when their last owner lets go.
+    std::function<unsigned(long long)> retain;
+    std::function<void(unsigned long long)> unretain;
 };
 /// The current device's virtual memory management as a page source (kv_reservoir.cpp).
 PageSource vmm_page_source();
@@ -117,6 +121,17 @@ public:
         }
         src_.release(h);
         --owned_;
+    }
+    /// Another reference on an existing page (KV block sharing between sessions): the page's physical
+    /// allocation outlives every owner.  0 when the reservoir holds no such page.
+    unsigned retain(unsigned long long h) {
+        if (h == 0 || !src_.retain) return 0;
+        return src_.retain(h);
+    }
+    /// One reference released; the physical page is handed to the driver with its last owner's release.
+    void unretain(unsigned long long h) {
+        if (h == 0 || !src_.unretain) return;
+        src_.unretain(h);
     }
     /// The free pages of the floor: what take() hands out without creating.
     uint64_t free_pages() const {

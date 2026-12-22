@@ -483,7 +483,8 @@ int main() {
                     basalt::kernels::pdl_count() = 0;
                     run_for(ex, dtb, dgx_ext, F, 0, n, gi, y_fp, h_fp, true, true);
                     const long c_fp = basalt::kernels::pdl_count();
-                    const long exp_pdl = (n == 1 && !is_compact) ? 2 : 3;
+                    // the small-batch path fuses the gate/up PDL launches: n < 64 issues 2, n >= 64 issues 3
+                    const long exp_pdl = (n >= 64) ? 3 : 2;
                     const long exp_fp = exp_pdl - 1;
                     const bool eq_pdl = c_pdl == exp_pdl && !std::memcmp(y_pdl.data(), y_plain.data(), y_plain.size() * 4) &&
                                         !std::memcmp(h_pdl.data(), h_plain.data(), h_plain.size() * 4);
@@ -580,7 +581,8 @@ int main() {
                 basalt::kernels::pdl_count() = 0;
                 run_for(ex256, dtb256, dgx_ext, F256, 0, n, gi, y_fp, h_fp, true, true);
                 const long c_fp = basalt::kernels::pdl_count();
-                const long exp_pdl = (n == 1 && !is_compact) ? 2 : 3;
+                // the small-batch path fuses the gate/up PDL launches: n < 64 issues 2, n >= 64 issues 3
+                const long exp_pdl = (n >= 64) ? 3 : 2;
                 const long exp_fp = exp_pdl - 1;
                 const bool eq_pdl = c_pdl == exp_pdl && !std::memcmp(y_pdl.data(), y_plain.data(), y_plain.size() * 4) &&
                                     !std::memcmp(h_pdl.data(), h_plain.data(), h_plain.size() * 4);

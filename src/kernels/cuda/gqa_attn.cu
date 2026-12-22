@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <type_traits>
+#include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 
 
@@ -130,8 +131,9 @@ void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, in
         }
     }
     const size_t dyn_smem = ntl == 2 ? smem2 : 0;
+    const int f16qk = (int) basalt::core::exp_flag("attn_f16qk", 0);   // --exp attn_f16qk (Tier B #17), default off
     const auto run = [&](auto kernel) {
-        launch_pdl(kernel, grid, dim3(128), dyn_smem, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
+        launch_pdl(kernel, grid, dim3(128), dyn_smem, s, q, n_head, n_kv, segs, n_chunks, scale, scratch, f16qk);
     };
     if (ntl == 2) {
         if (i8 && f4) run(decode_mma_kernel<256, true, true, 2, DevDecSegs>);

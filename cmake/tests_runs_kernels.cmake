@@ -171,6 +171,9 @@ set_tests_properties(gdn_seg_split_parity PROPERTIES SKIP_RETURN_CODE 77)
 add_executable(moe_ffn_parity tests/kernels/moe_ffn_parity.cpp)
 target_link_libraries(moe_ffn_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME moe_ffn_parity COMMAND moe_ffn_parity)
+add_executable(dec_bs_parity tests/kernels/dec_bs_parity.cpp)
+target_link_libraries(dec_bs_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME dec_bs_parity COMMAND dec_bs_parity)
 add_executable(moe_mxfp8_tile_parity tests/kernels/moe_mxfp8_tile_parity.cpp)
 target_link_libraries(moe_mxfp8_tile_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME moe_mxfp8_tile_parity COMMAND moe_mxfp8_tile_parity)
@@ -867,3 +870,21 @@ target_link_libraries(m5_expert_bench PRIVATE kernels ${_gpu_runtime_target})
 add_executable(m5_mx_bench tests/kernels/m5_mx_bench.cu)
 target_include_directories(m5_mx_bench PRIVATE ${_gpu_include_directories})
 target_link_libraries(m5_mx_bench PRIVATE kernels ${_gpu_runtime_target})
+# ITEM #20's ncu target: the prompt path's NVFP4 expert GEMM (fp4::run, the cp.async gemm_kernel tiles) on a small
+# geometry; asserts zero-token rows, determinism and the row guard.  No engine, no elevation.
+add_executable(fp4_gemm_l2 tests/kernels/fp4_gemm_l2.cpp)
+target_link_libraries(fp4_gemm_l2 PRIVATE prefill_fp4 ${_gpu_runtime_target})
+basalt_gpu_test(NAME fp4_gemm_l2 COMMAND fp4_gemm_l2)
+set_tests_properties(fp4_gemm_l2 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+# ITEM #33's gate: the expert-partial return leg (moe_combine) at the widest verify window; asserts value and that
+# the T=256 leg stays under 1 ms.  No engine, no elevation.
+add_executable(moe_combine_leg tests/kernels/moe_combine_leg.cpp)
+target_link_libraries(moe_combine_leg PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME moe_combine_leg COMMAND moe_combine_leg)
+set_tests_properties(moe_combine_leg PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+# ITEM #32's gate: the RAM-tier transfer leg itself (the H2D expert-blob fill fill_slot runs); asserts a PCIe-class
+# bandwidth and a small per-blob cost.  No engine, no elevation.
+add_executable(ram_tier_leg tests/kernels/ram_tier_leg.cpp)
+target_link_libraries(ram_tier_leg PRIVATE ${_gpu_runtime_target})
+basalt_gpu_test(NAME ram_tier_leg COMMAND ram_tier_leg)
+set_tests_properties(ram_tier_leg PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)

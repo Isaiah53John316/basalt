@@ -190,7 +190,9 @@ bool CheckpointDeferral::reserve(size_t bytes, std::string& error) {
 
 bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStream_t stream, const void* key, std::string& error) {
     if (dst_ && !finish(error)) return false;
-    if (!validate_segments(segments, error)) return false;
+    if (!validate_segments(segments, error)) {
+        return false;
+    }
     size_t total = 0, loose = 0;
     bool overflow = false;
     for (const SaveSegment& s : segments) {
@@ -204,7 +206,9 @@ bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStre
     }
     // host bytes the driver would stage itself make the copy wait for the host: more than the bounce buffer holds, and
     // the save is made at once instead
-    if (overflow || !spare_ || total > cap_ || !total || loose > kBounceBytes) return checkpoint_copy_out(segments, stream, error);
+    if (overflow || !spare_ || total > cap_ || !total || loose > kBounceBytes) {
+        return checkpoint_copy_out(segments, stream, error);
+    }
     const OnDevice on(device_);
     // snapshot: every region into the spare, in the stream's order, so work queued after this call cannot change it (a
     // launch per segment, not a copy per region)
@@ -226,24 +230,60 @@ bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStre
         if (d2d_queued) (void) cudaStreamSynchronize(stream);
         return fail(error, "snapshot order", e);
     }
-    // one host copy per segment; a segment on ordinary memory goes through the bounce buffer and is copied on at finish()
-    size_t from = 0, bounced = 0;
-    tail_.clear();
-    for (const SaveSegment& s : segments) {
-        const size_t n = s.bytes();
-        if (n == 0) continue;
-        const bool direct = host_range_pinned(s.host);
-        uint8_t* to = direct ? s.host : bounce_ + bounced;
-        if (!direct) {
-            tail_.push_back({s.host, bounce_ + bounced, n});
-            bounced += n;
-        }
-        if (e = cudaMemcpyAsync(to, spare_ + from, n, cudaMemcpyDeviceToHost, stream_); e != cudaSuccess) {
-            (void) cudaStreamSynchronize(stream_);
+    // gather all segments into one host copy, then distribute to destinations: N small host copies become one large one,
+    // amortizing the PCIe round-trip latency across the whole checkpoint (Strata STRATA_CKPT_GATHER pattern).
+    size_t total_bytes = 0;
+    for (const SaveSegment& s : segments) total_bytes += s.bytes();
+    uint8_t* host_buf = nullptr;
+    if (total_bytes > 0 && total_bytes <= kBounceBytes * 4) {   // cap: don't allocate huge buffers for pathological cases
+        host_buf = (uint8_t*) malloc(total_bytes);
+        if (host_buf) {
+            if (e = cudaMemcpyAsync(host_buf, spare_, total_bytes, cudaMemcpyDeviceToHost, stream_); e != cudaSuccess) {
+                free(host_buf);
+                (void) cudaStreamSynchronize(stream_);
+                return fail(error, "gather copy out", e);
+            }
+            // distribute to actual destinations: the gather buffer holds the segments in their spare_ order,
+            // so each destination takes its slice at the same offset.  The bounce buffer packs only the
+            // unpinned segments, contiguous from its own start.  A previous save's tail must not survive into
+            // this one's (the per-segment fallback below clears it the same way).
             tail_.clear();
-            return fail(error, "copy out", e);
+            size_t off = 0, bounced = 0;
+            for (const SaveSegment& s : segments) {
+                const size_t n = s.bytes();
+                if (n == 0) continue;
+                if (host_range_pinned(s.host)) {
+                    std::memcpy(s.host, host_buf + off, n);
+                } else {
+                    std::memcpy(bounce_ + bounced, host_buf + off, n);
+                    tail_.push_back({s.host, bounce_ + bounced, n});
+                    bounced += n;
+                }
+                off += n;
+            }
+            free(host_buf);
         }
-        from += n;
+    }
+    // fallback: per-segment copies if gather failed or buffer too large
+    if (!host_buf || total_bytes > kBounceBytes * 4) {
+        size_t from = 0, bounced = 0;
+        tail_.clear();
+        for (const SaveSegment& s : segments) {
+            const size_t n = s.bytes();
+            if (n == 0) continue;
+            const bool direct = host_range_pinned(s.host);
+            uint8_t* to = direct ? s.host : bounce_ + bounced;
+            if (!direct) {
+                tail_.push_back({s.host, bounce_ + bounced, n});
+                bounced += n;
+            }
+            if (e = cudaMemcpyAsync(to, spare_ + from, n, cudaMemcpyDeviceToHost, stream_); e != cudaSuccess) {
+                (void) cudaStreamSynchronize(stream_);
+                tail_.clear();
+                return fail(error, "copy out", e);
+            }
+            from += n;
+        }
     }
     if (e = cudaEventRecord(landed_, stream_); e != cudaSuccess) {
         (void) cudaStreamSynchronize(stream_);
