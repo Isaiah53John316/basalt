@@ -31,6 +31,11 @@ struct CpuWarm {
     alignas(64) std::atomic<int> arrive{0};
     alignas(64) std::atomic<int> ready{0};
     const uint8_t* blob = nullptr;                    ///< the expert to read, or null
+    // Batch-only telemetry. Inspect after idle_stop has joined all claims.
+    int predicted = -1;
+    bool batch_hint = false;
+    std::atomic<int> warmed{0};
+    uint64_t attempts = 0, completed = 0, matched = 0, full_reads = 0, file_hints = 0;
     std::atomic<uint64_t> sink{0};
 };
 

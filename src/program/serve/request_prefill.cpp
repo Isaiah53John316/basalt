@@ -1,4 +1,5 @@
 // src/program/serve/request_prefill.cpp - request read_prompt operations.
+#include "basalt/core/live_policy.hpp"
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
@@ -93,10 +94,14 @@ Flow Request::read_prompt() {
     // When a conversation turn is rewritten mid-way, the engine resumes from the closest boundary instead of the
     // last whole-turn checkpoint, reusing more of the valid prefix. Bit-exact: KV below each boundary is untouched.
     spread_ats.clear();
-    if (runtime_.o.prompt_cache > 0 && basalt::core::exp_flag("prompt_spread", 0.0) > 0 && turn_at > resume) {
+    const int spread = basalt::core::live_policy().spread.load();
+    if (runtime_.o.prompt_cache > 0 && (spread < 0 ? basalt::core::exp_flag("prompt_spread") > 0 : spread != 0)
+        && turn_at > resume && runtime_.req_imgs.empty()) {
         for (int64_t i = resume; i < turn_at; ++i)
             if (ids[(size_t) i] == runtime_.o.turn_token) spread_ats.push_back(i);
-        std::sort(spread_ats.begin(), spread_ats.end());
+        // Keep the most recent useful boundaries within the checkpoint budget.
+        const size_t budget = (size_t) runtime_.o.prompt_cache;
+        if (spread_ats.size() > budget) spread_ats.erase(spread_ats.begin(), spread_ats.end() - budget);
     }
     limit_parts();
     at = read_from;

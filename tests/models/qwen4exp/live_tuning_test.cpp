@@ -41,6 +41,12 @@ int main() {
     CHECK(parse(prefix + "100}") && s.row_price() == .25f);
     for (auto v : {"101", "-1", "01", "99.5", "true", "\"auto\"", "5,\"draft-aggressiveness\":8"}) CHECK(!parse(prefix + v + "}"));
     CHECK(s.aggression == 100);
+    CHECK(parse(prefix + R"(50,"prompt-spread":1,"spec-dynamic-width":1,"decode-bus-percent":33,"expert-predict":1})"));
+    CHECK(s.spread == 1 && s.width == 1 && s.bus_percent == 33 && s.predict == 1);
+    for (const char* bad : {"\"expert-predict\":2", "\"prompt-spread\":2", "\"spec-dynamic-width\":-1", "\"decode-bus-percent\":101"})
+        CHECK(!parse(prefix + "50," + bad + "}"));
+    CHECK(s.spread == 1 && s.width == 1 && s.bus_percent == 33 && s.predict == 1);
+    CHECK(parse(prefix + "50}") && s.spread == -1 && s.width == -1 && s.bus_percent == -1 && s.predict == -1);
     CHECK(parse(R"({"spec":1,"pool-workers":8,"prefill-cpu-share":0.25,"max-running":1,"max-context":8192})"));
     CHECK(!parse(R"({"spec":17,"pool-workers":12,"prefill-cpu-share":0,"max-running":6,"max-context":262144})"));
     CHECK(!parse(R"({"spec":8,"pool-workers":13,"prefill-cpu-share":0,"max-running":6,"max-context":262144})"));

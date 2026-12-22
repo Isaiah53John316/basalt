@@ -104,7 +104,13 @@ void warm_select(CpuWarm& c) {
     int best = -1;
     for (int e = 0; e < NE; ++e)
         if (score[e] > 0.0f && (best < 0 || score[e] > score[best])) best = e;
+    c.predicted = best;
     c.blob = best >= 0 ? c.src->resident_blob(c.layer, best) : nullptr;
+    if (c.batch_hint && best >= 0 && !c.blob) {
+        const int32_t id = best;
+        c.src->advise_cpu(c.layer, &id, 1);
+        ++c.file_hints;
+    }
 }
 
 // 2 W jobs: jobs 0..W-1 each score a slice of the router, and the last to finish picks the expert; jobs W..2W-1 each
@@ -140,6 +146,7 @@ void warm_job(void* ctx, int j, int W, const std::atomic<bool>& stop) {
             for (size_t q = 0; q + 8 <= n; q += 64) x += *(const volatile uint64_t*) (p + q);
         }
     }
+    if (c.batch_hint && !stop.load(std::memory_order_relaxed)) c.warmed.fetch_add(1, std::memory_order_relaxed);
     if (x == 0x9e3779b97f4a7c15ull) c.sink.fetch_add(x, std::memory_order_relaxed);   // keeps the loads
 }
 

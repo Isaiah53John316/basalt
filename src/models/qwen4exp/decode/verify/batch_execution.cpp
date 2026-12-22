@@ -3,6 +3,7 @@
 #include "diagnostics.hpp"
 #include "gdn_fold.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/live_policy.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
@@ -297,6 +298,25 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         }
     }
     if (ar_on()) ar_handoff();
+    // Only device-planned rings publish stable, per-layer q8 rows. Do not
+    // touch router decisions, GPU plans, weights or the cache residency map.
+    const int override_predict = live_policy().predict.load();
+    const bool predict = override_predict < 0 ? exp_flag("expert_predict", 0) != 0 : override_predict == 1;
+    CpuWarm* warm = predict && steps && dm && lb_ == 0 && le_ == g.n_layers && !dm_->ptile && dm_->pdev < 0 ? dm_->warm : nullptr;
+    if (warm && (warm->n_expert > 512 || warm->bytes > (4u << 20) || warm_pool_->active_workers() < 2))
+        warm = nullptr;
+    struct Pending {
+        basalt::kernels::cpu::ExpertPool* pool;
+        CpuWarm* job = nullptr;
+        int workers = 0;
+        void finish() {
+            if (!job) return;
+            pool->idle_stop();
+            job->batch_hint = false;
+            job = nullptr;
+        }
+        ~Pending() { finish(); }
+    } pending{warm_pool_};
     for (int64_t k = 0; k < steps; ++k) {
         const int64_t l = lb_ + k;
         const uint32_t want = (uint32_t) (k + 1);
@@ -332,6 +352,24 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         progress_at("verify batch: the CPU experts of layer", l);
         if (dm) {   // the ring's own rows and tiers: the pool computes the CPU's entries only
             const basalt::kernels::DmRing& Rg = dm_->h_ring[k];
+            if (pending.job) {
+                pending.finish();
+                if (warm->predicted >= 0) {
+                    ++warm->completed;
+                    if (warm->warmed.load(std::memory_order_relaxed) == pending.workers) ++warm->full_reads;
+                    for (int i = 0; i < R * ss_->k; ++i) {
+                        if (Rg.kind[i] < 0 && Rg.ids[i] == warm->predicted) {
+                            ++warm->matched;
+                            break;
+                        }
+                    }
+                }
+                if (warm->attempts == (uint64_t) (steps - 1) || (warm->attempts % 4096) == 0)
+                    basalt::log::info("basalt predict", "batch attempts=%llu candidates=%llu CPU matches=%llu complete reads=%llu file hints=%llu",
+                        (unsigned long long) warm->attempts, (unsigned long long) warm->completed,
+                        (unsigned long long) warm->matched, (unsigned long long) warm->full_reads,
+                        (unsigned long long) warm->file_hints);
+            }
             sink_.ext_kind = Rg.kind;
             if (pool != nullptr) pool(user, dm_->h_x + (size_t) k * dm_->x_stride, Rg.ids, R, ss_->k, h_ymiss_, l);
             sink_.ext_kind = nullptr;
@@ -350,6 +388,26 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
             raise_flag(h_flagB_, want);
         }
         *flag = want;
+        if (warm && l + 1 < le_) {
+            // Score at most eight rows and touch at most one CPU expert.
+            // Stop at the next doorbell, even when no CPU jobs are routed.
+            warm_pool_->idle_stop();
+            warm->layer = (int) (l + 1);
+            warm->n_tok = std::min(R, 8);
+            warm->xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
+            warm->res0 = dm_->shadow0.data() + (size_t) (l + 1) * g.n_expert;
+            warm->res1 = nullptr;
+            warm->arrive.store(0, std::memory_order_relaxed);
+            warm->ready.store(0, std::memory_order_relaxed);
+            warm->warmed.store(0, std::memory_order_relaxed);
+            warm->predicted = -1;
+            warm->blob = nullptr;
+            warm->batch_hint = true;
+            ++warm->attempts;
+            pending.job = warm;
+            pending.workers = warm_pool_->active_workers();
+            warm_pool_->idle_start(&warm_job, warm, 2 * pending.workers);
+        }
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
     }

@@ -90,6 +90,17 @@ class LiveAdmissionTests(unittest.TestCase):
             self.assertEqual(live.read(), (1, 131072))
             self.assertTrue(live.invalid)
 
+    def test_all_panel_controls_together(self):
+        live = self.engine.live_limits
+        panel = {**self.data, "draft-aggressiveness": AGG["max"],
+                 **{key: knob["max"] for key, knob in KNOBS.items()}}
+        self.put(panel)
+        self.assertEqual(live.read(), (1, 131072))
+        self.assertFalse(live.invalid)
+        self.put({**panel, "max-running": 5, "decode-bus-percent": 101})
+        self.assertEqual(live.read(), (1, 131072))
+        self.assertTrue(live.invalid)
+
     def test_file_cap(self):
         live = self.engine.live_limits
         doc = json.dumps(self.data)

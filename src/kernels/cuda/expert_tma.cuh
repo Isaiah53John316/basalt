@@ -280,13 +280,15 @@ __device__ __forceinline__ int consume_item(uint8_t* smem, uint64_t* full, uint6
                     // skipping L1 and kept in L2; the odd lanes' products ride in the even lanes' store
                     const float v0 = __fmul_rn(chains(acc[nb], p), s0), v1 = __fmul_rn(chains(acc[nb], 2 + p), s0);
                     const float u0 = __shfl_down_sync(0xffffffffu, v0, 4), u1 = __shfl_down_sync(0xffffffffu, v1, 4);
-                    if ((g & 1) == 0 && t < n) {
+                    // In the narrow fallback each lane must store its own pair.
+                    if (t < n && (!wide || (g & 1) == 0)) {
                         float* o = out + (size_t) P.dst[e0 + t] * L.n_embd + pos;
                         if (wide) {
                             asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;"
                                          ::"l"(o), "f"(v0), "f"(v1), "f"(u0), "f"(u1), "l"(pol) : "memory");
                         } else {
-                            *reinterpret_cast<float2*>(o) = make_float2(v0, v1);
+                            o[0] = v0;
+                            o[1] = v1;
                         }
                     }
                 }

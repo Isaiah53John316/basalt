@@ -185,10 +185,14 @@ Add-Setting 0 'live.pool-workers' 'Expert workers' 'Auto learns separate worker 
 Add-Setting 0 'live.prefill-cpu-share' 'Prefill CPU share' 'Auto balances CPU and GPU time and adjusts prompt chunks during shared decode. A fixed share is 0 to 1.' 'afloat' 0 1 auto
 Add-Setting 0 'live.max-running' 'Concurrent requests' 'Queue extra requests. All slots remain available for prefix reuse.' 'int' 1 256
 Add-Setting 0 'live.max-context' 'Context per request' 'Total tokens for input and output. Minimum 128.' 'int' 128 1048576
-$knobDefaults=@{'moe-cfg'=0;'hc-2cta'=2;'mid-db'=2}   # single source of truth for the three kernel-knob defaults
+$knobDefaults=@{'moe-cfg'=0;'hc-2cta'=2;'mid-db'=2;'spec-dynamic-width'=0;'prompt-spread'=0;'decode-bus-percent'=0;'expert-predict'=0}
 Add-Setting 0 'live.moe-cfg' 'MoE tile shape' '0 keeps the default tile shapes. 1-5 pick the 5060 Ti-tuned gate/up and down shapes. Takes effect at the next kernel launch.' 'int' $spec.knobs.'moe-cfg'.min $spec.knobs.'moe-cfg'.max $knobDefaults['moe-cfg']
 Add-Setting 0 'live.hc-2cta' 'Head-compute CTA mode' '0, 1 or 2: the two-CTA head-compute mode. Takes effect at the next kernel launch.' 'int' $spec.knobs.'hc-2cta'.min $spec.knobs.'hc-2cta'.max $knobDefaults['hc-2cta']
 Add-Setting 0 'live.mid-db' 'Mid-chain double buffer' 'Bit 1 double-buffers the 2048-wide int8-row output halves. Takes effect at the next kernel launch.' 'int' $spec.knobs.'mid-db'.min $spec.knobs.'mid-db'.max $knobDefaults['mid-db']
+Add-Setting 0 'live.spec-dynamic-width' 'Adaptive batch drafting' '0 off, 1 on. At 50% acceptance or higher, try wider drafts within the verification and context limits.' 'int' 0 1 0
+Add-Setting 0 'live.prompt-spread' 'Extra text checkpoints' '0 off, 1 on. Save recent turn boundaries for edits. Needs prompt caching and may add prefill time.' 'int' 0 1 0
+Add-Setting 0 'live.expert-predict' 'Next-layer expert prefetch' '0 off, 1 on. Idle workers predict one CPU expert between batch layers. Uses CPU cache or file read-ahead. No extra VRAM.' 'int' 0 1 0
+Add-Setting 0 'live.decode-bus-percent' 'Decode GPU miss share (%)' '0 automatic. 1 to 100 targets that share of eligible misses over PCIe during decode. Staging and placement limits apply.' 'int' 0 100 0
 Add-Setting 1 'model.model' 'Local checkpoint' 'Existing .basalt file. No downloads.' 'file'
 Add-Setting 1 'model.alias' 'API model ID' 'Match the ID used in OpenCode.' 'text'
 Add-Setting 1 'model.drafter' 'Draft method' 'dflash2 or mtp. Live draft, worker and CPU share controls require dflash2.' 'enum' 'dflash2|mtp'
@@ -219,7 +223,24 @@ Add-Setting 4 'gdn_fold' 'Deferred GDN updates' 'Apply pending state during the 
 Add-Setting 4 'direct_nvfp4' 'Direct NVFP4 attention' 'Requires NVFP4 KV on Qwen4. Results may differ slightly from standard attention.' 'choice' 'Off|On' 0
 Add-Setting 4 'kv_prefetch' 'KV prefetch' 'Fetch the next value tile early. Requires Direct NVFP4 attention and nvfp4 KV.' 'choice' 'Off|On' 0
 Add-Setting 4 'kv_locality' 'KV batch locality' 'Group similar history lengths across adjacent decode batches. No effect with a single batch.' 'choice' 'Off|On' 0
-$experiments=@('draft_cost','expert_cost','gdn_fold','direct_nvfp4','kv_prefetch','kv_locality')
+Add-Setting 4 'graph_prio_low' 'Low priority for secondary graphs' 'Restart required. Give competing streams priority.' 'choice' 'Off|On' 0
+Add-Setting 4 'numa_place' 'NUMA worker placement' 'Restart required. Intended for multiple memory nodes.' 'choice' 'Off|On' 0
+Add-Setting 4 'tokenizer_parallel' 'Parallel native tokenizer' 'Restart required. Large native inputs can use eight vocabulary copies. Python tokenization is separate.' 'choice' 'Off|On' 0
+Add-Setting 4 'attn_f16qk' 'FP16 attention tile scores' 'Restart required. Changes precision on supported attention paths. Compare output quality.' 'choice' 'Off|On' 0
+Add-Setting 4 'coprune' 'Protect shared experts' 'Restart required. Requires Skip low-ranked misses under Routing. Rescales surviving weights and changes outputs.' 'choice' 'Off|On' 0
+$notice=[Windows.Controls.TextBlock]::new()
+$notice.Text=@"
+Unavailable in this build
+INT8 parking and shared KV pages require safe storage and prefix checks.
+KV offload needs synchronized GPU transfers.
+Hot eviction and block-scaled decode need safe slot and scratch ownership.
+Coupled sampling lacks exact rejection handling.
+"@
+$notice.TextWrapping='Wrap'
+$notice.Foreground='#F7C47C'
+$notice.Margin='0,16,8,16'
+[void]$panels[4].Children.Add($notice)
+$experiments=@('draft_cost','expert_cost','gdn_fold','direct_nvfp4','kv_prefetch','kv_locality','graph_prio_low','numa_place','tokenizer_parallel','attn_f16qk','coprune')
 function Read-Experiments($cfg) {
     if($null -ne $cfg.models[0].exp){throw 'Move model.exp into engine.exp before editing this single-model profile.'}
     $values=@{}
@@ -243,6 +264,8 @@ function Save-Experiments($cfg) {
         if($k -eq 'kv_prefetch' -and $value -and !(Read-Field direct_nvfp4)){
             throw 'Turn on Direct NVFP4 attention or switch off KV prefetch.'
         }
+        if($k -eq 'coprune' -and $value -and !$cfg.engine.'route-tail-skip'){throw 'Enable Skip low-ranked misses before Protect shared experts.'}
+        if(!$value -and $k -in @('graph_prio_low','numa_place','tokenizer_parallel','attn_f16qk','coprune')){continue}
         $parts+="$k=$value"
     }
     $cfg.engine | Add-Member -Force -NotePropertyName exp -NotePropertyValue ($parts -join ',')
@@ -342,7 +365,7 @@ function Get-Changes([bool]$isLive) {
     if($isLive){
         # A knob the file never carried and the panel left at its default stays out, so the --exp gate keeps charge.
         $orig=$rawLive|ConvertFrom-Json
-        foreach($k in @('moe-cfg','hc-2cta','mid-db')){
+        foreach($k in $knobDefaults.Keys){
             $d=$knobDefaults[$k]
             if($null -eq $orig.PSObject.Properties[$k] -and $limits.$k -eq $d){ $limits.PSObject.Properties.Remove($k) }
         }
@@ -418,7 +441,16 @@ if($Preview){
     $boxes['live.moe-cfg'].Text='4'
     $boxes['live.hc-2cta'].Text='1'
     $boxes['live.mid-db'].Text='3'
+    $boxes['live.spec-dynamic-width'].Text='1'
+    $boxes['live.expert-predict'].Text='1'
+    $boxes['live.prompt-spread'].Text='1'
+    $boxes['live.decode-bus-percent'].Text='101'
+    $blocked=$false
+    try{[void](Get-Changes $true)}catch{$blocked=$true}
+    if(!$blocked){throw 'Invalid bus share accepted'}
+    $boxes['live.decode-bus-percent'].Text='35'
     $test=Get-Changes $true | ConvertFrom-Json
+    if($test.'expert-predict' -ne 1 -or $test.'spec-dynamic-width' -ne 1 -or $test.'prompt-spread' -ne 1 -or $test.'decode-bus-percent' -ne 35){throw 'Policy controls did not round trip'}
     if($test.'draft-aggressiveness' -ne 73 -or $test.spec -ne 3 -or $test.'pool-workers' -ne 8 -or $test.'prefill-cpu-share' -ne 0.25 -or $test.'max-running' -ne 2 -or $test.'max-context' -ne 131072 -or $test.'moe-cfg' -ne 4 -or $test.'hc-2cta' -ne 1 -or $test.'mid-db' -ne 3){throw 'Numeric fields did not round trip'}
     $boxes['engine.route-prior'].Text='0.05'
     $boxes['engine.route-tail-skip'].Text='7'
@@ -445,9 +477,10 @@ if($Preview){
     try{Save-Experiments $probe}catch{$blocked=$true}
     if(!$blocked){throw 'KV prefetch accepted without direct attention'}
     $boxes['direct_nvfp4'].Children[1].IsChecked=$true
+    $probe.engine.'route-tail-skip'=7
     $boxes['draft_cost'].Children[0].IsChecked=$true
     Save-Experiments $probe
-    if($probe.engine.exp -ne 'other=9,draft_cost=0,expert_cost=1,gdn_fold=1,direct_nvfp4=1,kv_prefetch=1,kv_locality=1'){throw 'Experiment round trip failed'}
+    if($probe.engine.exp -ne 'other=9,draft_cost=0,expert_cost=1,gdn_fold=1,direct_nvfp4=1,kv_prefetch=1,kv_locality=1,graph_prio_low=1,numa_place=1,tokenizer_parallel=1,attn_f16qk=1,coprune=1'){throw 'Experiment round trip failed'}
     Read-Experiments $probe
     if(!(Read-Field kv_prefetch) -or !(Read-Field kv_locality)){throw 'KV experiment reload failed'}
     Read-Panel

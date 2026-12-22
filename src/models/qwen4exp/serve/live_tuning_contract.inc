@@ -13,4 +13,12 @@ inline constexpr int kLiveHc2ctaMin = 0;
 inline constexpr int kLiveHc2ctaMax = 2;
 inline constexpr int kLiveMidDbMin = 0;
 inline constexpr int kLiveMidDbMax = 3;
+inline constexpr int kLivePromptSpreadMin = 0;
+inline constexpr int kLivePromptSpreadMax = 1;
+inline constexpr int kLiveSpecDynamicWidthMin = 0;
+inline constexpr int kLiveSpecDynamicWidthMax = 1;
+inline constexpr int kLiveExpertPredictMin = 0;
+inline constexpr int kLiveExpertPredictMax = 1;
+inline constexpr int kLiveDecodeBusPercentMin = 0;
+inline constexpr int kLiveDecodeBusPercentMax = 100;
 }  // namespace basalt::models::qwen4exp::serve

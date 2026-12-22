@@ -24,6 +24,7 @@ struct LiveSettings {
     float row_price() const { return 1.0f + (kLiveAggressionDefault - aggression) * kLivePriceStep; }
     double share = -1;           // negative means auto
     int moe_cfg = -1, hc_2cta = -1, mid_db = -1;   // negative means absent: the --exp gate or the default answers
+    int spread = -1, width = -1, bus_percent = -1, predict = -1;
     static bool parse(std::string_view text, int max_spec, int pool, int slots, int64_t ctx, LiveSettings& out) {
         if (text.substr(0, 3) == "\xef\xbb\xbf") text.remove_prefix(3);
         program::json::Scan q{text};
@@ -35,7 +36,9 @@ struct LiveSettings {
             if (!q.str(name) || !q.eat(':')) return false;
             const int key = name == "spec" ? 1 : name == "pool-workers" ? 2 : name == "prefill-cpu-share" ? 4 :
                             name == "max-running" ? 8 : name == "max-context" ? 16 : name == "draft-aggressiveness" ? 32 :
-                            name == "moe-cfg" ? 64 : name == "hc-2cta" ? 128 : name == "mid-db" ? 256 : 0;
+                            name == "moe-cfg" ? 64 : name == "hc-2cta" ? 128 : name == "mid-db" ? 256 :
+                            name == "prompt-spread" ? 512 : name == "spec-dynamic-width" ? 1024 :
+                            name == "decode-bus-percent" ? 2048 : name == "expert-predict" ? 4096 : 0;
             if (!key || (key & seen)) return false;
             seen |= key;
             q.ws();
@@ -62,10 +65,21 @@ struct LiveSettings {
                 if (r.ec != std::errc{} || !(tmp.share >= 0 && tmp.share <= 1) || r.ptr[-1] == '.') return false;
                 q.i += (size_t) (r.ptr - p);
             } else if (key >= 64) {
-                int& v = key == 64 ? tmp.moe_cfg : key == 128 ? tmp.hc_2cta : tmp.mid_db;
+                int v = 0;
                 auto r = std::from_chars(p, end, v);
-                if (r.ec != std::errc{} || v < (key == 64 ? kLiveMoeCfgMin : key == 128 ? kLiveHc2ctaMin : kLiveMidDbMin)
-                    || v > (key == 64 ? kLiveMoeCfgMax : key == 128 ? kLiveHc2ctaMax : kLiveMidDbMax)) return false;
+                if (r.ec != std::errc{}) return false;
+                auto assign = [v](int& field, int lo, int hi) {
+                    if (v < lo || v > hi) return false;
+                    field = v;
+                    return true;
+                };
+                if (!(key == 64 ? assign(tmp.moe_cfg, kLiveMoeCfgMin, kLiveMoeCfgMax) :
+                      key == 128 ? assign(tmp.hc_2cta, kLiveHc2ctaMin, kLiveHc2ctaMax) :
+                      key == 256 ? assign(tmp.mid_db, kLiveMidDbMin, kLiveMidDbMax) :
+                      key == 512 ? assign(tmp.spread, kLivePromptSpreadMin, kLivePromptSpreadMax) :
+                      key == 1024 ? assign(tmp.width, kLiveSpecDynamicWidthMin, kLiveSpecDynamicWidthMax) :
+                      key == 4096 ? assign(tmp.predict, kLiveExpertPredictMin, kLiveExpertPredictMax) :
+                      assign(tmp.bus_percent, kLiveDecodeBusPercentMin, kLiveDecodeBusPercentMax))) return false;
                 q.i += (size_t) (r.ptr - p);
             } else {
                 int& v = key == 1 ? tmp.spec : tmp.workers;

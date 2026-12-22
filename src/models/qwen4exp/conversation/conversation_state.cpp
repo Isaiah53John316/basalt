@@ -440,20 +440,6 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
     if (!sync(error)) return ConversationRestore::transfer_failed;
     const int64_t upto = (int64_t) image.live.ids.size();
     if (kv) {
-        // A compressed park (INT8 codes + group scales) is decompressed into live-format images first.
-        std::vector<ConversationKv> decompressed;
-        if (image.kv.size() && image.kv[0].format >= kParkInt8Bit) {
-            if (!conversation_kv_decompress(*kv, image.kv[0].format - kParkInt8Bit, g, decompressed, error) ||
-                decompressed.size() != image.kv.size())
-                return ConversationRestore::transfer_failed;
-            for (size_t j = 0; j < owned_qsa(ss); ++j)
-                if (!conversation_kv_restore(decompressed[j], owned(ss, j), g, upto, true, error))
-                    return ConversationRestore::transfer_failed;
-            if (draft && !conversation_kv_restore(decompressed.back(), *draft, g, upto, false, error))
-                return ConversationRestore::transfer_failed;
-            if (!conversation_checkpoint_restore(image.live, ss, g, error)) return ConversationRestore::transfer_failed;
-            return ConversationRestore::restored;
-        }
         std::vector<ConversationKvTarget> targets;
         for (size_t j = 0; j < owned_qsa(ss); ++j) targets.push_back({&owned(ss, j), true});
         if (draft) targets.push_back({draft, false});

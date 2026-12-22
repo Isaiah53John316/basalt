@@ -1,6 +1,7 @@
 // src/program/serve/batch_round.cpp - the batch slots' rounds, for every model (docs/architecture/batching.md): the split pipeline
 // across two cards, then each round: the windows, the rows they share, the groups that run as one batch through the model's sessions,
 // then each slot's accepted drafts, grammar, logprobs, tokens out and next drafts.
+#include "basalt/core/live_policy.hpp"
 #include "slot_window.hpp"
 #include "batch_plan.hpp"
 #include "logprobs.hpp"
@@ -748,7 +749,8 @@ bool Runtime::batch_round() {
     // --exp spec_dynamic_width: the spec decode's draft width grows from the fixed kSpecMax toward the slot's free
     // KV room (its context less its position) when the slot's acceptance history supports it; the width only decides
     // how many tokens are proposed, verification still decides, so the change is lossless.
-    const bool dyn_width = basalt::core::exp_flag("spec_dynamic_width", 0) != 0;
+    const int width = basalt::core::live_policy().width.load();
+    const bool dyn_width = width < 0 ? basalt::core::exp_flag("spec_dynamic_width") != 0 : width != 0;
     for (const std::vector<size_t>& group : groups) {
         const Clock::time_point t0 = Clock::now();
         stats_lookups_begin();
@@ -834,24 +836,30 @@ bool Runtime::batch_round() {
             if (confident && wins[i].want > 0)
                 wins[i].want = n_act * (kSpecMin + 1) > cap ? std::max(0, (cap + n_act - 1) / n_act - 1) : kSpecMax;
             else wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
-            // --exp spec_dynamic_width: the width grows toward the slot's free KV room (slot_max) when its acceptance
-            // history supports it, capped by the round's rows; verification still decides, so this is lossless.
-            if (dyn_width && wins[i].want > 0) {
-                const BSlot& sl = bs[(size_t) act[i]];
-                const int64_t slot_max = slot_context(act[i]) - sl.p;
-                if (sl.drafts_offered > 0 && 2 * sl.drafts_accepted >= sl.drafts_offered)
-                    wins[i].want = (int) std::min<int64_t>(slot_max, std::max<int64_t>(wins[i].want, cap));
-            }
             // (with no draft row next round the slot keeps this round's ask: its chain still advances its draft K/V)
             if (wins[i].want > 0 && full_windows && !draft_cost_on() && next_most > 0) wins[i].want = next_most;
             if (wins[i].want > 0) {
                 const BSlot& sl = bs[(size_t) act[i]];
+                // the drafts its chain may make: the ask, or under the cost planner (which can give one slot its whole
+                // window) the most a window takes
+                auto& model = slot_session(act[i]);
+                int ask = full_windows && draft_cost_on() ? model.max_window() - 1 : wins[i].want;
+                if (dyn_width) {
+                    // The batch row budget is shared. Leave a row for each slot's anchor.
+                    const int share = std::min(model.max_window(), std::max(1, cap / n_next));
+                    if (sl.drafts_offered > 0 && sl.drafts_accepted >= (sl.drafts_offered + 1) / 2)
+                        ask = std::max(ask, share - 1);
+                    ask = feasible_drafts(ask, model.max_window(), model.window_limit(sl.p), slot_context(act[i]) - sl.p);
+                    if (!ask) {
+                        wins[i].want = 0;
+                        continue;
+                    }
+                    wins[i].want = ask;
+                }
                 ds.push_back(&slot_session(act[i]));
                 anchors.push_back(sl.x);
                 dpos.push_back(sl.p);
-                // the drafts its chain may make: the ask, or under the cost planner (which can give one slot its whole
-                // window) the most a window takes
-                dn.push_back(full_windows && draft_cost_on() ? slot_session(act[i]).max_window() - 1 : wins[i].want);
+                dn.push_back(ask);
             }
         }
         const Clock::time_point kept0 = Clock::now();

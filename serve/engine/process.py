@@ -159,11 +159,11 @@ class LiveLimits:
                 if len(raw) > MAX_BYTES:
                     raise ValueError
                 pairs = json.loads(raw.decode('utf-8-sig'), object_pairs_hook=list)
-                if not raw.decode('utf-8-sig').lstrip().startswith('{') or not 5 <= len(pairs) <= 9:
+                if not raw.decode('utf-8-sig').lstrip().startswith('{') or not 5 <= len(pairs) <= 6 + len(KNOB_MAX):
                     raise ValueError
                 data = dict(pairs)
                 allowed = {'spec', 'pool-workers', 'prefill-cpu-share', 'max-running', 'max-context',
-                           'draft-aggressiveness', 'moe-cfg', 'hc-2cta', 'mid-db'}
+                           'draft-aggressiveness', *KNOB_MAX}
                 if len(data) != len(pairs) or not set(data) <= allowed:
                     raise ValueError
                 level = data.get('draft-aggressiveness', AGG_DEFAULT)

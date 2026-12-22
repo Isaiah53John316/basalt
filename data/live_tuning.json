@@ -5,6 +5,10 @@
   "knobs": {
     "moe-cfg": {"min": 0, "max": 5},
     "hc-2cta": {"min": 0, "max": 2},
-    "mid-db": {"min": 0, "max": 3}
+    "mid-db": {"min": 0, "max": 3},
+    "prompt-spread": {"min": 0, "max": 1},
+    "spec-dynamic-width": {"min": 0, "max": 1},
+    "expert-predict": {"min": 0, "max": 1},
+    "decode-bus-percent": {"min": 0, "max": 100}
   }
 }

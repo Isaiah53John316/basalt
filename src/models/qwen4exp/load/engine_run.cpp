@@ -30,6 +30,17 @@ namespace basalt::models::qwen4exp {
 
 int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     using namespace basalt::models::qwen4exp::generate;
+    // Never accept a switch which could corrupt a conversation or another slot.
+    if (o.kv_block_share) {
+        basalt::log::error("basalt", "--kv-block-share unavailable: shared pages need validated prefix and layer ownership");
+        return 2;
+    }
+    for (const char* key : {"park_kv_int8", "kv_offload", "dec_bs", "expert_evict", "spec_coupled"}) {
+        if (basalt::core::exp_flag(key, 0) != 0) {
+            basalt::log::error("basalt", "--exp %s is disabled pending memory and output validation. Remove it or set it to 0.", key);
+            return 2;
+        }
+    }
     Context context;
     std::string& ppl_base = o.ppl_base;
     std::string& ppl_out = o.ppl_out;

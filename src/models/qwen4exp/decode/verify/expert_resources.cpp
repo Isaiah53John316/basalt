@@ -156,7 +156,7 @@ bool Verifier::dm_init(std::string& err) {
     const bool float_rows = std::any_of(lay.fmt.begin(), lay.fmt.end(), [](const basalt::kernels::cpu::NativeFmt& f) {
         return f.gu_act == basalt::kernels::cpu::kNativeActF32;
     });
-    const bool cpu_warm = warm_pool_ != nullptr && warm_src_ != nullptr && K <= 16 && !float_rows &&
+    const bool cpu_warm = warm_pool_ != nullptr && warm_src_ != nullptr && g.n_expert <= 512 && K <= 16 && !float_rows &&
                           std::all_of(lay.fmt.begin(), lay.fmt.end(), [&](const basalt::kernels::cpu::NativeFmt& f) {
                               return f.bytes == lay.fmt[0].bytes && f.down_off == lay.fmt[0].down_off;
                           });

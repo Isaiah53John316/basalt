@@ -1,7 +1,5 @@
 // src/models/qwen4exp/decode/layer_run.cpp - the QSA layer, the doorbell, a token's embedding and head, the block layers and stage timing.
 #include "basalt/core/device_copy.hpp"
-#include "basalt/core/diag.hpp"
-#include "basalt/core/vmm.hpp"
 #include "layer_internal.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
@@ -30,7 +28,6 @@
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/models/qwen4exp/kernels/native_rope.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
-#include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gdn.hpp"
@@ -176,83 +173,6 @@ if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n
 // EVERY ENTRY POINT FROM HERE ON IS THE CAPTURABLE ONE: the per-token counts come from `st.step` and every
 // launch is sized from a capacity in `st`/`b`, so this sequence can be captured and replayed.  The
 // host-scalar wrappers would be correct here today and silently wrong in a graph.
-// --kv-block-share copy-on-write: the cell this token writes lives in a page another session computed.
-// Copy that page's bytes into a private physical page (the reservoir's), map it into the CoW extension
-// range right after the pool, and point the page table at it - the source session's bytes stay untouched.
-{
-    // `pos` is the host-side token position this call was given (the device `st.step` copy is for the kernels);
-    // the page table is read and rewritten through the host mirror `page_table_host`, never through the device
-    // pointer, and the rewritten entry goes back to the device below.
-    QsaState& st_mut = const_cast<QsaState&>(st);
-    const int64_t page = pos / s.page_size;
-    if (page >= 0 && page < (int64_t) st.shared_from.size() && st.shared_from[page] != -1 &&
-        st.cow_ext_base != nullptr && st.cow_reservoir != nullptr && page < st.n_pages &&
-        st.page_table_host[(size_t) page] < st.n_pages) {
-        const unsigned long long h = st.cow_reservoir->take(nullptr);
-        if (h == 0) {
-            err = "kv-block-share: the card gave no page for a copy-on-write KV page";
-            return false;
-        }
-        const int64_t stride_k = s.n_head_kv * s.page_size;
-        const int32_t src_phys = st.page_table_host[(size_t) page];
-        uint8_t* dst = st.cow_ext_base + (uint64_t) page * stride_k * s.head_dim * 2;
-        // the reservoir page is unmapped: put it under the CoW slot before anything copies into it (the handle is
-        // one granule; the slot's bytes are at most two fp16 pages plus the INT8 scales, far below a granule)
-        const uint64_t map_bytes = std::min<uint64_t>(st.cow_reservoir->granule(),
-                                                      (uint64_t) 2 * stride_k * s.head_dim * 2 +
-                                                          (uint64_t) stride_k * (s.head_dim / KV_Q8_GROUP) * 2);
-        if (!vmm::map_handle(dst, map_bytes, h)) {
-            st.cow_reservoir->give(h);
-            err = "kv-block-share: the copy-on-write page could not be mapped";
-            return false;
-        }
-        auto copy = [&](void* d, const void* s_, size_t bytes) {
-            if (cudaMemcpyAsync(d, s_, bytes, cudaMemcpyDeviceToDevice, (cudaStream_t) stream) != cudaSuccess) {
-                st.cow_reservoir->give(h);
-                err = "kv-block-share: copying a shared KV page failed";
-                return false;
-            }
-            return true;
-        };
-        bool ok = true;
-        if (st.kv_hybrid) {
-            ok = copy(dst, st.k_q + src_phys * stride_k * s.head_dim, (size_t) stride_k * s.head_dim) &&
-                 copy(dst + (size_t) stride_k * s.head_dim, st.k_scale + src_phys * stride_k * (s.head_dim / KV_Q8_GROUP) * 2,
-                      (size_t) stride_k * (s.head_dim / KV_Q8_GROUP) * 2) &&
-                 copy(dst + (size_t) stride_k * (s.head_dim + s.head_dim / KV_Q8_GROUP * 2),
-                      st.v_q4 + src_phys * stride_k * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim),
-                      (size_t) stride_k * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim));
-        } else if (st.kv_k8v5) {
-            const size_t k80 = basalt::kernels::kv_k8v5_key_bytes_per_head((int) s.head_dim);
-            const size_t v51 = basalt::kernels::kv_k8v5_value_bytes_per_head((int) s.head_dim);
-            ok = copy(dst, st.k_q80 + src_phys * stride_k * k80, stride_k * k80) &&
-                 copy(dst + stride_k * k80, st.v_q51 + src_phys * stride_k * v51, stride_k * v51);
-        } else if (st.kv_q4) {
-            const size_t q4b = basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
-            ok = copy(dst, st.k_q4 + src_phys * stride_k * q4b, stride_k * q4b) &&
-                 copy(dst + stride_k * q4b, st.v_q4 + src_phys * stride_k * q4b, stride_k * q4b);
-        } else if (st.kv_int8) {
-            const size_t sc = stride_k * (s.head_dim / KV_Q8_GROUP) * 2;
-            ok = copy(dst, st.k_q + src_phys * stride_k * s.head_dim, stride_k * s.head_dim) &&
-                 copy(dst + stride_k * s.head_dim, st.v_q + src_phys * stride_k * s.head_dim, stride_k * s.head_dim) &&
-                 copy(dst + stride_k * s.head_dim * 2, st.k_scale + src_phys * sc, sc) &&
-                 copy(dst + stride_k * s.head_dim * 2 + sc, st.v_scale + src_phys * sc, sc);
-        } else {
-            const size_t fp16b = stride_k * s.head_dim * 2;
-            ok = copy(dst, st.k_pool + src_phys * fp16b, fp16b) &&
-                 copy(dst + fp16b, st.v_pool + src_phys * fp16b, fp16b);
-        }
-        if (!ok) return false;
-        const int32_t new_phys = (int32_t) (st.n_pages + page);
-        st_mut.page_table_host[(size_t) page] = new_phys;
-        if (cudaMemcpyAsync(st.page_table + page, &new_phys, sizeof(new_phys), cudaMemcpyHostToDevice,
-                            (cudaStream_t) stream) != cudaSuccess) {
-            err = "kv-block-share: the copied page's page-table entry could not be written back";
-            return false;
-        }
-        st_mut.shared_from[(size_t) page] = -1;
-    }
-}
 if (st.kv_hybrid) {
     // K8V4: only V is rotated (kv_q4.hpp's H); the scores pair unrotated q with unrotated INT8 K, and the
     // output - a mix of rotated values - is rotated back after attention. Each append/gather call folds the
@@ -591,16 +511,6 @@ st_begin(layer, 3, stream);
     st_end(layer, 3, stream);        }
     if (run4) {
     st_begin(layer, 4, stream);    {        const bool ok = moe_route(tables, g, layer, k, mb, bb.mixed, stream, err, db);        st_end(layer, 4, stream);        if (!ok) return false;    }
-    // --exp expert_predict=1: next-layer expert prediction via persistence (next layer's top-k = current layer's top-k).
-    // Lossless by construction: the frozen router still decides; prediction only moves data earlier.
-    // Async prefetch: hand the current layer's top-k to the next layer's expert source through the doorbell, so its
-    // pool can read the predicted experts ahead of the next layer's route.
-    if ((int) basalt::core::exp_flag("expert_predict", 0) != 0 && layer + 1 < g.n_layers &&
-        mb.ids != nullptr && db != nullptr && db->h_ids != nullptr && db->h_seq != nullptr) {
-        const int64_t n = std::min<int64_t>((int64_t) k, db->k);
-        std::memcpy(db->h_ids, mb.ids, (size_t) n * sizeof(int32_t));
-        ++(*db->h_seq);
-    }
     // after the ring, so the GPU computes the shared expert while the host runs the pool.
     if (g_shared_early && !moe_shared(tables, g, layer, mb, bb.mixed, stream, err)) return false;
     }

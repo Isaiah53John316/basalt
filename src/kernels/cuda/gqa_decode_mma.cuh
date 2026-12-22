@@ -354,14 +354,13 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
                         unsigned b0, b1;
                         const int rk = nc * 8 + (lane & 7);
                         ldsm_x2(b0, b1, &ks[rk][decode_smem_col<kDyn>(rk, k + ((lane >> 3) & 1) * 8)]);
-                        if (f16qk) {   // S on f16 accumulation (--exp attn_f16qk): the row max subtracted next makes the
-                                        // f16 score range safe
+                        if (f16qk) {   // FP16 tile partials, accumulated across all head dimensions.
                             unsigned sh[2] = {0u, 0u};
                             mma16816_h(sh, a0, a1, a2, a3, b0, b1);
-                            s[nc][0] = __half2float(__ushort_as_half((uint16_t)(sh[0] & 0xFFFF)));
-                            s[nc][1] = __half2float(__ushort_as_half((uint16_t)(sh[0] >> 16)));
-                            s[nc][2] = __half2float(__ushort_as_half((uint16_t)(sh[1] & 0xFFFF)));
-                            s[nc][3] = __half2float(__ushort_as_half((uint16_t)(sh[1] >> 16)));
+                            s[nc][0] += __half2float(__ushort_as_half((uint16_t)(sh[0] & 0xFFFF)));
+                            s[nc][1] += __half2float(__ushort_as_half((uint16_t)(sh[0] >> 16)));
+                            s[nc][2] += __half2float(__ushort_as_half((uint16_t)(sh[1] & 0xFFFF)));
+                            s[nc][3] += __half2float(__ushort_as_half((uint16_t)(sh[1] >> 16)));
                         } else {
                             mma16816(s[nc], a0, a1, a2, a3, b0, b1);
                         }
@@ -450,10 +449,10 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
                     if (f16qk) {   // S on f16 accumulation (--exp attn_f16qk)
                         unsigned sh[2] = {0u, 0u};
                         mma16816_h(sh, a0, a1, a2, a3, b0, b1);
-                        s4[0] = __half2float(__ushort_as_half((uint16_t)(sh[0] & 0xFFFF)));
-                        s4[1] = __half2float(__ushort_as_half((uint16_t)(sh[0] >> 16)));
-                        s4[2] = __half2float(__ushort_as_half((uint16_t)(sh[1] & 0xFFFF)));
-                        s4[3] = __half2float(__ushort_as_half((uint16_t)(sh[1] >> 16)));
+                        s4[0] += __half2float(__ushort_as_half((uint16_t)(sh[0] & 0xFFFF)));
+                        s4[1] += __half2float(__ushort_as_half((uint16_t)(sh[0] >> 16)));
+                        s4[2] += __half2float(__ushort_as_half((uint16_t)(sh[1] & 0xFFFF)));
+                        s4[3] += __half2float(__ushort_as_half((uint16_t)(sh[1] >> 16)));
                     } else {
                         mma16816(s4, a0, a1, a2, a3, b0, b1);
                     }

@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/batch.cpp - the batch slots' rounds on Flash-Next: the shared rounds (batch_round.cpp) over
 // the slots' sessions (slot_session.cpp), with the elastic KV and the adaptive tier between rounds.
+#include "basalt/core/live_policy.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/decode_host_timing.hpp"
@@ -67,6 +68,11 @@ void Engine::tune_boundary(bool decode, int running) {
                 basalt::core::exp_live_set("moe_cfg", next.moe_cfg >= 0 ? next.moe_cfg : nan);
                 basalt::core::exp_live_set("hc_2cta", next.hc_2cta >= 0 ? next.hc_2cta : nan);
                 basalt::core::exp_live_set("mid_db", next.mid_db >= 0 ? next.mid_db : nan);
+                auto& policy = basalt::core::live_policy();
+                policy.spread.store(next.spread);
+                policy.width.store(next.width);
+                policy.predict.store(next.predict);
+                policy.bus_percent.store(next.bus_percent);
                 // The applied snapshot, for the server's status readback: null where a key is auto or absent.
                 {
                     std::ofstream applied(o.live_tuning_file + ".applied", std::ios::trunc);
@@ -76,6 +82,10 @@ void Engine::tune_boundary(bool decode, int running) {
                             << ",\"draft-aggressiveness\":" << next.aggression
                             << ",\"moe-cfg\":" << (next.moe_cfg >= 0 ? std::to_string(next.moe_cfg) : "null")
                             << ",\"hc-2cta\":" << (next.hc_2cta >= 0 ? std::to_string(next.hc_2cta) : "null")
+                            << ",\"expert-predict\":" << (next.predict >= 0 ? std::to_string(next.predict) : "null")
+                            << ",\"decode-bus-percent\":" << (next.bus_percent >= 0 ? std::to_string(next.bus_percent) : "null")
+                            << ",\"spec-dynamic-width\":" << (next.width >= 0 ? std::to_string(next.width) : "null")
+                            << ",\"prompt-spread\":" << (next.spread >= 0 ? std::to_string(next.spread) : "null")
                             << ",\"mid-db\":" << (next.mid_db >= 0 ? std::to_string(next.mid_db) : "null") << "}\n";
                     applied.flush();
                     if (applied.fail())

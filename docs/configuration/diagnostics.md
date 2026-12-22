@@ -40,7 +40,7 @@ credentials and prompt data. Review any backtraces for sensitive values before s
 | `--image FILE`, `--image-at N`, `--image-pad-id ID` | CLI, serve | | A picture for the one-shot prompt: its embedding block goes before the prompt token at index N (every `--image` needs an `--image-at`; they rise and stay inside the prompt). `--image-pad-id` is the prompt token that stands for a picture's rows (`--serve`; default the pack's). |
 | `--vision-external` | serve | off | The server takes images whose embeddings come from `basalt-vision --model FILE` (the server's `vision` with a GPU number starts it). |
 | `--list-flags` | engine | | Print the flags this build accepts and exit, touching no GPU; the server asks for them to check a config. |
-| `--kv-block-share` | | off | Qwen4-35B-A3B. Reuses precomputed KV for prompt prefixes shared with earlier sessions at identical absolute positions. Exact reuse is bitwise; divergent writes copy-on-write. |
+| `--kv-block-share` | | off | Unavailable pending validated prefix identity and layer ownership. |
 | `--decode-cpu-share` | | 0.0 | Qwen4-35B-A3B. The decode-time share of distinct expert-cache misses the GPU reads over PCIe instead of the CPU pool computing them. 0 (default): today's cpu_us/(cpu_us+bus_us) selection. |
 | `--pcie-share` | | 0.0 | Qwen4-35B-A3B. The GPU share of expert-cache misses read over PCIe instead of computed by the CPU pool. 0.0 (default): CPU computes all misses. 1.0: GPU reads all misses over PCIe. |
 | `--gpu-plan` | engine | | Print the `--gpu`, `--gpu-mode` and `--gpu-share` choice as JSON, with what the start would place on each card and in RAM ([the memory section](gpus.md#what-fits-the-plans-memory-section)), and exit. |
@@ -188,18 +188,17 @@ To inspect the engine command before a run, use `bin/basalt-bench --config basal
 - `concur9_logit_hash=1`: print a hash of each accepted row's head logits on stderr.
 - `spec_log=1`: with `--draft-log`, also write each row's target distribution.
 - `host_ev=1`: print GPU time per window's verify, commit and draft, and the idle gap.
-- `dec_bs=1`: decode MoE experts through the direct block-scaled MMA path (W8A8 `e4m3×e4m3`, W4A8 `e4m3×e2m1`, ue8m0
-  scales) instead of decoding weights to f16/bf16 per element. Numerics change (8-bit activations); default off.
-- `attn_f16qk=1`: decode attention's S = Q K^T accumulates on the full-rate f16 MMA instead of fp32. Numerics change;
-  default off.
+- `attn_f16qk=1` computes FP16 partial dot products and sums the tiles in FP32. This changes precision.
+- `spec_dynamic_width=1` adapts batched drafts within the slot window. The live override is `spec-dynamic-width`.
+- `prompt_spread=1` adds recent text checkpoints. The live override is `prompt-spread`.
+- The live `decode-bus-percent` overrides `--decode-cpu-share`. Zero restores measured selection and 1–100 requests a percentage over PCIe.
+- Qwen4 batch decode accepts live `"expert-predict": 1` or startup `--exp expert_predict=1`. Live 0 disables it. If absent, the startup setting applies (default off). The single-GPU device-planned path uses idle CPU workers to score the next router on at most eight published activation rows. It warms one eligible CPU expert (up to 4 MiB) or advises file read-ahead. Real routing and placement always decide execution. The existing single-window warm-up is independent. Unsupported paths skip the hint.
+- The engine log reports cumulative batch attempts, predicted candidates, matches among the next layer's actual CPU routes, fully read blobs and file hints. A match does not imply a completed read or a speedup.
+- The engine rejects nonzero `dec_bs`, `expert_evict`, `park_kv_int8`, `kv_offload`, `spec_coupled`
+  and the flag `--kv-block-share` while their memory ownership or sampling requirements remain unresolved.
 - `coprune=1`: window-coherent expert pruning for `--route-tail-skip`: only tail entries whose expert appears once in
   the window, carries weight under 0.16, and is outside the window's top-4 core experts are dropped, and the token's
   remaining weights are renormalized to their exact prior sum. Lossy; default off.
-- `expert_evict=1`: hotness-aware expert-cache admission: a full layer's range gives its coldest slot (least recently
-  seen) to a routed expert instead of refusing the admission. Default off.
-- `park_kv_int8=1`: conversation parks compress their K/V to INT8 per 64-value group (codes plus group scales) in
-  place of the live format's bytes; a restore decompresses and re-encodes. About 1.78x more conversations per RAM
-  byte at equal budget. Default off.
 - `tokenizer_parallel=1`: requests over 128 KiB merge their pretokenized pieces on up to eight threads, each with its
   own memo copy. Exact (pieces merge independently); default off.
 
