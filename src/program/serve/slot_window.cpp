@@ -123,7 +123,14 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.tree_acc = -1;
     if (T > 1 && !w.from_sfx && !w.from_grammar) w.d.tree_accepted = &w.tree_acc;
     w.d.sampling = &sp;
-    w.d.drawn_drafts = !w.from_sfx && !grammar_added && T > 1;
+    // --exp spec_coupled: the coupled accept's rejection is the EXACT residual resample - the sampler's drawn-drafts
+    // path (sampler.hpp draw_drafts, drawn_pick): keep a draft with min(1, p/q), else redraw from max(p - q, 0)
+    // renormalised, so the output distribution is p exactly.  It needs the drafter's proposal q on the window's rows
+    // (sp.n_drawn/q_ids/q_p), which drawn_drafts is what turns on; at temperature > 0 the flag keeps it on so the
+    // coupled resample routes through the sampler.  MTP exposes only a scalar chance per draft, so its coupled
+    // resample does not route through here.
+    const bool coupled_win = basalt::core::exp_flag("spec_coupled", 0) != 0 && sp.temperature > 0.0f && !sp.greedy;
+    w.d.drawn_drafts = (!w.from_sfx && !grammar_added && T > 1) || coupled_win;
     if (sl.pen_n > 0) {
         w.history.resize((size_t) T * sl.pen_n);
         basalt::kernels::penalty_rows(sl.ids.data(), (int64_t) sl.ids.size(), w.win.data(), T, sl.pen_n, w.history.data());
@@ -189,6 +196,12 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     std::vector<int32_t>& out_ = w.out;
     int a = 0;
     if (w.tree_acc >= 0) a = w.tree_acc;
+    // --exp spec_coupled: the coupled accept's rejection is the EXACT residual resample - the sampler's drawn-drafts
+    // path (sampler.hpp draw_drafts, drawn_pick): keep a draft with min(1, p/q), else redraw from max(p - q, 0)
+    // renormalised - so the output distribution is p exactly, not p plus the bounded mode excess typical acceptance
+    // had.  The window's rows carry the drafter's proposal q as sp.n_drawn (drawn_drafts on, set in slot_window_begin),
+    // so the sampler draws the residual and this loop keeps the run of drafts it kept; the loop is the equal-prefix
+    // run either way.  MTP exposes only a scalar chance per draft, so its coupled resample does not route through here.
     else while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
     const int64_t ctx = slot_context(b);
     int emit_a = a;   // last row whose pick is emitted (-1 if grammar hits a dead end on row 0)

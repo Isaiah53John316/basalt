@@ -462,6 +462,15 @@ basalt_embed_manifest(script_guard_test)
 basalt_cpu_test(NAME script_guard_test COMMAND script_guard_test)
 set_tests_properties(script_guard_test PROPERTIES TIMEOUT 60)
 
+# the quarantined --exp spec_coupled accept rule: typical acceptance's output distribution against the residual
+# resample and pure-rejection references (paired KLD / top-1, not bitwise), and grammar / tool-token enforcement
+# over the coupled-extended prefix (CPU only)
+add_executable(spec_coupled_accept_test tests/program/spec_coupled_accept_test.cpp)
+target_link_libraries(spec_coupled_accept_test PRIVATE grammar warnings)
+basalt_embed_manifest(spec_coupled_accept_test)
+basalt_cpu_test(NAME spec_coupled_accept_test COMMAND spec_coupled_accept_test)
+set_tests_properties(spec_coupled_accept_test PROPERTIES TIMEOUT 120)
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(pinned_shared_test tests/core/pinned_shared_test.cpp)
   target_link_libraries(pinned_shared_test PRIVATE core ${_gpu_runtime_target})
@@ -495,6 +504,11 @@ basalt_cpu_test(NAME kv_pool_test COMMAND kv_pool_test)
 add_executable(kv_reservoir_test tests/core/kv_reservoir_test.cpp)
 target_include_directories(kv_reservoir_test PRIVATE include)
 basalt_cpu_test(NAME kv_reservoir_test COMMAND kv_reservoir_test)
+# the --kv-block-share contract: prefix identity per layer, copy on write, eviction, slot reuse, divergent
+# suffixes (CPU only, a counting page source; the quarantine checklist for the switch)
+add_executable(kv_block_share_test tests/core/kv_block_share_test.cpp src/core/kv_block_cache.cpp)
+target_include_directories(kv_block_share_test PRIVATE include)
+basalt_cpu_test(NAME kv_block_share_test COMMAND kv_block_share_test)
 add_executable(kv_floor_test tests/core/kv_floor_test.cpp)
 target_include_directories(kv_floor_test PRIVATE include)
 basalt_cpu_test(NAME kv_floor_test COMMAND kv_floor_test)

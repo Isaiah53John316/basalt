@@ -68,9 +68,11 @@ struct SessionState {
     /// The doorbell the host loop polls.  Null until a caller provides one - the engine runs without it, and
     /// neither `session_token` nor `session_replay` looks at it.
     const Doorbell* db = nullptr;
-    /// --exp kv_offload: the last issued layer's prefetch-done event, waited on before the next graph launch so the
-    /// prefetched blocks are resident before the attention that reads them. Null when no layer issued one.
-    void* pf_wait = nullptr;
+    /// --exp kv_offload: the prefetch-done event of EVERY layer that issued one this window, in issue order.  Every
+    /// one is waited on before the next graph launch (reuse) and before a cancellation resets the map, so no layer's
+    /// in-flight prefetch is reused or cancelled unwaited - the old single `pf_wait` slot held only the LAST layer's
+    /// event and left the earlier layers' uncovered.  Empty when no layer issued one.
+    std::vector<cudaEvent_t> pf_pending;
 
     // ================================ THE PLE, AND IT IS SEQUENCE STATE ================================
     //

@@ -16,6 +16,7 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <utility>
@@ -294,6 +295,8 @@ void down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, 
                        h, y);
 }
 
+
+
 // ---- the block-scaled decode path (--exp dec_bs=1): weights consumed raw by the sm_120a block-scaled MMA
 // (mxf8f6f4.block_scale m16n8k32, the prefill moe_mxfp8.cu instruction set), activations quantized to e4m3 with ue8m0
 // scales per 32 values.  NVFP4 weights' ue4m3 sub-block scales are joined into ue8m0 per 32 and the codes re-quantized
@@ -331,8 +334,9 @@ __global__ void __launch_bounds__(C::NT, 1) bs_gate_up_kernel(xt::Plan P, Native
             for (int rr = 0; rr < 4; ++rr)
 #pragma unroll
                 for (int m = 0; m < 4; ++m) {
-                    const int col = (threadIdx.x & 3) + 4 * (m >> 1);
-                    const int tok = nb * 8 + (threadIdx.x >> 2) + 8 * (m >> 1);
+                    // the accumulator's four registers spread over the tile: row g + 8 * (m >> 1), column 2 * c + (m & 1)
+                    const int col = 2 * (threadIdx.x & 3) + (m & 1);
+                    const int tok = nb * 8 + ((threadIdx.x & 31) >> 2) + 8 * (m >> 1);
                     if (tok >= n) continue;
                     const int f = rr * 8 + col;   // gate output column 0..31
                     // the up half is tiles 4..7: the same within-tile column and token
@@ -355,11 +359,13 @@ __global__ void bs_h_quant_kernel(const uint16_t* __restrict__ H16, int n, int K
     const int t = blockIdx.x;
     if (t >= n) return;
     const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;   // the block's 4 warps take blocks warp, warp + 4, ...
     const uint16_t* h = H16 + (size_t) t * K;
     uint8_t* hc = Hc + (size_t) t * K;
     uint8_t* hs = Hs + (size_t) t * (K / 32);
 #pragma unroll
-    for (int q = 0; q < K / 32; ++q) {
+    for (int q = warp; q < K / 32; q += 4) {
+        if (lane >= 4) continue;   // 4 lanes x 8 values = the 32-value block
         const uint4 raw = *reinterpret_cast<const uint4*>(h + q * 32 + 8 * lane);
         float v[8];
         const __half2* hh = reinterpret_cast<const __half2*>(&raw);
@@ -372,11 +378,8 @@ __global__ void bs_h_quant_kernel(const uint16_t* __restrict__ H16, int n, int K
         float amax = 0.0f;
 #pragma unroll
         for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(v[j]));
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 16));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFu, amax, 2));
         const float inv = xt::ue8m0_inv(amax);
         if (lane == 0) hs[q] = (uint8_t) xt::ue8m0_encode(amax);
 #pragma unroll
@@ -414,8 +417,9 @@ __global__ void __launch_bounds__(C::NT, 1) bs_down_kernel(xt::Plan P, NativeExp
             for (int rr = 0; rr < 4; ++rr)
 #pragma unroll
                 for (int m = 0; m < 4; ++m) {
-                    const int col = (threadIdx.x & 3) + 4 * (m >> 1);
-                    const int tok = nb * 8 + (threadIdx.x >> 2) + 8 * (m >> 1);
+                    // the accumulator's four registers spread over the tile: row g + 8 * (m >> 1), column 2 * c + (m & 1)
+                    const int col = 2 * (threadIdx.x & 3) + (m & 1);
+                    const int tok = nb * 8 + ((threadIdx.x & 31) >> 2) + 8 * (m >> 1);
                     if (tok >= n) continue;
                     out[(size_t) P.dst[e0 + tok] * L.n_embd + n0 + rr * 8 + col] = __fmul_rn(acc[nb][rr][m], sd);
                 }
@@ -440,19 +444,22 @@ __global__ void bs_quant_rows_kernel(const uint16_t* __restrict__ X, int rows, i
     uint8_t* xs = Xs + (size_t) t * (K / 32);
 #pragma unroll
     for (int q = 0; q < K / 32; ++q) {
+        if (lane >= 8) continue;   // 8 lanes x 4 values = the 32-value block
         const uint32_t w = *reinterpret_cast<const uint32_t*>(x + q * 32 + 4 * lane);
         const __half2 lo = *reinterpret_cast<const __half2*>(&w);
         const __half2 hi = *reinterpret_cast<const __half2*>(&w + 1);
         float v[4] = {__half2float(lo.x), __half2float(lo.y), __half2float(hi.x), __half2float(hi.y)};
         float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFu, amax, 2));
         const float inv = xt::ue8m0_inv(amax);
         if (lane == 0) xs[q] = (uint8_t) xt::ue8m0_encode(amax);
-        xc[q * 32 + 4 * lane + 0] = (uint8_t) xt::float_to_e4m3_sat(v[0] * inv);
-        xc[q * 32 + 4 * lane + 1] = (uint8_t) xt::float_to_e4m3_sat(v[1] * inv);
-        xc[q * 32 + 4 * lane + 2] = (uint8_t) xt::float_to_e4m3_sat(v[2] * inv);
-        xc[q * 32 + 4 * lane + 3] = (uint8_t) xt::float_to_e4m3_sat(v[3] * inv);
+        const uint32_t c0 = xt::float_to_e4m3_sat(v[0] * inv), c1 = xt::float_to_e4m3_sat(v[1] * inv);
+        const uint32_t c2 = xt::float_to_e4m3_sat(v[2] * inv), c3 = xt::float_to_e4m3_sat(v[3] * inv);
+        xc[q * 32 + 4 * lane + 0] = (uint8_t) c0;
+        xc[q * 32 + 4 * lane + 1] = (uint8_t) c1;
+        xc[q * 32 + 4 * lane + 2] = (uint8_t) c2;
+        xc[q * 32 + 4 * lane + 3] = (uint8_t) c3;
     }
 }
 
@@ -470,25 +477,23 @@ void check_shape(const Experts& e, const TilePlan& p, const char* what) {
 namespace {
 
 // the block-scaled decode path's scratch: quantized activation rows (e4m3 codes + ue8m0 scales per 32) and the
-// gate/up output's f16 rows and their quantized planes, sized for the call's pairs (reallocated when a wider window
-// arrives)
+// gate/up output's quantized planes, sized for the call's pairs (reallocated when a wider window arrives).  The
+// gate/up f16 rows themselves live in the caller's h, which down_tile quantizes from.
 struct BsScratch {
     uint8_t* xc = nullptr;
     uint8_t* xs = nullptr;
     uint8_t* hc = nullptr;
     uint8_t* hs = nullptr;
-    uint16_t* h16 = nullptr;
     int cap = 0;
     void ensure(int rows, int gu_w, int act_w) {
         if (cap >= rows) return;
         if (xc) {
-            cudaFree(xc); cudaFree(xs); cudaFree(hc); cudaFree(hs); cudaFree(h16);
+            cudaFree(xc); cudaFree(xs); cudaFree(hc); cudaFree(hs);
         }
         cap = rows;
         // a null plane below would be a kernel fault with no story; say it where the scratch is made
         const bool ok = cudaMalloc(&xc, (size_t) rows * act_w) == cudaSuccess &&
                         cudaMalloc(&xs, (size_t) rows * (act_w / 32)) == cudaSuccess &&
-                        cudaMalloc(&h16, (size_t) rows * gu_w * 2) == cudaSuccess &&
                         cudaMalloc(&hc, (size_t) rows * gu_w) == cudaSuccess &&
                         cudaMalloc(&hs, (size_t) rows * (gu_w / 32)) == cudaSuccess;
         if (!ok) {
@@ -512,6 +517,8 @@ void bs_gate_up_one(const Experts& e, const TilePlan& p, const uint16_t* xh, uin
     constexpr int K = kHidden;
     constexpr int ROWS = 64;
     using C = BsGuCfg;
+    cudaMemsetAsync(xc, 0, (size_t) p.pairs * K, s);   // TEMP: unwritten codes/scales read as 0, not garbage
+    cudaMemsetAsync(xs, 0, (size_t) p.pairs * (K / 32), s);
     bs_quant_rows_kernel<<<(unsigned) p.pairs, 32, 0, s>>>(xh, p.pairs, K, xc, xs);
     const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * e.ff / ROWS);
     const xt::Plan pl = plan_of(p);
@@ -555,7 +562,11 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
     if ((int) basalt::core::exp_flag("dec_bs", 0) != 0) {
         static BsScratch bs;
         bs.ensure(p.pairs, e.ff, kHidden);
-        bs_gate_up_one(e, p, xh, bs.h16, bs.xc, bs.xs, bs.hc, bs.hs, s);
+        // pack the float rows into xh's f16 layout first (the bs quantizer reads xh, as the flag-off shapes do),
+        // then the f16 gate/up rows go to the caller's h, the buffer down_tile quantizes (record_moe passes one
+        // buffer to both)
+        launch_rows_f16(x, rows, xh, s);
+        bs_gate_up_one(e, p, xh, h, bs.xc, bs.xs, bs.hc, bs.hs, s);
         check("moe gate_up_tile (bs)");
         return;
     }
@@ -601,7 +612,10 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
         static BsScratch bs;
         bs.ensure(p.pairs, e.ff, kHidden);
         // quantize the gate/up BS output's f16 rows, then run the block-scaled down on the e4m3 planes
+        cudaMemsetAsync(bs.hc, 0, (size_t) p.pairs * e.ff, s);   // TEMP: unwritten codes/scales read as 0
+        cudaMemsetAsync(bs.hs, 0, (size_t) p.pairs * (e.ff / 32), s);
         bs_h_quant_kernel<<<(unsigned) p.pairs, 128, 0, s>>>(h, p.pairs, e.ff, bs.hc, bs.hs);
+
         bs_down_one(e, p, bs.hc, bs.hs, y, s);
         check("moe down_tile (bs)");
         return;

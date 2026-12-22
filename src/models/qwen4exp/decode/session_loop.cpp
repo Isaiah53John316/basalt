@@ -1,6 +1,8 @@
 // src/models/qwen4exp/decode/session_loop.cpp - the session's token loop and the single-token graph.
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "session_internal.hpp"
+#include "layer_internal.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
@@ -116,6 +118,20 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
     doorbell_reset(*s.db);
     uint32_t expected = 0;
 
+    // --exp kv_offload: the importance prefetch.  A streamed layer's resolve also runs on its own stream after the
+    // window's graph, pulling the blocks this window's indexer picked from the host copy while the rest of the
+    // window computes; the next graph waits for EVERY issued layer's event, so the attention reads resident blocks
+    // and no in-flight prefetch is reused or cancelled unwaited.  The graphs are unchanged.
+    const bool pf_on = basalt::core::exp_flag("kv_offload", 0) != 0;
+    const int64_t pf_cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, qsa_shapes(g));
+    int64_t pf_qi = 0;
+    // Wait on every pending layer's event on the compute stream, then forget them: this drain is what makes the
+    // next graph launch (reuse) and a cancellation safe.
+    auto drain_pf = [&] {
+        for (cudaEvent_t e : s.pf_pending) cudaStreamWaitEvent(cs, e, 0);
+        s.pf_pending.clear();
+    };
+
     // **`pre[0]` IS LAUNCHED BEFORE THE LOOP SO EVERY ITERATION HAS THE SAME SHAPE**: poll the ring that
     // `pre[l]` published, run the pool on it, combine, then start layer `l+1`'s `pre`.
     //
@@ -130,6 +146,7 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
             return false;
         }
     }
+    if (pf_on) drain_pf();   // every layer's prefetch from the last window must land before this one reads
     {
         const auto t0 = std::chrono::steady_clock::now();
         const cudaError_t le = cudaGraphLaunch(gr.execs[0], cs);
@@ -181,6 +198,22 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
             // - it means the ring never happened; a captured event record is silently dropped, which looks the same.
             err = "session_loop: layer " + std::to_string(l) + " ended without ringing";
             return false;
+        }
+
+        // ---- the prefetch of THIS layer, on its own stream, ordered behind the graph that picked the blocks.
+        // Every issued layer's event goes into `pf_pending`: the drains below wait on ALL of them, so no layer's
+        // in-flight prefetch is reused or cancelled unwaited (the old single slot waited on the last layer only).
+        if (pf_on && is_qsa_layer(g, l)) {
+            QsaState& st = s.qsa_states[(size_t) pf_qi];
+            if (st.pf_stream != nullptr) {
+                cudaEventRecord((cudaEvent_t) st.pf_e1, cs);
+                cudaStreamWaitEvent((cudaStream_t) st.pf_stream, (cudaEvent_t) st.pf_e1, 0);
+                qsa_kv_resolve(st, g, s.qsa_bufs.ids, st.step, 1, pf_cap, st.pf_stream);
+                cudaEventRecord((cudaEvent_t) st.pf_e2, (cudaStream_t) st.pf_stream);
+                ++st.pf_window;
+                s.pf_pending.push_back((cudaEvent_t) st.pf_e2);
+            }
+            ++pf_qi;
         }
 
         // ---- **THE GPU'S HALF GOES FIRST, SO IT RUNS WHILE THE CPU DOES ITS HALF.**  `Launch` only enqueues:
@@ -235,6 +268,9 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
         // ---- and layer l+1's routing starts.  `pre[l+1]` touches none of the buffers `post[l]` reads, because
         // the two are ordered on one stream and `pre[l+1]`'s first use of `bb.mixed`/`bb.inject` is its own
         // `gr_read`, which comes after `post[l]` has consumed them.
+        // Every layer's prefetch issued so far this window lands before layer l+1's graph: the drain covers all of
+        // them, not just the last one's event.
+        if (pf_on) drain_pf();
         if (l + 1 < g.n_layers) {
             const cudaError_t ne = cudaGraphLaunch(gr.execs[l + 1], cs);
             if (ne != cudaSuccess) {

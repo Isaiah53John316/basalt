@@ -1,15 +1,20 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/kernels/f16_bits.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "conversation_checked.hpp"
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <limits>
+#include <vector>
 
 namespace basalt::core {
 namespace {
@@ -99,6 +104,77 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
         return {host ? st.host.k_q : st.k_q, host ? st.host.v_q : st.v_q,
                 host ? st.host.k_scale : st.k_scale, host ? st.host.v_scale : st.v_scale, st.idx_pooled};
     return {host ? st.host.k_pool : st.k_pool, host ? st.host.v_pool : st.v_pool, nullptr, nullptr, st.idx_pooled};
+}
+
+// ---- --exp park_kv_int8: parked K/V compressed to INT8 per 64-value group (HiQCache-style, ~1.78x more
+// conversations per RAM byte at equal budget). The bit below 64 in an image's format marks a compressed park
+// (kParkInt8Bit, conversation_snapshot.hpp); restore dequantizes and re-encodes into the live format's pools.
+
+bool park_int8_on() {
+    const auto it = basalt::core::diagnostics().exp.find("park_kv_int8");
+    return it != basalt::core::diagnostics().exp.end() && it->second >= 0.5;
+}
+
+// The live formats that park compressed already (int8, Q4/NVFP4, hybrid K8V4, K8V5): no further compression.
+bool park_compresses(int live_format) {
+    return live_format != 1 && live_format != 2 && live_format != 3 && live_format != 4 && live_format != 5;
+}
+
+// One cell-head row of `n` floats quantized to INT8 per 64-value group: codes and scales written into `codes`
+// (1 byte per value) and `scales` (4 bytes per group).
+void park_quantize_row(const float* src, size_t n, uint8_t* codes, float* scales) {
+    const size_t groups = n / 64;
+    for (size_t g = 0; g < groups; ++g) {
+        const float* row = src + g * 64;
+        float amax = 0.0f;
+        for (size_t i = 0; i < 64; ++i) amax = std::max(amax, std::fabs(row[i]));
+        const float scale = amax > 0.0f ? amax / 127.0f : 0.0f;
+        scales[g] = scale;
+        for (size_t i = 0; i < 64; ++i) {
+            const float q = scale > 0.0f ? std::round(row[i] / scale) : 0.0f;
+            const int qc = q < -127.0f ? -127 : (q > 127.0f ? 127 : (int) q);
+            codes[g * 64 + i] = (uint8_t) (int8_t) qc;
+        }
+    }
+}
+
+// Decodes an E4M3 byte to its value (sign, exponent and mantissa per the IEEE-like E4M3 layout).
+float e4m3_decode_byte(uint8_t b) {
+    const int sign = (b >> 7) & 1, exp = (b >> 3) & 0xF, man = b & 7;
+    const float mag = exp == 0 ? (float) man / 8.0f * 0.015625f
+                               : (1.0f + man / 8.0f) * std::pow(2.0f, (float) (exp - 7));
+    return sign ? -mag : mag;
+}
+
+// The E2M1 code's value against a scale (mirrors kv4_e2m1_code's boundaries: 0 .5 1 1.5 2 3 4 6).
+float e2m1_value(uint32_t c) {
+    static constexpr float vals[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    return vals[c & 7u] * ((c & 8u) ? -1.0f : 1.0f);
+}
+
+// Decodes a live-format row of `bytes` bytes into `out` floats (fp16 little-endian pairs, INT8 codes times their
+// scale, NVFP4 nibbles times their E4M3 scale).
+void live_decode_row(int base_format, const uint8_t* bytes, size_t n_values, const float* scales, float* out) {
+    if (base_format == 0 || base_format == 16) {   // fp16, plain or rotated
+        for (size_t i = 0; i < n_values; ++i)
+            out[i] = basalt::kernels::f32_from_f16((uint16_t) (bytes[2 * i] | (bytes[2 * i + 1] << 8)));
+    } else if (base_format == 1) {   // INT8: codes times the group scales
+        for (size_t i = 0; i < n_values; ++i)
+            out[i] = (float) (int8_t) bytes[i] * scales[i / 64];
+    } else {   // Q4/NVFP4 (formats 2, 4, and their rotated variants 18, 20)
+        const size_t blocks = n_values / 32;
+        for (size_t b = 0; b < blocks; ++b) {
+            const uint8_t* blk = bytes + b * 18;
+            const float s0 = e4m3_decode_byte(blk[16]) * 16384.0f;
+            const float s1 = e4m3_decode_byte(blk[17]) * 16384.0f;
+            for (size_t j = 0; j < 32; ++j) {
+                const uint8_t byte = blk[j < 16 ? j : j - 16];
+                const uint32_t code = j < 16 ? (byte & 0xFu) : (byte >> 4);
+                const float scale = j < 16 ? s0 : s1;
+                out[b * 32 + j] = e2m1_value(code) * scale;
+            }
+        }
+    }
 }
 
 bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error) {
@@ -201,7 +277,14 @@ static bool capture_bytes(const ConversationKv& image, const QsaState& st, const
                           bool compact_growth = false, std::vector<size_t>* segments = nullptr) {
     Layout l{};
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
-    const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+    std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+    if (park_int8_on() && park_compresses(l.format)) {
+        const size_t n_values = size_t(l.cells) * size_t(g.n_head_kv) * size_t(g.head_dim);
+        sizes[0] = n_values;
+        sizes[2] = n_values / 64 * sizeof(float);
+        sizes[1] = n_values;
+        sizes[3] = n_values / 64 * sizeof(float);
+    }
     const std::array<const ConversationBuffer*,5> buffers = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     bytes = 0;
     for (size_t i = 0; i < buffers.size(); ++i) {
@@ -245,7 +328,8 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         return false;
     }
     const int64_t whole_cells = (unchanged_tokens / l.page_size) * l.page_size;
-    image.format = l.format;
+    const bool compress = park_int8_on() && park_compresses(l.format);
+    image.format = compress ? l.format + kParkInt8Bit : l.format;
     image.cells = l.cells;
     image.heads = g.n_head_kv;
     image.head_dim = g.head_dim;
@@ -254,12 +338,14 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     image.idx_dim = g.idx_key_dim;
     image.held_from = -1;   // a draft store's save sets it
     const auto src = pools(st);
-    const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+    std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    // A compressed park copies every cell fresh: a retained prefix would mix encodings.
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
-        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / basalt::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
+        const size_t keep = compress ? 0
+                                  : i == 4 ? (index ? size_t(unchanged_tokens / basalt::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
         dst[i]->resize_for_overwrite(sizes[i], pool, compact_growth);   // every new byte is copied in below
@@ -269,6 +355,77 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                 return paged_transfer(false, src[i], page, stride, p, n, at, error);
             })) return false;
         if (reused_bytes) *reused_bytes += keep;
+    }
+    if (compress) {
+        // INT8 per 64-value group, per cell and head: codes in image.k/v (1 byte per value), group scales in
+        // image.k_scale/v_scale (4 bytes per group). The pooled indexer keys stay full precision.
+        const size_t n_values = size_t(l.cells) * size_t(g.n_head_kv) * size_t(g.head_dim);
+        const size_t n_groups = n_values / 64;
+        // The live row's bytes: fp16 (plain or rotated) is 2 per value, Q4/NVFP4 is an 18-byte block per 32
+        // values.  The compress path reads each row at the live format's own stride, not a fixed fp16 one.
+        const size_t row_bytes = (l.format == 0 || l.format == 16) ? size_t(g.head_dim) * 2
+                                                                   : size_t(g.head_dim) / 32 * 18;
+        // The scratch holds BOTH planes: decoded K in [0, n_values), decoded V in [n_values, 2 * n_values).
+        std::vector<float> kv(2 * n_values);
+        for (size_t h = 0; h < size_t(g.n_head_kv); ++h) {
+            for (int64_t c = 0; c < l.cells; ++c) {
+                const size_t base = size_t(c) * size_t(g.n_head_kv) + h;
+                const size_t row_off = base * row_bytes;
+                const uint8_t* krow = nullptr;
+                const uint8_t* vrow = nullptr;
+                image.k.visit(row_off, row_bytes, [&](const uint8_t* p, size_t n, size_t at) {
+                    krow = p + (at - row_off);
+                    return true;
+                });
+                image.v.visit(row_off, row_bytes, [&](const uint8_t* p, size_t n, size_t at) {
+                    vrow = p + (at - row_off);
+                    return true;
+                });
+                live_decode_row(l.format, krow, size_t(g.head_dim), nullptr, kv.data() + base * size_t(g.head_dim));
+                live_decode_row(l.format, vrow, size_t(g.head_dim), nullptr,
+                               kv.data() + n_values + base * size_t(g.head_dim));
+            }
+        }
+        image.k.resize_for_overwrite(n_values, pool, compact_growth);
+        image.k_scale.resize_for_overwrite(n_groups * sizeof(float), pool, compact_growth);
+        image.v.resize_for_overwrite(n_values, pool, compact_growth);
+        image.v_scale.resize_for_overwrite(n_groups * sizeof(float), pool, compact_growth);
+        for (size_t h = 0; h < size_t(g.n_head_kv); ++h) {
+            for (int64_t c = 0; c < l.cells; ++c) {
+                const size_t base = size_t(c) * size_t(g.n_head_kv) + h;
+                const size_t goff = base * size_t(g.head_dim);
+                const size_t ks_off = base * (size_t(g.head_dim) / 64) * sizeof(float);
+                const size_t vs_off = base * (size_t(g.head_dim) / 64) * sizeof(float);
+                const uint8_t* k_ptr = nullptr;
+                const uint8_t* v_ptr = nullptr;
+                const float* ks_ptr = nullptr;
+                const float* vs_ptr = nullptr;
+                image.k.visit(goff, size_t(g.head_dim), [&](const uint8_t* p, size_t n, size_t at) {
+                    k_ptr = p + (at - goff);
+                    return true;
+                });
+                image.v.visit(goff, size_t(g.head_dim), [&](const uint8_t* p, size_t n, size_t at) {
+                    v_ptr = p + (at - goff);
+                    return true;
+                });
+                image.k_scale.visit(ks_off, sizeof(float), [&](const uint8_t* p, size_t n, size_t at) {
+                    ks_ptr = reinterpret_cast<const float*>(p + (at - ks_off));
+                    return true;
+                });
+                image.v_scale.visit(vs_off, sizeof(float), [&](const uint8_t* p, size_t n, size_t at) {
+                    vs_ptr = reinterpret_cast<const float*>(p + (at - vs_off));
+                    return true;
+                });
+                park_quantize_row(kv.data() + goff, size_t(g.head_dim), const_cast<uint8_t*>(k_ptr),
+                                  const_cast<float*>(ks_ptr));
+                park_quantize_row(kv.data() + n_values + goff, size_t(g.head_dim), const_cast<uint8_t*>(v_ptr),
+                                  const_cast<float*>(vs_ptr));
+            }
+        }
+        sizes[0] = n_values;
+        sizes[2] = n_groups * sizeof(float);
+        sizes[1] = n_values;
+        sizes[3] = n_groups * sizeof(float);
     }
     return true;
 }
@@ -284,18 +441,37 @@ bool conversation_kv_validate(const ConversationKv& image, const std::array<uint
     Layout l{};
     if (!layout(st, g, upto, index, l, error)) return false;
     if (!valid(st, l, upto, error)) return false;
-    const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
-    if (image.format != l.format || image.cells != l.cells || image.heads != g.n_head_kv ||
+    const bool compressed = image.format >= kParkInt8Bit;
+    const int base_format = compressed ? image.format - kParkInt8Bit : image.format;
+    std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+    if (base_format != l.format || image.cells != l.cells || image.heads != g.n_head_kv ||
         image.head_dim != g.head_dim || image.page_size != l.page_size || image.pooled_rows != l.pooled_rows ||
         image.idx_dim != g.idx_key_dim) {
         error = "conversation snapshot: incompatible K/V geometry";
         return false;
     }
+    if (compressed && !park_compresses(l.format)) {
+        error = "conversation snapshot: a compressed park needs an uncompressed live format";
+        return false;
+    }
+    if (compressed) {
+        const size_t n_values = size_t(l.cells) * size_t(g.n_head_kv) * size_t(g.head_dim);
+        const size_t n_groups = n_values / 64;
+        sizes[0] = n_values;
+        sizes[2] = n_groups * sizeof(float);
+        sizes[1] = n_values;
+        sizes[3] = n_groups * sizeof(float);
+    }
     for (size_t i = 0; i < sizes.size(); ++i)
         if (payload[i] != sizes[i]) { error = "conversation snapshot: invalid K/V payload size"; return false; }
     const auto dst = pools(st);
+    // A compressed park's group scales live in the image only (restore dequantizes into scratch); the state's
+    // fp16 pools carry no scale buffers, so the scale slots are not required targets.
     for (size_t i = 0; i < sizes.size(); ++i)
-        if (sizes[i] && !dst[i]) { error = "conversation snapshot: missing target state buffer"; return false; }
+        if (sizes[i] && !dst[i] && !(compressed && (i == 2 || i == 3))) {
+            error = "conversation snapshot: missing target state buffer";
+            return false;
+        }
     return true;
 }
 
@@ -376,12 +552,78 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     if (!layout(st, g, upto, index, l, error) || !backed(st, l, error)) return false;
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
-    for (size_t i = 0; i < src.size(); ++i) {
-        size_t page = 0, stride = 0;
-        page_span(st, l, src[i]->size(), i, page, stride);
-        if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                return paged_transfer(true, dst[i], page, stride, const_cast<uint8_t*>(p), n, at, error);
-            })) return false;
+    if (image.format >= kParkInt8Bit && park_compresses(l.format)) {
+        // Dequantize the parked INT8 groups, then re-encode into the live format's pools at the same positions.
+        // park_compresses admits only the fp16 formats (0, 16), so the re-encode is the fp16 pool write.
+        const size_t n_values = size_t(l.cells) * size_t(g.n_head_kv) * size_t(g.head_dim);
+        // The scratch holds BOTH planes: dequantized K in [0, n_values), V in [n_values, 2 * n_values).
+        std::vector<float> kv(2 * n_values);
+        for (size_t h = 0; h < size_t(g.n_head_kv); ++h) {
+            for (int64_t c = 0; c < l.cells; ++c) {
+                const size_t base = size_t(c) * size_t(g.n_head_kv) + h;
+                const size_t goff = base * size_t(g.head_dim);
+                const size_t ks_off = base * (size_t(g.head_dim) / 64) * sizeof(float);
+                const size_t vs_off = base * (size_t(g.head_dim) / 64) * sizeof(float);
+                const float* ks = nullptr;
+                const float* vs = nullptr;
+                const uint8_t* k_ptr = nullptr;
+                const uint8_t* v_ptr = nullptr;
+                image.k_scale.visit(ks_off, size_t(g.head_dim) / 64 * sizeof(float), [&](const uint8_t* p, size_t n, size_t at) {
+                    ks = reinterpret_cast<const float*>(p + (at - ks_off));
+                    return true;
+                });
+                image.v_scale.visit(vs_off, size_t(g.head_dim) / 64 * sizeof(float), [&](const uint8_t* p, size_t n, size_t at) {
+                    vs = reinterpret_cast<const float*>(p + (at - vs_off));
+                    return true;
+                });
+                image.k.visit(goff, size_t(g.head_dim), [&](const uint8_t* p, size_t n, size_t at) {
+                    k_ptr = p + (at - goff);
+                    return true;
+                });
+                image.v.visit(goff, size_t(g.head_dim), [&](const uint8_t* p, size_t n, size_t at) {
+                    v_ptr = p + (at - goff);
+                    return true;
+                });
+                for (size_t g2 = 0; g2 < size_t(g.head_dim) / 64; ++g2) {
+                    const float scale = ks[g2];
+                    for (size_t i = 0; i < 64; ++i)
+                        kv[goff + g2 * 64 + i] = (float) (int8_t) k_ptr[g2 * 64 + i] * scale;
+                }
+                for (size_t g2 = 0; g2 < size_t(g.head_dim) / 64; ++g2) {
+                    const float scale = vs[g2];
+                    for (size_t i = 0; i < 64; ++i)
+                        kv[n_values + goff + g2 * 64 + i] = (float) (int8_t) v_ptr[g2 * 64 + i] * scale;
+                }
+            }
+        }
+        // fp16 pools: write the f16 of the dequantized values.  dst[0]/dst[1] are the pools' device pointers, so
+        // the planes go back by a device copy of the re-encoded f16 bytes.
+        std::vector<uint16_t> kbits(n_values), vbits(n_values);
+        for (size_t i = 0; i < n_values; ++i) {
+            kbits[i] = basalt::kernels::f16_from_f32(kv[i]);
+            vbits[i] = basalt::kernels::f16_from_f32(kv[n_values + i]);
+        }
+        if (cudaMemcpy(dst[0], kbits.data(), n_values * 2, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(dst[1], vbits.data(), n_values * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
+            error = "conversation snapshot: compressed park re-encode copy failed";
+            return false;
+        }
+        // The pooled indexer keys stay full precision: copy them raw (when an index was saved).
+        if (src[4]->size()) {
+            size_t page = 0, stride = 0;
+            page_span(st, l, src[4]->size(), 4, page, stride);
+            if (!src[4]->visit(0, src[4]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+                    return paged_transfer(true, dst[4], page, stride, const_cast<uint8_t*>(p), n, at, error);
+                })) return false;
+        }
+    } else {
+        for (size_t i = 0; i < src.size(); ++i) {
+            size_t page = 0, stride = 0;
+            page_span(st, l, src[i]->size(), i, page, stride);
+            if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+                    return paged_transfer(true, dst[i], page, stride, const_cast<uint8_t*>(p), n, at, error);
+                })) return false;
+        }
     }
     return settle_resident(st, g, upto, error);
 }

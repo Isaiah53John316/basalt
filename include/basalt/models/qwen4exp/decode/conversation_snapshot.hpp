@@ -54,6 +54,9 @@ struct ConversationKvTarget {
 };
 bool conversation_kv_restore(ConversationKvRead& kv, const std::vector<ConversationKvTarget>& targets,
                              const ModelGeometry& g, int64_t upto, std::string& error);
+// The bit below 64 in a conversation image's format marks a compressed INT8 park (the park's codes and group
+// scales in place of the live format's bytes).
+inline constexpr int kParkInt8Bit = 64;
 // The K/V up to `upto` of `from` into `to` (the same layout) without a host copy: what a save of `from` and a
 // restore of it into `to` leave there.
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g, int64_t upto,

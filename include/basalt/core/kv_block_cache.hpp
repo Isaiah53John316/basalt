@@ -6,7 +6,7 @@
 // new session's pool and its page-table entry rewritten.  The KV is then identical without re-running
 // the projection, normalization, rope and quantization - exact reuse is bitwise.
 //
-// The cache is process-wide and keyed by (content hash, provenance).  A cached block keeps its source
+// The cache is process-wide and keyed by (content hash, provenance, layer).  A cached block keeps its source
 // page alive (the reservoir retains it) so its device address stays valid for as long as the cache
 // references it.  That retain is the cache's pin: a page it holds has an owner count above one, so the
 // reservoir's release (which frees a page only with its last owner's release) never evicts it, and an
@@ -25,15 +25,22 @@ namespace basalt::core {
 /// FNV-1a 64 over the block's token bytes: same tokens, same hash.
 uint64_t kv_block_hash(const int64_t* tokens, int64_t n);
 
-/// A cache key: the block's content hash and the run's provenance hash.
+/// A cache key: the block's content hash, the run's provenance hash and the layer the block belongs to.
+/// The layer is part of the key: two layers' identical prefix blocks at the same position are different
+/// blocks, and a key without the layer lets layer 1's insert replace layer 0's (kv_block_share_test's
+/// layer-identity case).  Callers set `layer` from the layer the block was computed in.
 struct KvBlockKey {
     uint64_t content = 0, provenance = 0;
-    bool operator==(const KvBlockKey& o) const { return content == o.content && provenance == o.provenance; }
+    int layer = 0;
+    bool operator==(const KvBlockKey& o) const {
+        return content == o.content && provenance == o.provenance && layer == o.layer;
+    }
 };
 
 struct KvBlockKeyHash {
     size_t operator()(const KvBlockKey& k) const {
-        return (size_t) (k.content * 0x9E3779B97F4A7C15ull ^ k.provenance);
+        return (size_t) (k.content * 0x9E3779B97F4A7C15ull ^ k.provenance ^
+                         ((uint64_t) k.layer * 0xD1B54A32D192ED03ull));
     }
 };
 

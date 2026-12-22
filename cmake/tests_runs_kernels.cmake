@@ -174,6 +174,12 @@ basalt_gpu_test(NAME moe_ffn_parity COMMAND moe_ffn_parity)
 add_executable(dec_bs_parity tests/kernels/dec_bs_parity.cpp)
 target_link_libraries(dec_bs_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME dec_bs_parity COMMAND dec_bs_parity)
+# the dec_bs scratch-reuse check: two consecutive requests at the same shape with different input, each against its
+# own flag-off reference (the quarantine's "compare different consecutive requests at the same shape" checklist)
+add_executable(dec_bs_stale_scratch tests/kernels/dec_bs_stale_scratch.cpp)
+target_link_libraries(dec_bs_stale_scratch PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME dec_bs_stale_scratch COMMAND dec_bs_stale_scratch)
+set_tests_properties(dec_bs_stale_scratch PROPERTIES TIMEOUT 300)
 add_executable(moe_mxfp8_tile_parity tests/kernels/moe_mxfp8_tile_parity.cpp)
 target_link_libraries(moe_mxfp8_tile_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME moe_mxfp8_tile_parity COMMAND moe_mxfp8_tile_parity)
@@ -801,6 +807,14 @@ add_executable(kv_stream_parity tests/models/qwen4exp/kernels/kv_stream_parity.c
 target_include_directories(kv_stream_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(kv_stream_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_stream_parity COMMAND kv_stream_parity)
+
+# the --exp kv_offload prefetch contract: in-flight resolves must not share the map's indices across streams,
+# and cancellation must be safe (GPU, synthetic, no model; the quarantine checklist for the switch)
+add_executable(kv_offload_test tests/models/qwen4exp/kernels/kv_offload_test.cpp)
+target_include_directories(kv_offload_test PRIVATE ${_gpu_include_directories})
+target_link_libraries(kv_offload_test PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME kv_offload_test COMMAND kv_offload_test)
+set_tests_properties(kv_offload_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 
 # Disk-backed INT8 KV streaming vs resident attention, full verify window and error abort (GPU, synthetic, no model).
 add_executable(kv_stream_disk_parity tests/models/qwen4exp/kernels/kv_stream_disk_parity.cpp)

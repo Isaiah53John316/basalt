@@ -673,7 +673,13 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     // A streamed state starts over with nothing resident. Its host copy is not cleared (GBs over PCIe per new
     // conversation): no reader names a cell before this sequence has written it, and a block copied in whole
     // carries the unwritten cells past the end, which nothing reads.
-    if (st.kv_mode == 1) basalt::kernels::kv_stream_reset(st.map, stream);
+    if (st.kv_mode == 1) {
+        // --exp kv_offload: an in-flight prefetch must land before the reset reuses the map's slots - the unsafe
+        // form leaves a block marked resident over stale bytes (kv_offload_test's cancel arm).  An event that was
+        // never recorded waits on nothing, so a layer that issued no prefetch is unaffected.
+        if (st.pf_stream != nullptr) cudaStreamWaitEvent(cs, (cudaEvent_t) st.pf_e2, 0);
+        basalt::kernels::kv_stream_reset(st.map, stream);
+    }
     if (st.kv_disk != nullptr) st.kv_disk->rewind_blocks(st.kv_disk_layer, 0);
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
