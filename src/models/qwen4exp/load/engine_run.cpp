@@ -30,12 +30,10 @@ namespace basalt::models::qwen4exp {
 
 int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     using namespace basalt::models::qwen4exp::generate;
-    // Never accept a switch which could corrupt a conversation or another slot.
-    for (const char* key : {"dec_bs"}) {
-        if (basalt::core::exp_flag(key, 0) != 0) {
-            basalt::log::error("basalt", "--exp %s is disabled pending memory and output validation. Remove it or set it to 0.", key);
-            return 2;
-        }
+    const auto dec_bs = basalt::core::exp_flag("dec_bs", 0);
+    if (dec_bs != 0 && dec_bs != 1) {
+        basalt::log::error("basalt", "--exp dec_bs expects 0 or 1");
+        return 2;
     }
     Context context;
     std::string& ppl_base = o.ppl_base;

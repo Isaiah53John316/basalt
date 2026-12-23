@@ -232,15 +232,15 @@ Add-Setting 4 'spec_coupled' 'Coupled sampling' 'Restart required. The coupled a
 Add-Setting 4 'expert_evict' 'Hot expert eviction' 'Restart required. Evict cold experts by hotness when expert slots are tight.' 'choice' 'Off|On' 1
 Add-Setting 4 'park_kv_int8' 'INT8 KV parking' 'Restart required. Park KV as INT8 to save VRAM.' 'choice' 'Off|On' 1
 Add-Setting 4 'kv_offload' 'KV offload' 'Restart required. Stream KV over PCIe to free VRAM.' 'choice' 'Off|On' 1
-Add-Setting 4 'dec_bs' 'Block-scaled decode' 'Restart required. Consume decode weights raw via the block-scaled MMA.' 'choice' 'Off|On' 0
+Add-Setting 4 'dec_bs' 'Block-scaled decode' 'Restart required. Experimental E4M3 block-scaled GPU expert tiles. Output can change.' 'choice' 'Off|On' 0
 Add-Setting 4 'engine.kv-block-share' 'KV block share' 'Restart required. Reuse exact-position prefix KV blocks across sessions.' 'choice' 'Off|On' 1
 Add-Setting 4 'graph_prio_raise' 'Raise GDN/QSA graph priority' 'Restart required. Post-capture, run GDN/QSA nodes at greatest priority. Off until an ABBA confirms the win.' 'choice' 'Off|On' 0
 $notice=[Windows.Controls.TextBlock]::new()
 $notice.Text=@"
 Now available (validated by targeted checks)
 INT8 parking, KV offload, hot eviction, coupled sampling and shared KV pages passed their
-replacement checks and are on by default. Block-scaled decode (dec_bs) stays off until its
-finiteness bug is fixed. Restart required for all of these.
+replacement checks and are on by default. Block-scaled decode is optional and approximate.
+Check the engine log for dec_bs dispatch. Restart required for all of these.
 "@
 $notice.TextWrapping='Wrap'
 $notice.Foreground='#F7C47C'

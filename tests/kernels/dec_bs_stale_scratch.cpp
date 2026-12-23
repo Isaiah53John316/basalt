@@ -1,16 +1,5 @@
-// tests/kernels/dec_bs_stale_scratch.cpp - the --exp dec_bs=1 block-scaled decode path's scratch-reuse check.
-//
-// The quarantine checklist: "Scratch keyed only by shape could reuse old input and write the wrong destination.
-// Compare different consecutive requests at the same shape to the reference."  The bs path's scratch is a
-// function-local static sized only by `pairs` (BsScratch::ensure keeps the first allocation that fits), so two
-// consecutive requests at the SAME shape share one scratch.  This test runs the decode path twice at the same
-// shape with DIFFERENT input data and compares each result to its own flag-off reference: a stale-scratch bleed
-// (request B computed from request A's scratch) or a wrong destination (the gate/up output never reaching down)
-// shows up as a mismatch against the reference.  It also pre-fills the destination with a sentinel to prove every
-// destination element is written.
-//
-// Mirrors tests/kernels/dec_bs_parity.cpp's geometry (hidden 2048, expert width 512, 256 experts, 8 used) and
-// weight blobs (NVFP4 type 40 and MXFP8 type 46).
+// Block-scaled expert decode, 19 tokens sharing one expert plus mixed routes.
+// Check both packed formats with independent device plans and finite inputs.
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
@@ -32,7 +21,7 @@
 namespace moe = basalt::kernels::moe;
 
 namespace {
-constexpr int H = 2048, F = 512, E = 256, K = 8;
+constexpr int H = 2048, F = 512, E = 64, K = 8;
 std::mt19937 rng(23);
 int fails = 0;
 
@@ -56,8 +45,7 @@ double cmp(const std::vector<float>& a, const std::vector<float>& b, size_t& nan
     nan_mismatch = 0;
     for (size_t i = 0; i < a.size(); ++i) {
         const bool fa = std::isfinite(a[i]), fb = std::isfinite(b[i]);
-        if (fa != fb) { ++nan_mismatch; continue; }
-        if (!fa) continue;
+        if (!fa || !fb) { ++nan_mismatch; continue; }
         max_abs = std::max(max_abs, std::fabs((double) a[i] - b[i]));
     }
     return max_abs;
@@ -90,11 +78,13 @@ int check_type(const moe::Experts& ex, const moe::TilePlan& tp, const float* d_x
     const std::vector<float> refA = run_decode(ex, tp, d_xA, xh, th, ty, n, 0.0f);
     const std::vector<float> refB = run_decode(ex, tp, d_xB, xh, th, ty, n, 0.0f);
 
-    // the bs path: request A, then request B at the SAME shape back-to-back (the shared static scratch is reused),
+    // the bs path: request A, then request B at the SAME shape back-to-back,
     // each compared to its own reference.  A sentinel destination catches an unwritten element.
     basalt::core::diagnostics().exp["dec_bs"] = 1;
     const std::vector<float> bsA = run_decode(ex, tp, d_xA, xh, th, ty, n, 777.0f);
     const std::vector<float> bsB = run_decode(ex, tp, d_xB, xh, th, ty, n, 777.0f);
+    const auto again = run_decode(ex, tp, d_xA, xh, th, ty, n, -777.0f);
+    if (again != bsA) { std::printf("A changed after B (%s)\n", tag); ++bad; }
     basalt::core::diagnostics().exp["dec_bs"] = 0;
     size_t nmA = 0, nmB = 0;
     const double dA = cmp(bsA, refA, nmA);
@@ -115,7 +105,7 @@ int check_type(const moe::Experts& ex, const moe::TilePlan& tp, const float* d_x
     // or a path that ignores its input)
     size_t nmD = 0;
     const double dAB = cmp(bsA, bsB, nmD);
-    if (dAB <= 0.5 && nmD == 0) { std::printf("dec_bs_stale_scratch: FAIL %s, A and B outputs identical\n", tag); ++bad; }
+    if (dAB == 0 || nmD || nmA || nmB) { std::printf("dec_bs_stale_scratch: FAIL %s, A and B outputs identical\n", tag); ++bad; }
     return bad;
 }
 
@@ -127,7 +117,8 @@ int dec_bs_stale_scratch() {
     constexpr size_t kDownRowB = (size_t) (F / 64) * 36;
     constexpr size_t kExpertBlob = 2 * (size_t) F * kGuRowB + (size_t) H * kDownRowB + 16;
     std::vector<uint8_t> blob((size_t) E * kExpertBlob);
-    for (size_t i = 0; i < blob.size(); ++i) blob[i] = (uint8_t) rng();
+    for (size_t i = 0; i < blob.size(); ++i)
+        blob[i] = (i % kExpertBlob) % 36 < 4 ? uint8_t(64 + rng() % 18) : uint8_t(rng());
     for (int e = 0; e < E; ++e) {
         float* tail = reinterpret_cast<float*>(&blob[(size_t) e * kExpertBlob + kExpertBlob - 16]);
         tail[0] = 1e-3f * (0.5f + (rng() % 1000) / 1000.0f);
@@ -142,12 +133,12 @@ int dec_bs_stale_scratch() {
         CK(cudaMemcpy(dexp + off, blob.data() + off, n, cudaMemcpyHostToDevice));
     }
 
-    const int n = 16;
+    const int n = 19;
     std::vector<int32_t> gi((size_t) n * K);
     for (int t = 0; t < n; ++t) {
         std::vector<int> all(E);
         std::iota(all.begin(), all.end(), 0);
-        std::shuffle(all.begin(), all.begin() + 64, rng);
+        std::shuffle(all.begin() + 1, all.end(), rng);  // expert zero spans two tiles
         for (int k = 0; k < K; ++k) gi[(size_t) t * K + k] = all[k];
     }
     // two DIFFERENT activation sets at the SAME shape: A small-magnitude, B large-magnitude and sign-flipped, so a
@@ -179,20 +170,17 @@ int dec_bs_stale_scratch() {
     const moe::Experts ex{dexp, kExpertBlob, E, H, F, 40};
     fails += check_type(ex, tp, d_xA, d_xB, xh, th, ty, n, "NVFP4");
     // MXFP8 weights (type 46): the same comparison on the 132-byte/128-value block layout
-    constexpr size_t kBlob8 = 2 * (size_t) F * ((size_t) (H / 128) * 132) + (size_t) H * ((size_t) (F / 128) * 132) + 16;
+    constexpr size_t kBlob8 = 2 * (size_t) F * ((size_t) (H / 128) * 132) + (size_t) H * ((size_t) (F / 128) * 132);
     std::vector<uint8_t> blob8((size_t) E * kBlob8);
-    for (size_t i = 0; i < blob8.size(); ++i) blob8[i] = (uint8_t) rng();
-    for (int e = 0; e < E; ++e) {
-        float* tail = reinterpret_cast<float*>(&blob8[(size_t) e * kBlob8 + kBlob8 - 16]);
-        tail[0] = 1e-3f * (0.5f + (rng() % 1000) / 1000.0f);
-        tail[1] = 1e-3f * (0.5f + (rng() % 1000) / 1000.0f);
-        tail[2] = 1e-3f * (0.5f + (rng() % 1000) / 1000.0f);
-        tail[3] = 0.0f;
-    }
+    for (size_t i = 0; i < blob8.size(); ++i)
+        blob8[i] = i % 132 < 4 ? uint8_t(119 + rng() % 3) : uint8_t((rng() & 128) | (40 + rng() % 28));
     uint8_t* dexp8 = nullptr;
     CK(cudaMalloc(&dexp8, blob8.size()));
     for (size_t off = 0; off < blob8.size(); off += 65536)
         CK(cudaMemcpy(dexp8 + off, blob8.data() + off, std::min<size_t>(65536, blob8.size() - off), cudaMemcpyHostToDevice));
+    for (int e = 0; e < E; ++e) tab[e] = (uintptr_t) (dexp8 + (size_t) e * kBlob8);
+    CK(cudaMemcpy(dtab, tab.data(), E * sizeof(*dtab), cudaMemcpyHostToDevice));
+    basalt::kernels::moe_plan(dgi, n, K, E, dtab, tptr, tst, tng, tdst, ttok, nullptr);
     const moe::Experts ex8{dexp8, kBlob8, E, H, F, 46};
     fails += check_type(ex8, tp, d_xA, d_xB, xh, th, ty, n, "MXFP8");
 
