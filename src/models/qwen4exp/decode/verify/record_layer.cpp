@@ -259,6 +259,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         return false;
     }
     if (mid_ok) {
+        PrioScope pr(v_);   // --exp graph_prio_raise: the mid chain and its output projection are the layer's GDN
         // the first read's dependent: its first pair tiles are already issued by the time the read ends (PDL)
         {
             PdlScope ps(pdl, mid_ord == 0);
@@ -277,8 +278,10 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         if (mid_ok) {
             // the middle ran in the mid chain
         } else if (!is_qsa_layer(g, l)) {
+            PrioScope pr(v_);   // --exp graph_prio_raise: the layer's GDN kernels
             if (!gdn(l, v, read_q8, gs_split)) return false;
         } else {
+            PrioScope pr(v_);   // --exp graph_prio_raise: the layer's QSA kernels
             if (!qsa(l, v, read_q8)) return false;
         }
     } catch (const std::exception& e) {

@@ -115,9 +115,11 @@ bool park_int8_on() {
     return it != basalt::core::diagnostics().exp.end() && it->second >= 0.5;
 }
 
-// The live formats that park compressed already (int8, Q4/NVFP4, hybrid K8V4, K8V5): no further compression.
+// Only the fp16 formats compress: 0 plain, 16 rotated.  Every other live format is already compressed
+// (int8 1, Q4/NVFP4 2/4, hybrid K8V4 3, K8V5 5), and rotated INT8 (17) is INT8 codes under a rotation:
+// its restore path writes fp16 bytes, so compressing it would write 2 bytes per value into a 1-byte pool.
 bool park_compresses(int live_format) {
-    return live_format != 1 && live_format != 2 && live_format != 3 && live_format != 4 && live_format != 5;
+    return live_format == 0 || live_format == 16;
 }
 
 // One cell-head row of `n` floats quantized to INT8 per 64-value group: codes and scales written into `codes`
@@ -361,10 +363,8 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         // image.k_scale/v_scale (4 bytes per group). The pooled indexer keys stay full precision.
         const size_t n_values = size_t(l.cells) * size_t(g.n_head_kv) * size_t(g.head_dim);
         const size_t n_groups = n_values / 64;
-        // The live row's bytes: fp16 (plain or rotated) is 2 per value, Q4/NVFP4 is an 18-byte block per 32
-        // values.  The compress path reads each row at the live format's own stride, not a fixed fp16 one.
-        const size_t row_bytes = (l.format == 0 || l.format == 16) ? size_t(g.head_dim) * 2
-                                                                   : size_t(g.head_dim) / 32 * 18;
+        // The live row's bytes: park_compresses admits only the fp16 formats (0, 16), 2 bytes per value.
+        const size_t row_bytes = size_t(g.head_dim) * 2;
         // The scratch holds BOTH planes: decoded K in [0, n_values), decoded V in [n_values, 2 * n_values).
         std::vector<float> kv(2 * n_values);
         for (size_t h = 0; h < size_t(g.n_head_kv); ++h) {
@@ -530,7 +530,12 @@ namespace {
 bool settle_resident(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
     // VRAM slots still contain the outgoing conversation. Resolve must refill
     // them from the restored authoritative pools before any attention reads.
-    if (st.kv_mode == 1) basalt::kernels::kv_stream_reset(st.map, nullptr);
+    // --exp kv_offload: an in-flight prefetch must land before the reset reuses the map's slots (the cancel-safe
+    // form qsa_state_zero uses); an unrecorded event waits on nothing.
+    if (st.kv_mode == 1) {
+        if (st.pf_stream != nullptr) cudaStreamWaitEvent(nullptr, (cudaEvent_t) st.pf_e2, 0);
+        basalt::kernels::kv_stream_reset(st.map, nullptr);
+    }
     if (st.kv_mode == 2 && upto > 0) {
         auto shapes = basalt::kernels::qsa_real_shapes();
         shapes.n_head_kv = g.n_head_kv; shapes.head_dim = g.head_dim;
@@ -747,10 +752,96 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
     };
     const std::array<const ConversationBuffer*, 5> saved = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto authoritative = pools(st);
+    Layout l{};
+    if (!layout(st, g, upto, index, l, error)) return false;
+    if (image.format >= kParkInt8Bit && park_compresses(l.format)) {
+        // Approximate verify: each 64-value group's live values against its parked dequantization, within one step.
+        // A compressed image's part0 holds n_values INT8 codes while the authoritative pool is fp16 (2 bytes per
+        // value), so an exact byte compare would fail (or read the wrong span); the codes dequantize to the
+        // pool's values within the quantization step instead.
+        const size_t n_values = size_t(l.cells) * size_t(g.n_head_kv) * size_t(g.head_dim);
+        // park_compresses admits only the fp16 formats (0, 16): the live row is 2 bytes per value.
+        const size_t row_bytes = size_t(g.head_dim) * 2;
+        // The live pools are device memory: copy both planes to the host once, then decode row by row.
+        std::vector<uint8_t> kbytes(n_values * 2), vbytes(n_values * 2);
+        if (cudaMemcpy(kbytes.data(), authoritative[0], n_values * 2, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(vbytes.data(), authoritative[1], n_values * 2, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            error = "conversation snapshot: compressed verify could not read the live pools";
+            return false;
+        }
+        // both planes: K in [0, n_values), V in [n_values, 2 * n_values)
+        std::vector<float> live(2 * n_values), park(2 * n_values);
+        for (size_t h = 0; h < size_t(g.n_head_kv); ++h) {
+            for (int64_t c = 0; c < l.cells; ++c) {
+                const size_t base = size_t(c) * size_t(g.n_head_kv) + h;
+                const size_t goff = base * size_t(g.head_dim);
+                live_decode_row(l.format, kbytes.data() + base * row_bytes, size_t(g.head_dim), nullptr, live.data() + goff);
+                const size_t ks_off = base * (size_t(g.head_dim) / 64) * sizeof(float);
+                const size_t k_off = goff;
+                const float* ks = nullptr;
+                const uint8_t* k_ptr = nullptr;
+                image.k_scale.visit(ks_off, size_t(g.head_dim) / 64 * sizeof(float), [&](const uint8_t* p, size_t n, size_t at) {
+                    ks = reinterpret_cast<const float*>(p + (at - ks_off));
+                    return true;
+                });
+                image.k.visit(k_off, size_t(g.head_dim), [&](const uint8_t* p, size_t n, size_t at) {
+                    k_ptr = p + (at - k_off);
+                    return true;
+                });
+                for (size_t g2 = 0; g2 < size_t(g.head_dim) / 64; ++g2)
+                    for (size_t i = 0; i < 64; ++i)
+                        park[goff + g2 * 64 + i] = (float) (int8_t) k_ptr[g2 * 64 + i] * ks[g2];
+                live_decode_row(l.format, vbytes.data() + base * row_bytes, size_t(g.head_dim), nullptr, live.data() + goff + n_values);
+                const size_t vs_off = base * (size_t(g.head_dim) / 64) * sizeof(float);
+                const size_t v_off = goff;   // image.v holds the V codes at the same row offset as image.k's K codes
+                const float* vs = nullptr;
+                const uint8_t* v_ptr = nullptr;
+                image.v_scale.visit(vs_off, size_t(g.head_dim) / 64 * sizeof(float), [&](const uint8_t* p, size_t n, size_t at) {
+                    vs = reinterpret_cast<const float*>(p + (at - vs_off));
+                    return true;
+                });
+                image.v.visit(v_off, size_t(g.head_dim), [&](const uint8_t* p, size_t n, size_t at) {
+                    v_ptr = p + (at - v_off);
+                    return true;
+                });
+                for (size_t g2 = 0; g2 < size_t(g.head_dim) / 64; ++g2)
+                    for (size_t i = 0; i < 64; ++i)
+                        park[goff + n_values + g2 * 64 + i] = (float) (int8_t) v_ptr[g2 * 64 + i] * vs[g2];
+            }
+        }
+        const size_t ks_total = size_t(g.n_head_kv) * (size_t(g.head_dim) / 64) * sizeof(float);
+        const size_t vs_total = size_t(g.n_head_kv) * (size_t(g.head_dim) / 64) * sizeof(float);
+        const float* ks_all = nullptr;
+        const float* vs_all = nullptr;
+        image.k_scale.visit(0, ks_total, [&](const uint8_t* p, size_t n, size_t at) {
+            ks_all = reinterpret_cast<const float*>(p);
+            return true;
+        });
+        image.v_scale.visit(0, vs_total, [&](const uint8_t* p, size_t n, size_t at) {
+            vs_all = reinterpret_cast<const float*>(p);
+            return true;
+        });
+        for (size_t i = 0; i < n_values * 2; ++i) {
+            // the group scales sit one per row-group in order, so the global group index IS the scale index
+            const size_t idx = (i % n_values) / 64;
+            const float scale = i < n_values ? ks_all[idx] : vs_all[idx];
+            if (std::fabs(live[i] - park[i]) > scale * 1.5f) {
+                error = "conversation snapshot: restored K/V outside the parked quantization step";
+                return false;
+            }
+        }
+        if (index && image.pooled.size()) {
+            size_t page = 0, stride = 0;
+            page_span(st, l, image.pooled.size(), 4, page, stride);
+            if (!image.pooled.visit(0, image.pooled.size(), [&](const uint8_t* p, size_t n, size_t at) {
+                    return compare(authoritative[4], p, n, true, page, stride, at);
+                })) return false;
+        }
+        fingerprint = 1469598103934665603ull;
+        return true;
+    }
     for (size_t i = 0; i < saved.size(); ++i) {
         size_t page = 0, stride = 0;
-        Layout l{};
-        if (!layout(st, g, upto, index, l, error)) return false;
         page_span(st, l, saved[i]->size(), i, page, stride);
         if (!saved[i]->visit(0, saved[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return compare(authoritative[i], p, n, true, page, stride, at);

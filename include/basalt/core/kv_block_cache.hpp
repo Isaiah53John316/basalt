@@ -64,8 +64,10 @@ public:
     /// Remember a block: its source address and provenance.  Retains the source handle so the bytes
     /// outlive the source session's arena.  Replaces any older entry with the same key.
     void insert(const KvBlockKey& key, const KvBlockEntry& e);
-    /// The cached block for `key` at absolute position `cell_base`, or null.
-    const KvBlockEntry* find(const KvBlockKey& key, int64_t cell_base) const;
+    /// The cached block for `key` at absolute position `cell_base`, copied out under the lock; false if absent.
+    /// The copy is the point: a raw pointer into the map can be invalidated by a concurrent replace of the
+    /// same key or a clear_provenance before the caller reads it.
+    bool find(const KvBlockKey& key, int64_t cell_base, KvBlockEntry& out) const;
     /// Drop every entry whose provenance differs from `prov` (a model switch invalidates the cache).
     void clear_provenance(uint64_t prov);
 

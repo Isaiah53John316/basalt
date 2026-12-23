@@ -317,6 +317,11 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         }
         ~Pending() { finish(); }
     } pending{warm_pool_};
+    // Item #30: the rings feed the transition table; the last layer's set links to the next layer's within a window.
+    int32_t prev_ids[basalt::kernels::kDmCap];
+    bool have_prev = false;
+    int prev_layer = -1;
+    if (warm != nullptr) warm->table.ensure(g.n_layers, g.n_expert);
     for (int64_t k = 0; k < steps; ++k) {
         const int64_t l = lb_ + k;
         const uint32_t want = (uint32_t) (k + 1);
@@ -352,6 +357,14 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         progress_at("verify batch: the CPU experts of layer", l);
         if (dm) {   // the ring's own rows and tiers: the pool computes the CPU's entries only
             const basalt::kernels::DmRing& Rg = dm_->h_ring[k];
+            if (warm != nullptr) {   // item #30: this layer's routed set feeds the table; link it to the previous layer's
+                const int n_ids = (int) (R * ss_->k);
+                warm->table.observe((int) l, Rg.ids, n_ids);
+                if (have_prev && prev_layer == l - 1) warm->table.link(prev_layer, prev_ids, n_ids, Rg.ids, n_ids);
+                std::memcpy(prev_ids, Rg.ids, (size_t) n_ids * sizeof(int32_t));
+                have_prev = true;
+                prev_layer = (int) l;
+            }
             if (pending.job) {
                 pending.finish();
                 if (warm->predicted >= 0) {
@@ -365,10 +378,10 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
                     }
                 }
                 if (warm->attempts == (uint64_t) (steps - 1) || (warm->attempts % 4096) == 0)
-                    basalt::log::info("basalt predict", "batch attempts=%llu candidates=%llu CPU matches=%llu complete reads=%llu file hints=%llu",
+                    basalt::log::info("basalt predict", "batch attempts=%llu candidates=%llu CPU matches=%llu complete reads=%llu file hints=%llu table=%llu",
                         (unsigned long long) warm->attempts, (unsigned long long) warm->completed,
                         (unsigned long long) warm->matched, (unsigned long long) warm->full_reads,
-                        (unsigned long long) warm->file_hints);
+                        (unsigned long long) warm->file_hints, (unsigned long long) warm->table_preds);
             }
             sink_.ext_kind = Rg.kind;
             if (pool != nullptr) pool(user, dm_->h_x + (size_t) k * dm_->x_stride, Rg.ids, R, ss_->k, h_ymiss_, l);
@@ -389,12 +402,9 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         }
         *flag = want;
         if (warm && l + 1 < le_) {
-            // Score at most eight rows and touch at most one CPU expert.
-            // Stop at the next doorbell, even when no CPU jobs are routed.
+            // Touch at most one CPU expert; stop at the next doorbell, even when no CPU jobs are routed.
             warm_pool_->idle_stop();
             warm->layer = (int) (l + 1);
-            warm->n_tok = std::min(R, 8);
-            warm->xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
             warm->res0 = dm_->shadow0.data() + (size_t) (l + 1) * g.n_expert;
             warm->res1 = nullptr;
             warm->arrive.store(0, std::memory_order_relaxed);
@@ -404,6 +414,24 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
             warm->blob = nullptr;
             warm->batch_hint = true;
             ++warm->attempts;
+            const int tpred = warm->table.predict((int) (l + 1), dm_->h_ring[k].ids, (int) (R * ss_->k), warm->res0, nullptr);
+            if (tpred >= 0) {
+                // The table knows this layer: predict it directly, no router scoring.
+                warm->table_mode = true;
+                warm->predicted = tpred;
+                warm->blob = warm->src->resident_blob((int) (l + 1), tpred);
+                if (warm->blob == nullptr) {
+                    const int32_t id = tpred;
+                    warm->src->advise_cpu((int) (l + 1), &id, 1);
+                    ++warm->file_hints;
+                }
+                ++warm->table_preds;
+            } else {
+                // Cold table: fall back to scoring the router on the layer's q8 rows (at most eight rows).
+                warm->table_mode = false;
+                warm->n_tok = std::min(R, 8);
+                warm->xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
+            }
             pending.job = warm;
             pending.workers = warm_pool_->active_workers();
             warm_pool_->idle_start(&warm_job, warm, 2 * pending.workers);

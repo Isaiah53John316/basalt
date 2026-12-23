@@ -7,14 +7,15 @@
 // (prefill/qsa.cpp's find/insert and layer_run.cpp's copy-on-write) at the byte level, with a counting page
 // source standing in for the card:
 //   1. exact prefix identity: a block hits only at its own absolute position and provenance;
-//   2. layer identity: the (content, provenance) key collides across layers as it stands; folding the layer
-//      into the key separates them;
+//   2. layer identity: the key's layer field separates two layers' identical prefix blocks; without it they
+//      collide and layer 0 reads layer 1's bytes;
 //   3. copy on write: a divergent write lands in the session's private page, the source's bytes never move;
 //   4. eviction: the cache's retain is an owner, a give above the floor does not free a pinned page, and
 //      clear_provenance / a replace give the reference back;
 //   5. slot reuse: the CoW extension range gives every logical page its own slot, and a returned page is
 //      handed out again;
-//   6. divergent suffixes: a shared prefix reuses, a differing suffix misses, and the source stays whole.
+//   6. divergent suffixes: a shared prefix reuses, a differing suffix misses, and the source stays whole;
+//   7. integration: a second session over the same prefix hits the shared blocks at their exact positions.
 //
 //     build/kv_block_share_test
 #include "basalt/core/kv_block_cache.hpp"
@@ -75,11 +76,6 @@ struct Fake {
 std::vector<int64_t> toks(int seed) { return {seed, seed * 7 + 1, seed * 13 + 3, seed * 31 + 5}; }
 uint64_t hash_of(const std::vector<int64_t>& t) { return basalt::core::kv_block_hash(t.data(), (int64_t) t.size()); }
 
-// The layer fold a re-enabled call site must add: the layer mixed into the provenance half of the key.
-basalt::core::KvBlockKey layer_key(int layer, uint64_t content, uint64_t prov) {
-    return {content, prov ^ (uint64_t(layer) * 0x9E3779B97F4A7C15ull + 0xD1B54A32D192ED03ull)};
-}
-
 constexpr int64_t PAGE = 4;          // cells per block (the real page_size)
 constexpr uint64_t PROV = 0x1234ull; // one run's provenance
 constexpr uint64_t PROV2 = 0x9999ull;
@@ -105,28 +101,29 @@ int main() {
         e.cell_base = 100;
         e.cells = PAGE;
         KvBlockCache::instance().insert(k, e);
-        check(KvBlockCache::instance().find(k, 100) != nullptr, "find hits at cell_base 100");
-        check(KvBlockCache::instance().find(k, 104) == nullptr, "the same block one position later misses");
-        check(KvBlockCache::instance().find(k, 96) == nullptr, "the same block one position earlier misses");
-        check(KvBlockCache::instance().find(k, 0) == nullptr, "the same block at position 0 misses");
+        KvBlockEntry got;
+        check(KvBlockCache::instance().find(k, 100, got), "find hits at cell_base 100");
+        check(!KvBlockCache::instance().find(k, 104, got), "the same block one position later misses");
+        check(!KvBlockCache::instance().find(k, 96, got), "the same block one position earlier misses");
+        check(!KvBlockCache::instance().find(k, 0, got), "the same block at position 0 misses");
         // a different provenance (model, KV format, rope or control vector) is a different key
         KvBlockKey k2{h, PROV2};
         KvBlockEntry e2 = e;
         e2.source_session = 7;
         KvBlockCache::instance().insert(k2, e2);
-        check(KvBlockCache::instance().find(k, 100)->source_session == -1, "the other provenance does not replace it");
-        check(KvBlockCache::instance().find(k2, 100)->source_session == 7, "the other provenance has its own entry");
+        check(KvBlockCache::instance().find(k, 100, got) && got.source_session == -1, "the other provenance does not replace it");
+        check(KvBlockCache::instance().find(k2, 100, got) && got.source_session == 7, "the other provenance has its own entry");
         KvBlockCache::instance().clear_provenance(~0ull);   // drops every entry whose provenance differs
-        check(KvBlockCache::instance().find(k, 100) == nullptr, "clear_provenance drops the entry");
+        check(!KvBlockCache::instance().find(k, 100, got), "clear_provenance drops the entry");
     }
 
-    // 2. layer identity: the key is (content, provenance) and carries no layer, so two layers' identical
-    //    prefix blocks at the same position collide - the second insert replaces the first and a layer-0
-    //    lookup reads layer 1's source.  Folding the layer into the key separates them.
+    // 2. layer identity: the key carries the layer, so two layers' identical prefix blocks at the same
+    //    position are different blocks.  Without it (both at the default layer 0) the second insert
+    //    replaces the first and a layer-0 lookup reads layer 1's bytes; with it each layer finds its own.
     {
         const std::vector<int64_t> t = toks(21);
         const uint64_t h = hash_of(t);
-        KvBlockKey plain{h, PROV};
+        KvBlockKey plain{h, PROV};   // the layer defaults to 0: the shape that collided before the field existed
         std::vector<uint8_t> l0(64, 0x10), l1(64, 0x20);
         KvBlockEntry e0;
         e0.src_addr = l0.data();
@@ -137,17 +134,17 @@ int main() {
         e1.src_addr = l1.data();
         e1.source_session = 1;
         KvBlockCache::instance().insert(plain, e0);
-        KvBlockCache::instance().insert(plain, e1);   // layer 1 replaces layer 0: the key has no layer
-        const KvBlockEntry* got = KvBlockCache::instance().find(plain, 8);
-        check(got != nullptr && got->source_session == 1, "as it stands the layers collide: layer 0 reads layer 1");
-        check(got->src_addr == l1.data(), "and reads layer 1's bytes");
-        // with the layer folded into the key both layers keep their own entry
-        const KvBlockKey k0 = layer_key(0, h, PROV), k1 = layer_key(1, h, PROV);
+        KvBlockCache::instance().insert(plain, e1);   // same layer: layer 1 replaces layer 0
+        KvBlockEntry got;
+        check(KvBlockCache::instance().find(plain, 8, got) && got.source_session == 1, "without the layer the layers collide: layer 0 reads layer 1");
+        check(got.src_addr == l1.data(), "and reads layer 1's bytes");
+        // with the layer set, both layers keep their own entry
+        const KvBlockKey k0{h, PROV, 0}, k1{h, PROV, 1};
         KvBlockCache::instance().insert(k0, e0);
         KvBlockCache::instance().insert(k1, e1);
-        check(KvBlockCache::instance().find(k0, 8)->source_session == 0, "folded: layer 0 finds layer 0");
-        check(KvBlockCache::instance().find(k1, 8)->source_session == 1, "folded: layer 1 finds layer 1");
-        check(KvBlockCache::instance().find(k0, 8)->src_addr == l0.data(), "folded: layer 0's bytes are its own");
+        check(KvBlockCache::instance().find(k0, 8, got) && got.source_session == 0, "layered: layer 0 finds layer 0");
+        check(KvBlockCache::instance().find(k1, 8, got) && got.source_session == 1, "layered: layer 1 finds layer 1");
+        check(KvBlockCache::instance().find(k0, 8, got) && got.src_addr == l0.data(), "layered: layer 0's bytes are its own");
         KvBlockCache::instance().clear_provenance(~0ull);
     }
 
@@ -177,9 +174,9 @@ int main() {
         r.give(hA);
         check(f.released == 0 && f.alive == 1 && f.live.count(hA) == 1, "a pinned page survives a give above the floor");
         // session B reuses the block and diverges: the write lands in B's private page, never the source's
-        const KvBlockEntry* hit = KvBlockCache::instance().find(k, 0);
-        check(hit != nullptr && hit->src_addr == src_page.data(), "B finds the source block");
-        std::memcpy(priv_page.data(), hit->src_addr, priv_page.size());   // the copy-on-write byte copy
+        KvBlockEntry hit;
+        check(KvBlockCache::instance().find(k, 0, hit) && hit.src_addr == src_page.data(), "B finds the source block");
+        std::memcpy(priv_page.data(), hit.src_addr, priv_page.size());   // the copy-on-write byte copy
         priv_page[17] = 0x5C;                                             // the divergent decode write
         check(src_page[17] == 0xA5, "the source session's bytes never move");
         check(priv_page[17] == 0x5C && priv_page[0] == 0xA5, "the divergence is in the private page only");
@@ -244,21 +241,54 @@ int main() {
         KvBlockCache::instance().insert(k1, e1);
         KvBlockCache::instance().insert(k2, e2);
         // session B over the same prefix: every prefix block hits at its own position
-        check(KvBlockCache::instance().find(k0, 0) != nullptr, "B hits prefix block 0");
-        check(KvBlockCache::instance().find(k1, PAGE) != nullptr, "B hits prefix block 1");
-        check(KvBlockCache::instance().find(k2, 2 * PAGE) != nullptr, "B hits prefix block 2");
+        KvBlockEntry got;
+        check(KvBlockCache::instance().find(k0, 0, got), "B hits prefix block 0");
+        check(KvBlockCache::instance().find(k1, PAGE, got), "B hits prefix block 1");
+        check(KvBlockCache::instance().find(k2, 2 * PAGE, got), "B hits prefix block 2");
         // the same tokens at another position are not the prefix (exact identity)
-        check(KvBlockCache::instance().find(k0, PAGE) == nullptr, "block 0's tokens at position 4 are not a hit");
+        check(!KvBlockCache::instance().find(k0, PAGE, got), "block 0's tokens at position 4 are not a hit");
         // the divergent suffix misses for both sessions
-        check(KvBlockCache::instance().find(ka, 3 * PAGE) == nullptr, "session A's suffix misses");
-        check(KvBlockCache::instance().find(kb, 3 * PAGE) == nullptr, "session B's suffix misses");
+        check(!KvBlockCache::instance().find(ka, 3 * PAGE, got), "session A's suffix misses");
+        check(!KvBlockCache::instance().find(kb, 3 * PAGE, got), "session B's suffix misses");
         // B copy-on-writes prefix block 1 and diverges; A's bytes stay whole and the entry still points at them
         std::vector<uint8_t> priv(pb.begin(), pb.end());
         priv[9] = 0xEE;
         check(pb[9] == 0x22, "the source's prefix block is untouched by B's divergence");
-        check(KvBlockCache::instance().find(k1, PAGE)->src_addr == pb.data(), "the cache still names the source page");
+        check(KvBlockCache::instance().find(k1, PAGE, got) && got.src_addr == pb.data(), "the cache still names the source page");
         // a third session over B's suffix also misses it: nothing was registered for it
-        check(KvBlockCache::instance().find(kb, 3 * PAGE) == nullptr, "the suffix stays uncached");
+        check(!KvBlockCache::instance().find(kb, 3 * PAGE, got), "the suffix stays uncached");
+        KvBlockCache::instance().clear_provenance(~0ull);
+    }
+
+    // 7. integration: a second session over the same prefix hits the shared blocks.  Session 0 computes the
+    //    prefix and registers each block under its layer; session 1 - same tokens, same layer, same
+    //    provenance - finds every block at its exact position, and the same prefix under another layer
+    //    never hits.
+    {
+        const std::vector<int64_t> pre = toks(51), pre2 = toks(52);
+        std::vector<uint8_t> p0(64, 0x51), p1(64, 0x52);
+        const int layer = 3;
+        KvBlockKey k0{hash_of(pre), PROV, layer}, k1{hash_of(pre2), PROV, layer};
+        KvBlockEntry e0;
+        e0.src_addr = p0.data();
+        e0.cell_base = 0;
+        e0.cells = PAGE;
+        e0.source_session = 0;
+        KvBlockEntry e1 = e0;
+        e1.src_addr = p1.data();
+        e1.cell_base = PAGE;
+        e1.source_session = 0;
+        KvBlockCache::instance().insert(k0, e0);
+        KvBlockCache::instance().insert(k1, e1);
+        // session 1 walks the same prefix: every block hits at its own position, on session 0's bytes
+        KvBlockEntry got;
+        check(KvBlockCache::instance().find(k0, 0, got), "session 1 hits prefix block 0");
+        check(KvBlockCache::instance().find(k1, PAGE, got), "session 1 hits prefix block 1");
+        check(KvBlockCache::instance().find(k0, 0, got) && got.src_addr == p0.data(), "session 1 reuses session 0's bytes");
+        check(KvBlockCache::instance().find(k1, PAGE, got) && got.src_addr == p1.data(), "and block 1's own bytes");
+        // the same prefix under another layer is a different key: no hit
+        check(!KvBlockCache::instance().find({hash_of(pre), PROV, layer + 1}, 0, got),
+              "another layer's identical prefix does not hit");
         KvBlockCache::instance().clear_provenance(~0ull);
     }
 

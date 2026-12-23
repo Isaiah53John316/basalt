@@ -240,6 +240,10 @@ void slot_state_zero(SessionState& s, const ModelGeometry& g, void* stream) {
 }
 
 void session_release(SessionState& s) {
+    // The pending prefetch events belong to the QsaStates released below: qsa_state_release destroys
+    // pf_e1/pf_e2, and a session_loop error return can leave events queued here.  Forgetting them with the
+    // states keeps a later re-init's drain_pf from cudaStreamWaitEvent on destroyed handles (UB).
+    s.pf_pending.clear();
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
         QsaState& q = s.qsa_states[s.qsa_ord0 + j];
         if (q.owns_rope) {

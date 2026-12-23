@@ -312,8 +312,13 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
         const basalt::core::OnDevice on0(0);
         const int64_t I = std::max<int64_t>(rt_.g.qsa_interval, 1);
         for (PromptStage* st : run)
-            for (int64_t q = st->l0 / I; q < st->l1 / I; ++q)
-                basalt::kernels::kv_stream_reset(view->qsa_states[q].map, nullptr);
+            for (int64_t q = st->l0 / I; q < st->l1 / I; ++q) {
+                // --exp kv_offload: an in-flight prefetch must land before the reset reuses the map's slots (the
+                // cancel-safe form qsa_state_zero uses); an unrecorded event waits on nothing.
+                const auto& qs = view->qsa_states[q];
+                if (qs.pf_stream != nullptr) cudaStreamWaitEvent(nullptr, (cudaEvent_t) qs.pf_e2, 0);
+                basalt::kernels::kv_stream_reset(qs.map, nullptr);
+            }
         if (cudaStreamSynchronize(nullptr) != cudaSuccess && ok) {
             ok = false;
             e = "prompt split: resetting the streamed K/V's residency";

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.hpp"
+#include "route_table.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
@@ -35,7 +36,11 @@ struct CpuWarm {
     int predicted = -1;
     bool batch_hint = false;
     std::atomic<int> warmed{0};
-    uint64_t attempts = 0, completed = 0, matched = 0, full_reads = 0, file_hints = 0;
+    uint64_t attempts = 0, completed = 0, matched = 0, full_reads = 0, file_hints = 0, table_preds = 0;
+    // Item #30's online per-layer transition table, fed from the doorbell rings' routed ids.  A prediction only:
+    // the frozen router still decides, so a miss costs a prefetch, never an output.
+    verify_detail::RouteTable table;
+    bool table_mode = false;  ///< this job predicts from the table (predicted/blob pre-set), not by scoring the router
     std::atomic<uint64_t> sink{0};
 };
 

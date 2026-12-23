@@ -74,8 +74,8 @@ kv-resident.flag = {value = "N", type = "i64", default = 0, models = ["qwen4exp"
 kv-resident.help = "KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\nwhole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\nall of it in VRAM. A context of N cells or fewer is not streamed.\nThe dense stack: each attention layer keeps its first N cells in VRAM and\nthe rest in pinned RAM, read over the bus by every decoded token (no minimum)"
 kv-resident.doc = {type = "cells (Flash-Next and Qwen4-35B-A3B: min 20,480) or `0`", default = "0", text = "Qwen3.8-Flash-Next, Qwen4-35B-A3B and Qwen3.8-27B. Keep N cells of KV in VRAM and the rest in pinned RAM. Flash-Next and Qwen4-35B-A3B: each slot streams its own K/V this way; `int8`, `k8v5` and `nvfp4` slots share batch windows, and the output is bitwise the resident cache's. Qwen3.8-27B: each attention layer keeps its first N positions on the card and every decoded token reads the rest over the bus, so decode slows with each one ([guide](../models/qwen38-27b.md#memory)); output is unchanged."}
 kv-block-share.flag = {models = ["qwen4exp"]}
-kv-block-share.help = "unavailable pending safe cross-session KV ownership"
-kv-block-share.doc = {type = "flag", default = "off", text = "Unavailable pending validated prefix identity and layer ownership."}
+kv-block-share.help = "reuse exact-position prefix KV blocks across sessions"
+kv-block-share.doc = {type = "flag", default = "off", text = "Qwen4-35B-A3B. Reuses precomputed KV for prompt prefixes shared with earlier sessions at identical absolute positions. Exact reuse is bitwise; divergent writes copy-on-write."}
 
 kv-disk.flag = {value = "DIR", type = "string", models = ["qwen4exp"]}
 kv-disk.help = "disk-backed INT8 KV streaming: store committed K/V blocks in DIR instead of\nholding the full K/V in RAM (requires --kv int8, explicit --kv-resident N,\nsingle active conversation)"

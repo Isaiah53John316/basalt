@@ -44,6 +44,7 @@
 #include <map>
 #include <cstdint>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace basalt::kernels::cpu { class ExpertPool; }
@@ -55,6 +56,7 @@ class LoadPlan;
 class NativeHead;
 class PeerExperts;
 struct DecMoe;
+struct PrioScope;   // the GDN/QSA recording scope (record.hpp), a friend of Verifier for the capture's node bookkeeping
 
 /// The CPU pool for a window: x_f (n_tok, n_embd), ids (n_tok, k) -> out (n_tok * k, n_embd), hit rows zeroed.
 using PoolMultiFn = void (*)(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
@@ -818,6 +820,22 @@ private:
     bool stale_[9] = {}, stale_nr_[9] = {}, stale_commit_[2] = {};
     /// `graph` into `ex`: an update of a graph that points at another session's state, else a new instance.
     bool place_graph(cudaGraphExec_t& ex, bool& stale, cudaGraph_t graph, unsigned long long flags);
+
+    // --exp graph_prio_raise: the GDN/QSA decode nodes of the capture in progress at the greatest priority.  The
+    // gate is read once per capture (off leaves the graph and the instantiate untouched, bit-exact).  On, the
+    // recording's GDN/QSA scopes (PrioScope, record_layer.cpp) mark the graph's nodes at entry and collect their
+    // new kernel nodes at exit; capture sets each to the device's greatest priority after capture and before
+    // instantiate, where the cudaGraphInstantiateFlagUseNodePriority already passed honours it.  cap_seen_ holds
+    // every node already accounted for, so a scope's new nodes are exactly the ones it recorded.
+    cudaGraph_t cap_graph_ = nullptr;
+    std::unordered_set<cudaGraphNode_t> cap_seen_;
+    std::vector<cudaGraphNode_t> cap_raise_;
+    bool cap_prio_ = false;
+    friend struct PrioScope;
+    void prio_begin(cudaStream_t cs);   // after BeginCapture: the gate, the capturing graph, a cleared state
+    void prio_mark();                   // account for every node that exists now (a scope's entry)
+    void prio_raise_new();              // collect the scope's new kernel nodes (a scope's exit)
+    void prio_apply();                  // after EndCapture: set the attribute on the collected nodes, log, clear
 
     // mapped staging (host pointer, device alias)
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T

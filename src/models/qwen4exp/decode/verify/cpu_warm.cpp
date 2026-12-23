@@ -119,9 +119,9 @@ void warm_select(CpuWarm& c) {
 void warm_job(void* ctx, int j, int W, const std::atomic<bool>& stop) {
     CpuWarm& c = *(CpuWarm*) ctx;
     if (j < W) {
-        warm_logits(c, c.n_expert * j / W, c.n_expert * (j + 1) / W, stop);
+        if (!c.table_mode) warm_logits(c, c.n_expert * j / W, c.n_expert * (j + 1) / W, stop);
         if (c.arrive.fetch_add(1, std::memory_order_acq_rel) + 1 == W) {
-            if (!stop.load(std::memory_order_relaxed)) warm_select(c);
+            if (!stop.load(std::memory_order_relaxed) && !c.table_mode) warm_select(c);
             c.ready.store(1, std::memory_order_release);
         }
         return;

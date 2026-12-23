@@ -40,7 +40,7 @@ credentials and prompt data. Review any backtraces for sensitive values before s
 | `--image FILE`, `--image-at N`, `--image-pad-id ID` | CLI, serve | | A picture for the one-shot prompt: its embedding block goes before the prompt token at index N (every `--image` needs an `--image-at`; they rise and stay inside the prompt). `--image-pad-id` is the prompt token that stands for a picture's rows (`--serve`; default the pack's). |
 | `--vision-external` | serve | off | The server takes images whose embeddings come from `basalt-vision --model FILE` (the server's `vision` with a GPU number starts it). |
 | `--list-flags` | engine | | Print the flags this build accepts and exit, touching no GPU; the server asks for them to check a config. |
-| `--kv-block-share` | | off | Unavailable pending validated prefix identity and layer ownership. |
+| `--kv-block-share` | | off | Qwen4-35B-A3B. Reuses precomputed KV for prompt prefixes shared with earlier sessions at identical absolute positions. Exact reuse is bitwise; divergent writes copy-on-write. |
 | `--decode-cpu-share` | | 0.0 | Qwen4-35B-A3B. The decode-time share of distinct expert-cache misses the GPU reads over PCIe instead of the CPU pool computing them. 0 (default): today's cpu_us/(cpu_us+bus_us) selection. |
 | `--pcie-share` | | 0.0 | Qwen4-35B-A3B. The GPU share of expert-cache misses read over PCIe instead of computed by the CPU pool. 0.0 (default): CPU computes all misses. 1.0: GPU reads all misses over PCIe. |
 | `--gpu-plan` | engine | | Print the `--gpu`, `--gpu-mode` and `--gpu-share` choice as JSON, with what the start would place on each card and in RAM ([the memory section](gpus.md#what-fits-the-plans-memory-section)), and exit. |
@@ -194,8 +194,8 @@ To inspect the engine command before a run, use `bin/basalt-bench --config basal
 - The live `decode-bus-percent` overrides `--decode-cpu-share`. Zero restores measured selection and 1–100 requests a percentage over PCIe.
 - Qwen4 batch decode accepts live `"expert-predict": 1` or startup `--exp expert_predict=1`. Live 0 disables it. If absent, the startup setting applies (default off). The single-GPU device-planned path uses idle CPU workers to score the next router on at most eight published activation rows. It warms one eligible CPU expert (up to 4 MiB) or advises file read-ahead. Real routing and placement always decide execution. The existing single-window warm-up is independent. Unsupported paths skip the hint.
 - The engine log reports cumulative batch attempts, predicted candidates, matches among the next layer's actual CPU routes, fully read blobs and file hints. A match does not imply a completed read or a speedup.
-- The engine rejects nonzero `dec_bs`, `expert_evict`, `park_kv_int8`, `kv_offload`, `spec_coupled`
-  and the flag `--kv-block-share` while their memory ownership or sampling requirements remain unresolved.
+- The engine rejects nonzero `dec_bs` while its block-scaled finiteness bug remains. `expert_evict`,
+  `park_kv_int8`, `kv_offload`, `spec_coupled` and `--kv-block-share` passed their replacement checks and are enabled.
 - `coprune=1`: window-coherent expert pruning for `--route-tail-skip`: only tail entries whose expert appears once in
   the window, carries weight under 0.16, and is outside the window's top-4 core experts are dropped, and the token's
   remaining weights are renormalized to their exact prior sum. Lossy; default off.

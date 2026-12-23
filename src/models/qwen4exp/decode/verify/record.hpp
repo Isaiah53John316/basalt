@@ -87,4 +87,16 @@ struct Verifier::WindowRecorder {
     bool fuse_head_gr = false;
 };
 
+// --exp graph_prio_raise: a GDN/QSA recording scope (NOTES-graph-prio.md's asked half).  Entry accounts for the
+// capturing graph's nodes so far; exit collects the scope's new kernel nodes, which capture's prio_apply sets to
+// the device's greatest priority after capture and before instantiate.  Off, both calls return at once and the
+// graph is untouched.
+struct PrioScope {
+    explicit PrioScope(Verifier& v) : v(v) { v.prio_mark(); }
+    ~PrioScope() { v.prio_raise_new(); }
+    PrioScope(const PrioScope&) = delete;
+    PrioScope& operator=(const PrioScope&) = delete;
+    Verifier& v;
+};
+
 }  // namespace basalt::core

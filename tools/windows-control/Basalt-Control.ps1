@@ -228,19 +228,25 @@ Add-Setting 4 'numa_place' 'NUMA worker placement' 'Restart required. Intended f
 Add-Setting 4 'tokenizer_parallel' 'Parallel native tokenizer' 'Restart required. Large native inputs can use eight vocabulary copies. Python tokenization is separate.' 'choice' 'Off|On' 0
 Add-Setting 4 'attn_f16qk' 'FP16 attention tile scores' 'Restart required. Changes precision on supported attention paths. Compare output quality.' 'choice' 'Off|On' 0
 Add-Setting 4 'coprune' 'Protect shared experts' 'Restart required. Requires Skip low-ranked misses under Routing. Rescales surviving weights and changes outputs.' 'choice' 'Off|On' 0
+Add-Setting 4 'spec_coupled' 'Coupled sampling' 'Restart required. The coupled accept resamples the exact residual. Compare output quality.' 'choice' 'Off|On' 1
+Add-Setting 4 'expert_evict' 'Hot expert eviction' 'Restart required. Evict cold experts by hotness when expert slots are tight.' 'choice' 'Off|On' 1
+Add-Setting 4 'park_kv_int8' 'INT8 KV parking' 'Restart required. Park KV as INT8 to save VRAM.' 'choice' 'Off|On' 1
+Add-Setting 4 'kv_offload' 'KV offload' 'Restart required. Stream KV over PCIe to free VRAM.' 'choice' 'Off|On' 1
+Add-Setting 4 'dec_bs' 'Block-scaled decode' 'Restart required. Consume decode weights raw via the block-scaled MMA.' 'choice' 'Off|On' 0
+Add-Setting 4 'engine.kv-block-share' 'KV block share' 'Restart required. Reuse exact-position prefix KV blocks across sessions.' 'choice' 'Off|On' 1
+Add-Setting 4 'graph_prio_raise' 'Raise GDN/QSA graph priority' 'Restart required. Post-capture, run GDN/QSA nodes at greatest priority. Off until an ABBA confirms the win.' 'choice' 'Off|On' 0
 $notice=[Windows.Controls.TextBlock]::new()
 $notice.Text=@"
-Unavailable in this build
-INT8 parking and shared KV pages require safe storage and prefix checks.
-KV offload needs synchronized GPU transfers.
-Hot eviction and block-scaled decode need safe slot and scratch ownership.
-Coupled sampling lacks exact rejection handling.
+Now available (validated by targeted checks)
+INT8 parking, KV offload, hot eviction, coupled sampling and shared KV pages passed their
+replacement checks and are on by default. Block-scaled decode (dec_bs) stays off until its
+finiteness bug is fixed. Restart required for all of these.
 "@
 $notice.TextWrapping='Wrap'
 $notice.Foreground='#F7C47C'
 $notice.Margin='0,16,8,16'
 [void]$panels[4].Children.Add($notice)
-$experiments=@('draft_cost','expert_cost','gdn_fold','direct_nvfp4','kv_prefetch','kv_locality','graph_prio_low','numa_place','tokenizer_parallel','attn_f16qk','coprune')
+$experiments=@('draft_cost','expert_cost','gdn_fold','direct_nvfp4','kv_prefetch','kv_locality','graph_prio_low','numa_place','tokenizer_parallel','attn_f16qk','coprune','spec_coupled','expert_evict','park_kv_int8','kv_offload','dec_bs','graph_prio_raise')
 function Read-Experiments($cfg) {
     if($null -ne $cfg.models[0].exp){throw 'Move model.exp into engine.exp before editing this single-model profile.'}
     $values=@{}
@@ -274,7 +280,11 @@ function Read-Field($key) {
     $section,$title,$kind,$lo,$hi=$rules[$key]
     if($kind -eq 'choice'){
         foreach($option in $boxes[$key].Children){
-            if($option.IsChecked){return $boxes[$key].Children.IndexOf($option)}
+            if($option.IsChecked){
+                $i=$boxes[$key].Children.IndexOf($option)
+                if($key -in $experiments){return $i}
+                return [bool]$i
+            }
         }
         throw "Choose a value for $title."
     }
@@ -332,6 +342,10 @@ function Read-Panel {
         if($key -in $experiments){continue}
         $group,$name=$key.Split('.')
         $v=$rows[$group].$name
+        if($rules[$key][2] -eq 'choice'){
+            if($v){$boxes[$key].Children[1].IsChecked=$true}else{$boxes[$key].Children[0].IsChecked=$true}
+            continue
+        }
         if($rules[$key][2] -like 'off*' -and !$v){$v='off'}
         if($v -is [bool]){$v=$v.ToString().ToLowerInvariant()}
         $boxes[$key].Text=[Convert]::ToString($v,$inv)
@@ -456,6 +470,12 @@ if($Preview){
     $boxes['engine.route-tail-skip'].Text='7'
     $test=Get-Changes $false | ConvertFrom-Json
     if($test.engine.'route-prior' -ne 0.05 -or $test.engine.'route-tail-skip' -ne 7 -or $test.models.Count -ne 1){throw 'Startup fields did not round trip'}
+    $boxes['engine.kv-block-share'].Children[1].IsChecked=$true
+    $test=Get-Changes $false | ConvertFrom-Json
+    if($test.engine.'kv-block-share' -ne $true){throw 'KV block share did not round trip on'}
+    $boxes['engine.kv-block-share'].Children[0].IsChecked=$true
+    $test=Get-Changes $false | ConvertFrom-Json
+    if($test.engine.'kv-block-share' -ne $false){throw 'KV block share did not round trip off'}
     $boxes['live.max-running'].Text='999'
     $blocked=$false
     try{[void](Get-Changes $true)}catch{$blocked=$true}
@@ -480,7 +500,7 @@ if($Preview){
     $probe.engine.'route-tail-skip'=7
     $boxes['draft_cost'].Children[0].IsChecked=$true
     Save-Experiments $probe
-    if($probe.engine.exp -ne 'other=9,draft_cost=0,expert_cost=1,gdn_fold=1,direct_nvfp4=1,kv_prefetch=1,kv_locality=1,graph_prio_low=1,numa_place=1,tokenizer_parallel=1,attn_f16qk=1,coprune=1'){throw 'Experiment round trip failed'}
+    if($probe.engine.exp -ne 'other=9,draft_cost=0,expert_cost=1,gdn_fold=1,direct_nvfp4=1,kv_prefetch=1,kv_locality=1,graph_prio_low=1,numa_place=1,tokenizer_parallel=1,attn_f16qk=1,coprune=1,spec_coupled=1,expert_evict=1,park_kv_int8=1,kv_offload=1,dec_bs=1'){throw 'Experiment round trip failed'}
     Read-Experiments $probe
     if(!(Read-Field kv_prefetch) -or !(Read-Field kv_locality)){throw 'KV experiment reload failed'}
     Read-Panel

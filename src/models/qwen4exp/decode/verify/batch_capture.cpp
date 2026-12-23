@@ -49,6 +49,7 @@ bool Verifier::capture_batch(int R, std::string& err) {
         err = "verify: begin batch capture failed";
         return false;
     }
+    prio_begin(cs_);
     batch_rec_ = true;
     pdl_rec_ = pdl_try;
     std::string rerr;
@@ -63,6 +64,7 @@ bool Verifier::capture_batch(int R, std::string& err) {
         err = !ok ? rerr : std::string("verify: end batch capture: ") + cudaGetErrorString(ce);
         return false;
     }
+    prio_apply();
     if (!instantiate_batch(ex, graph, err, true)) {
         // out of device memory: a row count that has not run lately gives its graphs up, then this one is captured again
         if (err.find("out of memory") != std::string::npos && evict_batch_graph(R)) { (void) cudaGetLastError(); ex = nullptr; return capture_batch(R, err); }

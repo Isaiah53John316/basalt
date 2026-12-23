@@ -369,10 +369,12 @@ __device__ __forceinline__ uint32_t ue8m0_encode(float x) {
 }
 
 // 1 / ue8m0(amax), or 0 when amax is 0 (the codes stay 0): the reciprocal of 2^(b - 127) is 2^(127 - b),
-// exponent field 254 - b
+// exponent field 254 - b.  At b = 254 (ue8m0_encode's cap, amax >= ~2^126.5) that field is 0: 2^-127 is a
+// denormal, bits 0x00400000 - not zero, which would quantize the whole 32-value block to 0.
 __device__ __forceinline__ float ue8m0_inv(float amax) {
     const uint32_t b = ue8m0_encode(amax);
-    return b == 0u ? 0.0f : __uint_as_float((254u - b) << 23);
+    if (b == 0u) return 0.0f;
+    return b == 254u ? __uint_as_float(0x00400000u) : __uint_as_float((254u - b) << 23);
 }
 
 // a float to an e4m3 code, saturating at 448 (the block's scale keeps it in range)
@@ -486,8 +488,12 @@ __device__ __forceinline__ void bs_item_loop(const uint8_t* const* rowp, int n, 
             const uint32_t a2 = *reinterpret_cast<const uint32_t*>(a0c + q * 32 + 16 + 4 * c);
             const uint32_t a3 = *reinterpret_cast<const uint32_t*>(a1c + q * 32 + 16 + 4 * c);
             const uint32_t af[4] = {a0, a1, a2, a3};
-            // sfa: byte 0 = row g's ue8m0 scale for this block, byte 1 = row g+8's
-            const uint32_t sfa = Xs[(size_t) row0 * (K / 32) + q] | (Xs[(size_t) row1 * (K / 32) + q] << 8);
+            // sfa: the hardware reads row g's scale from lane g*4+0's byte 0 and row g+8's from lane g*4+1's byte 0
+            // (lanes g*4+2/3 ignored), so each lane supplies its own row's scale in byte 0
+            const int tl = lane & 3;
+            const uint32_t sfa = tl == 0   ? Xs[(size_t) row0 * (K / 32) + q]
+                                 : tl == 1 ? Xs[(size_t) row1 * (K / 32) + q]
+                                           : 0u;
 #pragma unroll
             for (int rr = 0; rr < C::ROWS / 8; ++rr) {
                 // the MMA's n dimension is the tile's 8 output columns and a lane supplies its quad g's weight row
@@ -503,6 +509,7 @@ __device__ __forceinline__ void bs_item_loop(const uint8_t* const* rowp, int n, 
                 } else {   // NVFP4: ue4m3 sub-blocks joined into one ue8m0 block, codes re-quantized
                     bs_nvfp4_b32(wrow, q, g, c, b0, b1, sfb);
                 }
+                sfb = (sfb == 0xFFu) ? 0u : sfb;   // ue8m0 0xFF is NaN; the raw MXFP8 byte can be it (prefill guards too)
                 mma_bs32<E4M3_B>(acc[nb][rr], af, b0, b1, sfa, sfb);
             }
         }

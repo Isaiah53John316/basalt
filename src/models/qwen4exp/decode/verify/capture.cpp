@@ -66,6 +66,7 @@ bool Verifier::capture(int T, std::string& err) {
         err = "verify: begin capture failed";
         return false;
     }
+    prio_begin(cs_);
     std::string rerr;
     pdl_rec_ = pdl_try;
     basalt::kernels::pdl_count() = 0;
@@ -85,6 +86,7 @@ bool Verifier::capture(int T, std::string& err) {
         err = std::string("verify: end capture: ") + cudaGetErrorString(ce);
         return false;
     }
+    prio_apply();
     const bool updated = exec_t != nullptr && stale_t;
     const cudaError_t ie = place_graph(exec_t, stale_t, graph, cudaGraphInstantiateFlagUseNodePriority) ? cudaSuccess : cudaGetLastError();
     cudaGraphDestroy(graph);
@@ -117,6 +119,83 @@ bool Verifier::place_graph(cudaGraphExec_t& ex, bool& stale, cudaGraph_t graph, 
     stale = false;
     if (ex != nullptr) return true;
     return cudaGraphInstantiateWithFlags(&ex, graph, flags) == cudaSuccess;
+}
+
+// --exp graph_prio_raise: GDN/QSA decode nodes at the greatest priority (NOTES-graph-prio.md's asked half).  The
+// gate is read once per capture; off adds no call and leaves the graph untouched (bit-exact).  On, the capturing
+// stream's graph is queried during the recording (PrioScope, record_layer.cpp) so the GDN/QSA scopes' kernel nodes
+// are known without a recording topology change; prio_apply sets each to the device's greatest priority after
+// capture and before instantiate, where cudaGraphInstantiateFlagUseNodePriority (already passed at both sites)
+// honours it.  Scheduling only: the computation is the graph's, bit for bit.
+void Verifier::prio_begin(cudaStream_t cs) {
+    cap_graph_ = nullptr;
+    cap_seen_.clear();
+    cap_raise_.clear();
+    cap_prio_ = basalt::core::exp_flag("graph_prio_raise", 0) != 0;
+    if (!cap_prio_) return;
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    if (cudaStreamGetCaptureInfo(cs, &st, nullptr, &cap_graph_) != cudaSuccess || cap_graph_ == nullptr) {
+        (void) cudaGetLastError();
+        cap_prio_ = false;
+        basalt::log::warn("basalt verify",
+                     "graph_prio_raise: the capturing stream's graph could not be queried: the window keeps its node priorities");
+    }
+}
+
+// The nodes that exist now, accounted for: a scope's entry marks them so its exit raises only its own.
+void Verifier::prio_mark() {
+    if (!cap_prio_) return;
+    size_t n = 0;
+    if (cudaGraphGetNodes(cap_graph_, nullptr, &n) != cudaSuccess) { (void) cudaGetLastError(); cap_prio_ = false; return; }
+    std::vector<cudaGraphNode_t> nodes(n);
+    if (n != 0 && cudaGraphGetNodes(cap_graph_, nodes.data(), &n) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cap_prio_ = false;
+        return;
+    }
+    for (cudaGraphNode_t nd : nodes) cap_seen_.insert(nd);
+}
+
+// The scope's new kernel nodes, collected for prio_apply.
+void Verifier::prio_raise_new() {
+    if (!cap_prio_) return;
+    size_t n = 0;
+    if (cudaGraphGetNodes(cap_graph_, nullptr, &n) != cudaSuccess) { (void) cudaGetLastError(); cap_prio_ = false; return; }
+    std::vector<cudaGraphNode_t> nodes(n);
+    if (n != 0 && cudaGraphGetNodes(cap_graph_, nodes.data(), &n) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cap_prio_ = false;
+        return;
+    }
+    for (cudaGraphNode_t nd : nodes) {
+        if (!cap_seen_.insert(nd).second) continue;
+        cudaGraphNodeType ty = cudaGraphNodeTypeEmpty;
+        if (cudaGraphNodeGetType(nd, &ty) == cudaSuccess && ty == cudaGraphNodeTypeKernel) cap_raise_.push_back(nd);
+    }
+}
+
+void Verifier::prio_apply() {
+    if (!cap_prio_) return;
+    cap_prio_ = false;
+    if (cap_raise_.empty()) return;
+    int least = 0, greatest = 0;
+    const bool ranged = cudaDeviceGetStreamPriorityRange(&least, &greatest) == cudaSuccess;
+    cudaLaunchAttributeValue v{};
+    v.priority = ranged ? greatest : 0;
+    size_t raised = 0;
+    for (cudaGraphNode_t nd : cap_raise_) {
+        if (cudaGraphKernelNodeSetAttribute(nd, cudaLaunchAttributePriority, &v) != cudaSuccess) {
+            (void) cudaGetLastError();
+            break;
+        }
+        ++raised;
+    }
+    cap_raise_.clear();
+    cap_seen_.clear();
+    cap_graph_ = nullptr;
+    if (raised != 0)
+        basalt::log::info("basalt verify", "graph_prio_raise: %zu GDN/QSA kernel nodes at stream priority %d", raised,
+                     v.priority);
 }
 
 }  // namespace basalt::core

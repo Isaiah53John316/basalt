@@ -157,8 +157,13 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         bool rewound = false;
         if (!ss.kv_disk->prepare_decode_pos(pos0, shapes_of(g).page_size, rewound, err)) return false;
         if (rewound) {
-            for (int64_t j = 0; j < ss.qsa_alloc; ++j)
-                kv_stream_reset(ss.qsa_states[ss.qsa_ord0 + j].map, cs_);
+            for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+                // --exp kv_offload: an in-flight prefetch must land before the reset reuses the map's slots (the
+                // cancel-safe form qsa_state_zero uses); an unrecorded event waits on nothing.
+                const auto& qs = ss.qsa_states[ss.qsa_ord0 + j];
+                if (qs.pf_stream != nullptr) cudaStreamWaitEvent(cs_, (cudaEvent_t) qs.pf_e2, 0);
+                kv_stream_reset(qs.map, cs_);
+            }
         }
     }
     if (!refresh_ar(err) || !capture(T, err) || !capture_commit(err)) return false;

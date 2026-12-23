@@ -33,11 +33,12 @@ void KvBlockCache::insert(const KvBlockKey& key, const KvBlockEntry& e) {
     entries_[key] = e;
 }
 
-const KvBlockEntry* KvBlockCache::find(const KvBlockKey& key, int64_t cell_base) const {
+bool KvBlockCache::find(const KvBlockKey& key, int64_t cell_base, KvBlockEntry& out) const {
     const std::lock_guard<std::mutex> lk(mu_);
     auto it = entries_.find(key);
-    if (it == entries_.end() || it->second.cell_base != cell_base) return nullptr;
-    return &it->second;
+    if (it == entries_.end() || it->second.cell_base != cell_base) return false;
+    out = it->second;   // a copy under the lock: a concurrent replace or clear must not invalidate it
+    return true;
 }
 
 void KvBlockCache::clear_provenance(uint64_t prov) {
