@@ -492,7 +492,7 @@ class EngineBatch:
                         self._check_bdone(slot, f, received, cancel.is_set(), stop_sent or going_solo)
                         # the slot holds the prompt and every token fed (all but the last)
                         self._hold(slot, size() + received - 1 if received else 0, cancelled=cancel.is_set())
-                        if hint and not cancel.is_set() and len(out) > gen0:
+                        if hint and not cancel.is_set() and len(out) > admit0:
                             with self.slot_cv:
                                 if self.gen == slot_gen and self.slot_hints:
                                     self.slot_hints[slot] = hint

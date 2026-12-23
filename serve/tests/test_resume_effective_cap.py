@@ -245,7 +245,7 @@ class ResumeProtocolTests(unittest.TestCase):
         self.assertEqual(eng.last["effective_prompt"], 140)
         self.assertEqual(eng.last["effective_cap"], 8044)
 
-    def slot_run(self, mode, tokens, produced, reason, *, cap=128, soft=None, later=()):
+    def slot_run(self, mode, tokens, produced, reason, *, cap=128, soft=None, later=(), prompt=None):
         eng = _bare_process_engine(batch=2)
         eng.info["continuous"] = 1
         eng.slot_busy[0] = True
@@ -275,8 +275,23 @@ class ResumeProtocolTests(unittest.TestCase):
 
         eng._release_control = handoff
         eng._send = send
-        return eng, eng._generate_batched([1, 2, 3], {"handle": 1, "gen": 1}, 3, cap, {},
+        ids, n = [1, 2, 3], 3
+        if prompt is not None:
+            ids, n = PromptText(ByteTokenizer(), prompt), len(prompt)
+            eng.slot_hints = [None, None]
+            eng.info["slot_context"] = 8192
+        return eng, eng._generate_batched(ids, {"handle": 1, "gen": 1}, n, cap, {},
                                           threading.Event(), None, None, soft)
+
+    def test_long_prompt_hint_after_batch_completion(self):
+        from serve.engine.slots import prompt_hint
+        for length in (4095, 4096):
+            for mode, tokens in ((1, [66, 67]), (2, [65, 66, 67])):
+                with self.subTest(length=length, mode=mode):
+                    text = "x" * length
+                    eng, gen = self.slot_run(mode, tokens, 3, "length", cap=3, prompt=text)
+                    self.assertEqual(list(gen), [65, 66, 67])
+                    self.assertEqual(eng.slot_hints, [None, prompt_hint(text, length)])
 
     def test_slot_completion_counts_its_own_admission_after_control_handoff(self):
         for mode, tokens in ((1, [66, 67]), (2, [65, 66, 67])):
