@@ -220,11 +220,8 @@ void Engine::warm_prompt_path(Session& s) {
     const std::vector<float> usage = drive.d.usage;   // the warm prompts' routing must not seed the first request's adaptation
     // a pass of `n` tokens: only when its cells fit beside the cache as it is (no expert leaves the cache for them)
     const int64_t cells0 = basalt::core::session_kv_cells(slot_state(0));
-    int64_t read_n[2] = {0, 0};
-    int k = 0;
-    const auto pass = [&](int64_t n) {
+    const auto pass = [&](int64_t& n) {
         while (n > 1024 && slot_room_wanted(0, n) > 0) n -= 256;
-        read_n[k++ & 1] = n;
         if (slot_room_wanted(0, n) > 0) return false;
         std::vector<int32_t> ids((size_t) n);
         for (size_t idx = 0; idx < ids.size(); ++idx) {   // repeating cycle so hashed n-grams touch <100 PLE rows
@@ -259,8 +256,13 @@ void Engine::warm_prompt_path(Session& s) {
     // explicit and the auto shapes - it is lower by default, and BASALT_WARM_CHUNK can raise it back
     int64_t chunk = warm_chunk;
     if (o.prefill_auto) chunk = std::min<int64_t>(chunk, 16384);
-    const int64_t n1 = std::min<int64_t>(chunk + 1, cap), n2 = std::min<int64_t>(chunk / 2 + 257, cap);
+    int64_t n1 = std::min<int64_t>(chunk + 1, cap), n2 = std::min<int64_t>(chunk / 2 + 257, cap);
     ple_table.set_cache_insert(false);
+    // Exercise the small prefill just beyond the default verifier cutoff before
+    // READY. Neither large prompt loads all the kernels used by a short turn.
+    int64_t small = basalt::model::flag_default::short_read + 2;
+    const bool warmed_small = df_on && !mtp_on && !multi_gpu && ver.zero_doorbell() &&
+                              o.short_read < small - 1 && small < n1 && small < n2 && pass(small);
     const bool a = pass(n1);
     const bool b = run_two ? pass(n2) : true;
     ple_table.set_cache_insert(true);
@@ -268,12 +270,14 @@ void Engine::warm_prompt_path(Session& s) {
     cudaDeviceSynchronize();
     (void) cudaGetLastError();
     if (run_two)
-        basalt::log::info("basalt serve", "prompt path warmed by two internal prompts of %lld and %lld tokens (%s) in %.1f s",
-                          (long long) read_n[0], (long long) read_n[1], a && b ? "both read" : "one or both skipped",
+        basalt::log::info("basalt serve", "prompt path warmed by two internal prompts of %lld and %lld tokens (%s), short warmup %lld tokens in %.1f s",
+                          (long long) n1, (long long) n2, a && b ? "both read" : "one or both skipped",
+                          (long long) (warmed_small ? small : 0),
                           std::chrono::duration<double>(Clock::now() - t0).count());
     else
-        basalt::log::info("basalt serve", "prompt path warmed by one internal prompt of %lld tokens (%s) in %.2f s",
-                          (long long) read_n[0], a ? "read" : "skipped",
+        basalt::log::info("basalt serve", "prompt path warmed by one internal prompt of %lld tokens (%s), short warmup %lld tokens in %.2f s",
+                          (long long) n1, a ? "read" : "skipped",
+                          (long long) (warmed_small ? small : 0),
                           std::chrono::duration<double>(Clock::now() - t0).count());
 }
 
@@ -352,6 +356,7 @@ basalt::model::Result Session::prepare() {
         if (std::string e; !e_.hold_pool_floor(e)) return {basalt::model::Status::Error, e};
         e_.init_repro_kv_budget();
         e_.state_kv_ceiling();
+        e_.state_tp_vision_room();
     }
     return {};
 }

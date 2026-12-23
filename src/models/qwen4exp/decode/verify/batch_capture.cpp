@@ -178,7 +178,7 @@ bool Verifier::capture_commit_gdn_batch(int R, std::string& err) {
     ga.single_in_place = batch_gdn_in_place(g.n_embd) ? 1 : 0;
     for (int64_t l = lb_; l < le_; ++l) ga.n_layers += is_qsa_layer(g, l) ? 0 : 1;
     ga.conv_only = fold_ != nullptr ? 1 : 0;   // the fold: the kept rows wait in P (gdn_fold.cpp)
-    gdn_commit_layers_seg(ga, cs_, kCommitSegBlocks);
+    gdn_commit_layers_seg(ga, cs_, kCommitSegBlocks, batch_seg_max_);
     if (fold_ != nullptr) fold_record_commit(R, cs_);
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);

@@ -199,7 +199,7 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream, bool chain = 
         std::exit(1);
     }
     std::memcpy(L.tm, maps, sizeof L.tm);
-    L.nu = a.xq != nullptr && a.w_router == nullptr ? CN_MIN_NU : 0;   // whole q8_1 blocks
+    L.nu = up_q8_inline(a) ? CN_MIN_NU : 0;   // whole q8_1 blocks
 #ifdef HC_FUSED_VARIANT
     // two CTAs an SM in the compact 48 KB form (int8-row, no router): the 35-SM class's card fills with them
     const int hc2_mode = (int) basalt::core::exp_flag("hc_2cta", 2);

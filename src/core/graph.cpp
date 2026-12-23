@@ -41,6 +41,8 @@ void CapturedGraph::reset() {
     // destroying it before the event is harmless but destroying it after a spin that was supposed to observe
     // completion would silently become the thing that caused it.  A test that destroys the exec first can
     // wrongly conclude that captured graphs make a doorbell visible and direct launches do not.
+    // Destroying the executable can defer cleanup until outstanding launches complete: callers must order
+    // reuse of captured buffers independently of graph destruction.
     if (exec_) {
         cudaGraphExecDestroy(exec_);
         exec_ = nullptr;
