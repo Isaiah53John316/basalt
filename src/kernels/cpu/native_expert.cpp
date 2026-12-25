@@ -90,10 +90,12 @@ bool kq256_use_type(int type, int nt, bool avx2, bool avx512, bool avxvnni, bool
     // avoiding the per-output-row indirect vec_dot call on the frequent singletons.
     if (nt == 1 && !avx512 && !avxvnni)
         return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
-    if (type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q8_0) return !avx512 && (nt >= 2 || avxvnni || avxvnni_int8);
+    // AVX-512 CPUs also carry AVX-VNNI-INT8, so the multi-token Q5_0/Q8_0 kernel applies there too.
+    if (type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q8_0)
+        return (nt >= 2 || avxvnni || avxvnni_int8) && (!avx512 || avxvnni_int8);
     if (nt < 2 && (avx512 || !avxvnni)) return false;
     if (kq256_kquant(type)) return true;
-    if (type == GGML_TYPE_Q5_1) return !avx512 || nt >= 3;
+    if (type == GGML_TYPE_Q5_1) return !avx512 || nt >= 3 || (nt == 2 && avxvnni_int8);
     return false;
 }
 
