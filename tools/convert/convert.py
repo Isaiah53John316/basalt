@@ -201,8 +201,7 @@ from convert_job import (DryWriter, Job, MTP_LAYER_SECTIONS, die, fingerprint, m
                          mtp_lost_note, source_record)
 from convert_splice import (add_dense_i8, add_dspark, check_dspark, dspark_record, splice_dense_i8,  # noqa: E402
                             splice_experts_mxfp8, splice_head_i8, splice_mtp, splice_one_copy, splice_ple)
-from convert_sources import from_checkpoint, from_exl3, requant_dense  # noqa: E402
-from convert_sources import exl3_meta  # noqa: E402,F401
+from convert_sources import exl3_meta, from_checkpoint, from_exl3, requant_dense  # noqa: E402,F401
 
 
 def json_safe(v):
