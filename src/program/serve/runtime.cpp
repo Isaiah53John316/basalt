@@ -7,6 +7,7 @@
 #include "basalt/platform/cpu.hpp"
 #include "basalt/platform/process.hpp"
 
+#include <array>
 #include <new>
 #include <system_error>
 #include <tuple>
@@ -416,13 +417,14 @@ bool Runtime::ckd_inflight(const void* key) const {
 
 void Runtime::ckd_finish() {
     // every card's key first: a failed part belongs to whichever checkpoint its bytes were saved into
-    std::vector<const void*> keys;
-    if (const void* dst = ckd.pending()) keys.push_back(dst);
-    if (const void* dst = ckd_peer.pending()) keys.push_back(dst);
-    for (int i = 0; i < ckd_further_n; ++i) if (const void* dst = ckd_further[i].pending()) keys.push_back(dst);
+    std::array<const void*, 2 + kFurtherCkpt> keys{};
+    size_t n_keys = 0;
+    if (const void* dst = ckd.pending()) keys[n_keys++] = dst;
+    if (const void* dst = ckd_peer.pending()) keys[n_keys++] = dst;
+    for (int i = 0; i < ckd_further_n; ++i) if (const void* dst = ckd_further[i].pending()) keys[n_keys++] = dst;
     std::string ce;
     bool ok = true;
-    const bool any = !keys.empty();
+    const bool any = n_keys != 0;
     if (ckd.pending() != nullptr) ok = ckd.finish(ce);
     if (ckd_peer.pending()) {
         const basalt::core::OnDevice on(ckd_peer_dev);
@@ -441,7 +443,8 @@ void Runtime::ckd_finish() {
     for (std::vector<ConvCheckpoint>* ch : chains)
         ch->erase(std::remove_if(ch->begin(), ch->end(),
                                  [&](const ConvCheckpoint& k) {
-                                     return std::find(keys.begin(), keys.end(), k.state_a.data()) != keys.end();
+                                     return std::find(keys.begin(), keys.begin() + n_keys, k.state_a.data()) !=
+                                            keys.begin() + n_keys;
                                  }), ch->end());
 }
 
