@@ -13,7 +13,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
+#include <mutex>
 #include <string>
+#include <tuple>
 
 #include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
@@ -148,6 +151,15 @@ private:
     void* workspace_ = nullptr;
     bool external_ = false;
     int device_ = -1;
+
+    // A weight's resident converted copy, so a long prompt's later chunks skip the conversion: Q8_0 planes (q8_multi),
+    // FP16 rows (native), BF16 rows (bf16_w / bf16_rows).  Keyed by the weight pointer, its rows, its K and the form;
+    // freed with the Gemm.  `converted` returns the copy's device pointer (null when the card has no room, and the
+    // caller then converts into the scratch as before) and sets *fresh when this call must run the conversion.
+    enum ConvKind { kConvQ8 = 0, kConvF16, kConvBF16 };
+    void* converted(const void* w, int64_t N, int64_t K, ConvKind kind, bool* fresh);
+    std::map<std::tuple<const void*, int64_t, int64_t, int>, void*> conv_;
+    std::mutex conv_mu_;
 };
 
 

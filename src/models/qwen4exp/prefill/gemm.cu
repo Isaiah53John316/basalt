@@ -472,6 +472,37 @@ Gemm::~Gemm() {
         if (scratch_) cudaFree(scratch_);
         if (workspace_) cudaFree(workspace_);
     }
+    for (auto& kv : conv_) cudaFree(kv.second);
+    conv_.clear();
+}
+
+// A weight's resident converted copy, converted on the first call that asks for it (fresh) and read from memory after.
+// Null when the card has no room: the caller then converts into the scratch as before.
+void* Gemm::converted(const void* w, int64_t N, int64_t K, ConvKind kind, bool* fresh) {
+    *fresh = false;
+    const auto key = std::make_tuple(w, N, K, (int) kind);
+    {
+        std::lock_guard<std::mutex> lk(conv_mu_);
+        const auto it = conv_.find(key);
+        if (it != conv_.end()) return it->second;
+    }
+    const size_t bytes = kind == kConvQ8
+                             ? ((((size_t) N * (size_t) K + 15) & ~size_t(15)) +
+                                ((prefill::q8::scale_plane_bytes(N, K) + 15) & ~size_t(15)))
+                             : (size_t) N * (size_t) K * 2;
+    void* buf = nullptr;
+    if (cudaMalloc(&buf, bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lk(conv_mu_);
+    const auto res = conv_.emplace(key, buf);
+    if (!res.second) {   // another thread won the race: keep its copy, drop ours
+        cudaFree(buf);
+        return res.first->second;
+    }
+    *fresh = true;
+    return buf;
 }
 
 bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes,
@@ -741,10 +772,34 @@ void Gemm::q8_multi(const uint16_t* X, int64_t T, int64_t K, const Q8Out* outs, 
     const auto out_ptr = [&](const Q8Out& o, int64_t r0) {
         return bf ? reinterpret_cast<float*>(static_cast<uint16_t*>(o.Y) + r0) : static_cast<float*>(o.Y) + r0;
     };
+    // up to three outputs' resident planes side by side: one launch, and a repeat chunk reads the planes it already
+    // converted instead of moving them again
+    if (n <= 3) {
+        prefill::q8::Segment sg[3];
+        bool resident = true;
+        for (int i = 0; i < n; ++i) {
+            const Q8Out& o = outs[i];
+            bool fresh = false;
+            void* buf = converted(o.W_blocks, o.N, K, kConvQ8, &fresh);
+            if (buf == nullptr) {
+                resident = false;
+                break;
+            }
+            int8_t* codes = reinterpret_cast<int8_t*>(buf);
+            uint16_t* scales = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(buf) +
+                                                            (((size_t) o.N * (size_t) K + 15) & ~size_t(15)));
+            if (fresh) prefill::q8::from_q8_0(o.W_blocks, 0, o.N, K, codes, scales, stream_);
+            sg[i] = prefill::q8::Segment{codes, o.N, scales, out_ptr(o, 0), o.ldy > 0 ? o.ldy : o.N};
+        }
+        if (resident) {
+            prefill::q8::gemm_segmented(sg, n, K, i8_act_, T, epi, stream_);
+            return;
+        }
+    }
+    // no resident plane (or more than three outputs): the planes in the scratch, side by side when they fit
     const auto plane_bytes = [&](int64_t rows) {
         return (((size_t) rows * (size_t) K + 15) & ~size_t(15)) + ((prefill::q8::scale_plane_bytes(rows, K) + 15) & ~size_t(15));
     };
-    // every output's planes side by side in the scratch when they fit: one launch for up to three outputs
     size_t all = 0;
     for (int i = 0; i < n; ++i) all += plane_bytes(outs[i].N);
     if (n <= 3 && all <= (size_t) scratch_elems_ * sizeof(uint16_t)) {
