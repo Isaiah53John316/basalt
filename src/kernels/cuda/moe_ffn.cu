@@ -85,14 +85,19 @@ __global__ void __launch_bounds__(1024) group_kernel(const int32_t* __restrict__
     __syncthreads();
     for (int i = threadIdx.x; i < pairs; i += blockDim.x) atomicAdd(&cnt[idx[i]], 1);
     __syncthreads();
-    if (threadIdx.x == 0) {
-        int run = 0;
-        for (int e = 0; e < n_expert; ++e) {
-            bounds[e] = run;
-            cur[e] = run;
-            run += cnt[e];
-        }
-        bounds[n_expert] = run;
+    // parallel inclusive prefix of cnt into cur (Hillis-Steele over the block), bounds from the exclusive scan
+    if (threadIdx.x < n_expert) cur[threadIdx.x] = cnt[threadIdx.x];
+    __syncthreads();
+    for (int o = 1; o < n_expert; o <<= 1) {
+        const int32_t add = threadIdx.x >= o ? cur[threadIdx.x - o] : 0;
+        __syncthreads();
+        if (threadIdx.x < n_expert) cur[threadIdx.x] += add;
+    }
+    __syncthreads();
+    if (threadIdx.x < n_expert) {
+        cur[threadIdx.x] -= cnt[threadIdx.x];   // exclusive prefix: where the scatter below starts each expert
+        bounds[threadIdx.x] = cur[threadIdx.x];
+        if (threadIdx.x == n_expert - 1) bounds[n_expert] = cur[threadIdx.x] + cnt[threadIdx.x];
     }
     __syncthreads();
     for (int i = threadIdx.x; i < pairs; i += blockDim.x) {
