@@ -656,6 +656,15 @@ void Gemm::bf16_w(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int
             std::exit(1);
         }
         if (ldy <= 0) ldy = N;
+        // a resident BF16 copy of the 8-bit matrix: a repeat chunk multiplies against it instead of dequantizing again
+        bool fresh = false;
+        void* buf = converted(W, N, K, kConvBF16, &fresh);
+        if (buf != nullptr) {
+            if (fresh) basalt::kernels::hc8_dequant_bf16(v, 0, N, reinterpret_cast<uint16_t*>(buf), stream_);
+            bf16(X, reinterpret_cast<const uint16_t*>(buf), Y, T, N, K, ldy);
+            return;
+        }
+        // no room for the resident copy: the scratch, in row slices
         const int64_t rows = std::min<int64_t>(N, scratch_elems_ / K);
         if (rows <= 0 || scratch_ == nullptr) {
             basalt::log::error("basalt", "prefill gemm: no scratch for an 8-bit matrix (K=%lld)", (long long) K);
@@ -698,7 +707,15 @@ void Gemm::bf16_multi(const uint16_t* X, const BF16Seg* segs, int n, int64_t T, 
 const uint16_t* Gemm::bf16_rows(const uint16_t* W, int64_t N, int64_t K) {
     basalt::kernels::Hc8View v;
     if (!basalt::kernels::hc8_view(W, v) || !v.owned) return W;
-    if (v.rows != N || v.cols != K || scratch_ == nullptr || N * K > scratch_elems_) return nullptr;
+    if (v.rows != N || v.cols != K) return nullptr;
+    // a resident BF16 copy: the rows outlive this product, not just the scratch until the next one
+    bool fresh = false;
+    void* buf = converted(W, N, K, kConvBF16, &fresh);
+    if (buf != nullptr) {
+        if (fresh) basalt::kernels::hc8_dequant_bf16(v, 0, N, reinterpret_cast<uint16_t*>(buf), stream_);
+        return reinterpret_cast<const uint16_t*>(buf);
+    }
+    if (scratch_ == nullptr || N * K > scratch_elems_) return nullptr;
     basalt::kernels::hc8_dequant_bf16(v, 0, N, scratch_, stream_);
     return scratch_;
 }
