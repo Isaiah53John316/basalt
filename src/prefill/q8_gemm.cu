@@ -58,16 +58,8 @@ struct Args {
     Seg seg[MAX_SEG];
     const float* a_scale;
     int nseg, ntok, tok_tiles, total_tiles, k_tiles, k_blocks, a_sc_ld, epi;
-    int epi4;   // the FP32 epilogue may store four columns per lane (every segment 16-byte aligned, ld and rows
-                // multiples of 4); else the two-column store
     int zero;   // 0, unknown to the compiler: the persistent kernel's issue order (persist_stage)
 };
-
-__device__ __forceinline__ uint64_t evict_last_policy() {
-    uint64_t p;
-    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(p));
-    return p;
-}
 
 __device__ __forceinline__ unsigned su(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm2(unsigned& r0, unsigned& r1, unsigned a) {
@@ -286,6 +278,7 @@ void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
     if (full_kt < p.k_tiles) {
         stage.template operator()<2>(full_kt & 1, (unsigned) ((full_kt / 2) & 1));
     }
+    store_tile(p, seg, acc, tok0, row0, t_off, r_off);
 }
 
 // The large shapes: a persistent CTA an SM, looping over 128 x 128 output tiles (the token tiles of eight row tiles at
@@ -809,19 +802,6 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     p.k_blocks = (int) (w_cols >> 5);
     p.a_sc_ld = (int) act_scale_ld(rows);
     p.epi = (int) epi;
-    // the four-column epilogue store needs every segment's rows 16-byte aligned at a multiple-of-4 ld and a
-    // multiple-of-4 row count (the last quad's store stays inside the segment)
-    p.epi4 = 0;
-    if (epi != Epilogue::StoreBF16) {
-        p.epi4 = 1;
-        for (int i = 0; i < nseg; ++i) {
-            const Segment& s = seg[i];
-            if (((uintptr_t) s.dst & 15) != 0 || (s.ld_dst & 3) != 0 || s.rows % 4 != 0) {
-                p.epi4 = 0;
-                break;
-            }
-        }
-    }
     p.zero = 0;
     const unsigned grid = (unsigned) (p.tok_tiles * p.total_tiles);
     if (use_128) {
