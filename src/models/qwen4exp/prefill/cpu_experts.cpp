@@ -101,8 +101,10 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
         const bool per_exp = lay.has_per_expert(l);
         std::shared_ptr<std::vector<kc::NativeFmt>> per_fmts;
         if (per_exp) {
-            per_fmts = std::make_shared<std::vector<kc::NativeFmt>>();
-            per_fmts->reserve((size_t) m.g->n_expert);
+            if (!m.cpu_per_fmts) m.cpu_per_fmts = std::make_shared<std::vector<kc::NativeFmt>>();
+            m.cpu_per_fmts->clear();
+            m.cpu_per_fmts->reserve((size_t) m.g->n_expert);
+            per_fmts = m.cpu_per_fmts;
         }
         for (int32_t e = 0; e < m.g->n_expert; ++e) {
             if (!on_cpu[(size_t) e]) continue;

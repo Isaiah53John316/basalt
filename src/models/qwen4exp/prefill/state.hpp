@@ -136,6 +136,9 @@ struct Prefill::Impl {
     std::vector<uint8_t> cpu_nact;
     std::vector<kernels::cpu::ActQ> cpu_actq;
     std::vector<kernels::cpu::ExpertJobMulti> cpu_jobs;
+    // the CPU jobs' per-expert formats, one buffer reused across layers (the previous layer's job is joined
+    // by finish's cpu_fut.get() before this layer's cpu_start clears it)
+    std::shared_ptr<std::vector<kernels::cpu::NativeFmt>> cpu_per_fmts;
     cudaStream_t cpu_s = nullptr;
     // the live share balance's GPU-work timing pair (recorded around this layer's expert work)
     cudaEvent_t cpu_gev[2] = {};
