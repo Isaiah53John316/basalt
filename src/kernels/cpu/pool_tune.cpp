@@ -55,17 +55,14 @@ void ExpertPool::tune_step(double ms, double bytes) {
 
 void ExpertPool::idle_start(IdleFn fn, void* ctx, int jobs) {
     if (n_ == 1 || fn == nullptr) return;
-    // The gate, because `mode_` is plain and a worker reads it after claiming: a native batch's producer holds the
-    // gate until its last job is done, so with the gate taken here the `mode_ = 7` write below can never race a
-    // worker's successful claim of a NATIVE index (which would then be dispatched through idle_fn_ as a worker
-    // index).  The previous batch's claims are dead when the gate is taken - its finish waited `done == n` before
-    // releasing - and `idle_stop` below kills a live idle batch the same way before the write.
+    // A native batch holds the gate until its last job completes. Drain a previous idle
+    // batch too, before switching to the new callback and publishing the epoch.
     batch_gate_.acquire();
     idle_stop();
     idle_fn_ = fn;
     idle_ctx_ = ctx;
     idle_halt_.store(false, std::memory_order_relaxed);
-    mode_ = 7;
+    mode_.store(7, std::memory_order_relaxed);
     njobs_ = jobs > 0 ? jobs : active_.load(std::memory_order_relaxed);
     begin_batch(njobs_);   // the host does not drain it
     idle_live_ = true;
@@ -89,6 +86,6 @@ void ExpertPool::idle_stop() {
     njobs_ = (int) claimed;
     wait_done((int) claimed);
     idle_live_ = false;
-    mode_ = 0;
+    mode_.store(0, std::memory_order_relaxed);
 }
 }

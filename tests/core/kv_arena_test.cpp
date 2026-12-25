@@ -81,13 +81,15 @@ int main() {
                 !first.bind_budget(budget, err) || !second.bind_budget(budget, err)) return fail("shared base", err);
             if (!second.map(4, err) || budget->device != 3*g || budget->host != 2*g ||
                 budget->peak_host != 2*g || budget->host_mapped != 2*g ||
-                !all(second.array(0), 4*g, 0)) return fail("shared cap", err);
-            if (cudaMemset(second.array(0), 73, 4*g) != cudaSuccess || !all(second.array(0), 4*g, 73))
+                (!all(second.array(0), 2*g, 0) || !all(second.array(0) + 2*g, 2*g, 0))) return fail("shared cap", err);
+            if (cudaMemset(second.array(0), 73, 2*g) != cudaSuccess || cudaMemset(second.array(0) + 2*g, 73, 2*g) != cudaSuccess ||
+                !all(second.array(0), 2*g, 73) || !all(second.array(0) + 2*g, 2*g, 73))
                 return fail("write across device and host");
             if (!first.unmap(0, err) || !second.unmap(2, err) || budget->device != 2*g || budget->host ||
                 !second.map(4, err) || budget->device != 3*g || budget->host != g ||
                 budget->peak_host != 2*g || budget->host_mapped != 3*g ||
-                !all(second.array(0), 2*g, 73) || !all(second.array(0)+2*g, 2*g, 0)) return fail("reuse and reset", err);
+                !all(second.array(0), 2*g, 73) || !all(second.array(0)+2*g, g, 0) || !all(second.array(0)+3*g, g, 0))
+                return fail("reuse and reset", err);
             std::printf("shared budget: %s, mixed range read/write and trim passed\n", budget->info().c_str());
         }
         if (budget->device || budget->host) return fail("shared budget leaked");
@@ -97,11 +99,13 @@ int main() {
             {
                 const basalt::core::KvBudget::MapLimit bound(budget.get(), g);
                 if (!limited.map(3, err) || budget->device != g || budget->host != 2*g ||
-                    !all(limited.array(0), 3*g, 0)) return fail("spill below cap", err);
+                    (!all(limited.array(0), g, 0) || !all(limited.array(0) + g, 2*g, 0))) return fail("spill below cap", err);
             }
             if (budget->room() != 2*g || !limited.map(5, err) || budget->device != 3*g || budget->host != 2*g)
                 return fail("new room after spill", err);
-            if (cudaMemset(limited.array(0), 63, 5*g) != cudaSuccess || !all(limited.array(0), 5*g, 63) ||
+            if (cudaMemset(limited.array(0), 63, g) != cudaSuccess || cudaMemset(limited.array(0) + g, 63, 2*g) != cudaSuccess ||
+                cudaMemset(limited.array(0) + 3*g, 63, 2*g) != cudaSuccess ||
+                !all(limited.array(0), g, 63) || !all(limited.array(0) + g, 2*g, 63) || !all(limited.array(0) + 3*g, 2*g, 63) ||
                 !limited.unmap(0, err) || budget->device || budget->host) return fail("mixed trim", err);
         }
     }

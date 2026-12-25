@@ -407,9 +407,7 @@ int main() {
         ck(cudaMemcpy(h_vh_new.data(), d_vh_new, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
 
         const bool eq_vram = vram_k_ref == vram_k_new && vram_v_ref == vram_v_new;
-        const bool eq_host = std::memcmp(mapped[0], mapped[2], pool_bytes) == 0 &&
-                             std::memcmp(mapped[1], mapped[3], pool_bytes) == 0;
-        for (auto* ptr : mapped) ck(cudaFreeHost(ptr), "free host pool");
+        const bool eq_host = h_kh_ref == h_kh_new && h_vh_ref == h_vh_new;
         const bool eq_stg = stg_k_ref == stg_k_new && stg_v_ref == stg_v_new;
         if (!eq_vram || !eq_host || !eq_stg) {
             std::fprintf(stderr, "FAIL: kv_append_fp4_bf16 differs from fwht256 + kv_append_q4 (vram=%d host=%d stage=%d)\n",
