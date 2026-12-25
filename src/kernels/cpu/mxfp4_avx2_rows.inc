@@ -8,6 +8,8 @@
 // ggml_vec_dot_mxfp4_q8_0: same int32 sums per block, same d_y * e8m0_half scale, same (accum1, accum2) chains, and
 // same final hsum8(accum1 + accum2).
 
+#include "act_prep.hpp"
+
 namespace basalt::kernels::cpu {
 namespace {
 
@@ -279,8 +281,8 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const Swi
     const block_q8_0* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
     const int npairs = n / (2 * QK_MXFP4);
-    TokBuf* tb = tok_buf();
-    prep_tokens<NT>(y, npairs, tb);
+    TokBuf* tb = g_act_prepped ? (TokBuf*) g_act_prepped : tok_buf();
+    if (!g_act_prepped) prep_tokens<NT>(y, npairs, tb);
     float res[2][kMaxT];
     for (int r = r0; r < r1; ++r) {
         const block_mxfp4* wg = (const block_mxfp4*) (blob + (size_t) r * gu_row);
@@ -295,8 +297,8 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* ac
     const block_q8_0* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
     const int npairs = n / (2 * QK_MXFP4);
-    TokBuf* tb = tok_buf();
-    prep_tokens<NT>(y, npairs, tb);
+    TokBuf* tb = g_act_prepped ? (TokBuf*) g_act_prepped : tok_buf();
+    if (!g_act_prepped) prep_tokens<NT>(y, npairs, tb);
     float res[2][kMaxT];
     int r = r0;
     for (; r + 2 <= r1; r += 2) {

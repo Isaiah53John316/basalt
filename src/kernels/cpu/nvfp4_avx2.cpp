@@ -43,4 +43,23 @@ void nvfp4_256_down_rows(const uint8_t* w, size_t row_bytes, int n, float sd, co
     else nvfp4_256_down_rows_base(w, row_bytes, n, sd, act, nt, out, r0, r1);
 }
 
+// Prepare this expert's Q8 activation into the pool's per-expert buffer once, so every row slice reads it through
+// g_act_prepped instead of repacking the same tokens.  The result is ISA-independent.
+void nvfp4_256_prep_act(const void* const* act, int nt, int n, void* buf) {
+    if (nt <= 0) return;
+    const int nb = n / QK_NVFP4;
+    const block_q8_0* const* y = (const block_q8_0* const*) act;
+    TokBuf* tb = (TokBuf*) buf;
+    switch (nt) {
+        case 1: prep_tokens<1>(y, nb, tb); break;
+        case 2: prep_tokens<2>(y, nb, tb); break;
+        case 3: prep_tokens<3>(y, nb, tb); break;
+        case 4: prep_tokens<4>(y, nb, tb); break;
+        case 5: prep_tokens<5>(y, nb, tb); break;
+        case 6: prep_tokens<6>(y, nb, tb); break;
+        case 7: prep_tokens<7>(y, nb, tb); break;
+        default: prep_tokens<8>(y, nb, tb); break;
+    }
+}
+
 }  // namespace basalt::kernels::cpu

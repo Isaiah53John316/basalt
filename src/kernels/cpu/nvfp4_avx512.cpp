@@ -18,6 +18,8 @@
 #include <bit>
 #include <cstring>
 
+#include "act_prep.hpp"
+
 namespace basalt::kernels::cpu {
 namespace {
 
@@ -126,8 +128,8 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg,
     const block_q8_0* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
     const int nb = n / QK_NVFP4;
-    TokBlk* tb = tok_buf();
-    prep_tokens<NT>(y, nb, tb);
+    TokBlk* tb = g_act_prepped ? (TokBlk*) g_act_prepped : tok_buf();
+    if (!g_act_prepped) prep_tokens<NT>(y, nb, tb);
     float res[2][kMaxT];
     for (int r = r0; r < r1; ++r) {
         const block_nvfp4* w[2] = {(const block_nvfp4*) (blob + (size_t) r * gu_row),
@@ -145,8 +147,8 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, float sd, const void*
     const block_q8_0* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
     const int nb = n / QK_NVFP4;
-    TokBlk* tb = tok_buf();
-    prep_tokens<NT>(y, nb, tb);
+    TokBlk* tb = g_act_prepped ? (TokBlk*) g_act_prepped : tok_buf();
+    if (!g_act_prepped) prep_tokens<NT>(y, nb, tb);
     float res[2][kMaxT];
     int r = r0;
     for (; r + 2 <= r1; r += 2) {
@@ -206,6 +208,25 @@ void nvfp4_512_down_rows(const uint8_t* w, size_t row_bytes, int n, float sd, co
             case 7: down_rows<7>(w, row_bytes, n, sd, a, o, r0, r1); break;
             default: down_rows<8>(w, row_bytes, n, sd, a, o, r0, r1); break;
         }
+    }
+}
+
+// Prepare this expert's Q8 activation into the pool's per-expert buffer once, so every row slice reads it through
+// g_act_prepped instead of repacking the same tokens.
+void nvfp4_512_prep_act(const void* const* act, int nt, int n, void* buf) {
+    if (nt <= 0) return;
+    const int nb = n / QK_NVFP4;
+    const block_q8_0* const* y = (const block_q8_0* const*) act;
+    TokBlk* tb = (TokBlk*) buf;
+    switch (nt) {
+        case 1: prep_tokens<1>(y, nb, tb); break;
+        case 2: prep_tokens<2>(y, nb, tb); break;
+        case 3: prep_tokens<3>(y, nb, tb); break;
+        case 4: prep_tokens<4>(y, nb, tb); break;
+        case 5: prep_tokens<5>(y, nb, tb); break;
+        case 6: prep_tokens<6>(y, nb, tb); break;
+        case 7: prep_tokens<7>(y, nb, tb); break;
+        default: prep_tokens<8>(y, nb, tb); break;
     }
 }
 

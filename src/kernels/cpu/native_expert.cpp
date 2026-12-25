@@ -630,4 +630,31 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     }
 }
 
+void native_prep_act(const NativeFmt& f, bool is_gu, const void* const* act, int nt, void* buf) {
+    static const bool avx512 = cpu_avx512_ok();
+    static const bool avx512_novbmi = cpu_avx512_novbmi_ok();
+    static const bool avx2 = cpu_avx2_ok();
+    const int type = is_gu ? f.gu_type : f.d_type;
+    const int n = (int) (is_gu ? f.n_embd : f.n_ff);
+    if (type == GGML_TYPE_MXFP4) {
+        if (avx512_novbmi && mxfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
+            mxfp4_512_prep_act(act, nt, n, buf);
+            return;
+        }
+        if (avx2 && mxfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
+            mxfp4_256_prep_act(act, nt, n, buf);
+            return;
+        }
+    } else if (type == GGML_TYPE_NVFP4) {
+        if (avx512 && nvfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
+            nvfp4_512_prep_act(act, nt, n, buf);
+            return;
+        }
+        if (!avx512 && avx2 && nvfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
+            nvfp4_256_prep_act(act, nt, n, buf);
+            return;
+        }
+    }
+}
+
 }  // namespace basalt::kernels::cpu

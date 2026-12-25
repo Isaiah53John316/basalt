@@ -21,6 +21,8 @@
 #include <cmath>
 #include <cstring>
 
+#include "act_prep.hpp"
+
 namespace basalt::kernels::cpu {
 namespace {
 
@@ -137,8 +139,8 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const Swi
     const block_q8_0* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
     const int npairs = n / (2 * QK_MXFP4);
-    TokPair512* tb = tok_buf();
-    prep_tokens<NT>(y, npairs, tb);
+    TokPair512* tb = g_act_prepped ? (TokPair512*) g_act_prepped : tok_buf();
+    if (!g_act_prepped) prep_tokens<NT>(y, npairs, tb);
     float res[2][kMaxT];
     for (int r = r0; r < r1; ++r) {
         const block_mxfp4* w[2] = {(const block_mxfp4*) (blob + (size_t) r * gu_row),
@@ -153,8 +155,8 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* ac
     const block_q8_0* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
     const int npairs = n / (2 * QK_MXFP4);
-    TokPair512* tb = tok_buf();
-    prep_tokens<NT>(y, npairs, tb);
+    TokPair512* tb = g_act_prepped ? (TokPair512*) g_act_prepped : tok_buf();
+    if (!g_act_prepped) prep_tokens<NT>(y, npairs, tb);
     // R rows a pass (4 for up to 4 tokens, else 2), the next pass's rows prefetched (the last pass's re-touch its own)
     constexpr int R = NT <= 4 ? 4 : 2;
     const auto row = [&](int i) { return (const block_mxfp4*) (w0 + (size_t) i * row_bytes); };
@@ -472,6 +474,25 @@ void mxfp4_512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* 
             case 7: down_rows<7>(w, row_bytes, n, a, o, r0, r1); break;
             default: down_rows<8>(w, row_bytes, n, a, o, r0, r1); break;
         }
+    }
+}
+
+// Prepare this expert's Q8 activation into the pool's per-expert buffer once, so every row slice reads it through
+// g_act_prepped instead of repacking the same tokens.
+void mxfp4_512_prep_act(const void* const* act, int nt, int n, void* buf) {
+    if (nt <= 0) return;
+    const int npairs = n / (2 * QK_MXFP4);
+    const block_q8_0* const* y = (const block_q8_0* const*) act;
+    TokPair512* tb = (TokPair512*) buf;
+    switch (nt) {
+        case 1: prep_tokens<1>(y, npairs, tb); break;
+        case 2: prep_tokens<2>(y, npairs, tb); break;
+        case 3: prep_tokens<3>(y, npairs, tb); break;
+        case 4: prep_tokens<4>(y, npairs, tb); break;
+        case 5: prep_tokens<5>(y, npairs, tb); break;
+        case 6: prep_tokens<6>(y, npairs, tb); break;
+        case 7: prep_tokens<7>(y, npairs, tb); break;
+        default: prep_tokens<8>(y, npairs, tb); break;
     }
 }
 

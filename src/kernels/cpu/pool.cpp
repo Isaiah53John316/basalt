@@ -8,6 +8,7 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx2.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
+#include "act_prep.hpp"
 #include "basalt/kernels/cpu/pool_balance.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
 #include "pool_bufs.hpp"
@@ -755,6 +756,21 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
                 exl3_buf_[(size_t) e]->u_state[t].store(0, std::memory_order_relaxed);
             }
         }
+    }
+    // A batch with an MXFP4 / NVFP4 expert prepares its activation once per expert into act_buf_ instead of per slice.
+    bool any_prep_act = false;
+    for (int e = 0; e < nb && !any_prep_act; ++e) {
+        const NativeFmt& jf = jobs[e].fmt ? *jobs[e].fmt : f;
+        any_prep_act = jf.gu_type == GGML_TYPE_MXFP4 || jf.gu_type == GGML_TYPE_NVFP4 ||
+                       jf.d_type == GGML_TYPE_MXFP4 || jf.d_type == GGML_TYPE_NVFP4;
+    }
+    if (any_prep_act) {
+        if ((int) act_buf_.size() < nb) {
+            const size_t prev = act_buf_.size();
+            act_buf_.resize((size_t) nb);
+            for (size_t i = prev; i < (size_t) nb; ++i) act_buf_[i].reset(new uint8_t[kActPrepBufBytes]);
+        }
+        for (int e = 0; e < nb; ++e) fused_[(size_t) e].gu_act.store(0, std::memory_order_relaxed);
     }
     heavy_prefix_ = 0;
     // Only the sorted single-pool AVX2 path can split a hot prefix. Avoid

@@ -4,6 +4,7 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx2.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
+#include "act_prep.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/cpu/pool_balance.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
@@ -112,7 +113,28 @@ void ExpertPool::native_gu_range(int e, int r0, int r1, int which) {
     }
     float* ff[MAXT];
     for (int t = 0; t < j.nt; ++t) ff[t] = sb.ff[t];
+    // MXFP4 / NVFP4: prepare the input activation once for the expert; the first gate/up part to arrive does it and the
+    // rest read it through g_act_prepped, instead of every slice repacking the same tokens.
+    const void* prepped = nullptr;
+    if (jf.gu_type == GGML_TYPE_MXFP4 || jf.gu_type == GGML_TYPE_NVFP4) {
+        uint8_t* buf = act_buf_[(size_t) e].get();
+        std::atomic<int>& st = fused_[(size_t) e].gu_act;
+        if (st.load(std::memory_order_acquire) == 0) {
+            int expect = 0;
+            if (st.compare_exchange_strong(expect, 1, std::memory_order_acq_rel)) {
+                native_prep_act(jf, true, j.nact, j.nt, buf);
+                st.store(2, std::memory_order_release);
+            }
+        }
+        if (st.load(std::memory_order_acquire) != 2) {
+            YieldSpin spin(kYieldEvery);
+            while (st.load(std::memory_order_acquire) != 2) spin();
+        }
+        prepped = buf;
+    }
+    g_act_prepped = prepped;
     native_gu_rows(jf, j.blob, j.nact, j.nt, ff, r0, r1);
+    g_act_prepped = nullptr;
 }
 
 void ExpertPool::native_down_range(int e, int r0, int r1) {
@@ -159,7 +181,13 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
             return;
         }
     }
+    // MXFP4 / NVFP4: native_quantize prepared the intermediate once for this expert; read it through g_act_prepped.
+    const void* prepped = nullptr;
+    if (!jf.down_sectors && (jf.d_type == GGML_TYPE_MXFP4 || jf.d_type == GGML_TYPE_NVFP4))
+        prepped = act_buf_[(size_t) e].get();
+    g_act_prepped = prepped;
     native_down_rows(jf, j.blob, hq, j.nt, j.out, r0, r1);
+    g_act_prepped = nullptr;
 }
 
 void ExpertPool::gu_rows_done(int e, int r0, int r1, int which) {
@@ -240,6 +268,13 @@ void ExpertPool::native_quantize(int e) {
     if constexpr (platform::kX86) {
         if (jf.down_sectors && nfmt_->down_sectors && sector_plans_)
             for (int t = 0; t < mjobs_[e].nt; ++t) sectors::prepare(sb.hq[t], sector_plans_[e * MAXT + t]);
+    }
+    // MXFP4 / NVFP4 down: prepare the quantized intermediate once here (this runs once per expert, before the ready
+    // store) so the down slices read it through g_act_prepped instead of repacking per slice.
+    if (!jf.down_sectors && (jf.d_type == GGML_TYPE_MXFP4 || jf.d_type == GGML_TYPE_NVFP4)) {
+        const void* hq[MAXT];
+        for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
+        native_prep_act(jf, false, hq, mjobs_[e].nt, act_buf_[(size_t) e].get());
     }
 }
 

@@ -96,4 +96,9 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1);
 
+/// Prepare this expert's Q8 activation once into a kActPrepBufBytes buffer (`is_gu`: the nact input of n_embd, else the
+/// hq intermediate of n_ff), so every row slice reads it through g_act_prepped instead of repacking.  A no-op for the
+/// formats whose rows have no prepared kernel.
+void native_prep_act(const NativeFmt& f, bool is_gu, const void* const* act, int nt, void* buf);
+
 }  // namespace basalt::kernels::cpu

@@ -19,6 +19,9 @@ void nvfp4_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
 void nvfp4_256_down_rows(const uint8_t* w, size_t row_bytes, int n, float sd, const void* const* act, int nt,
                          float* const* out, int r0, int r1);
 
+/// Prepare `act` (nt <= 8 tokens of n Q8_0 values) into a kActPrepBufBytes buffer once for the expert's row slices.
+void nvfp4_256_prep_act(const void* const* act, int nt, int n, void* buf);
+
 /// The same two with the rows' dot spelled out, for the tests and benchmarks: `_base` uses `vpsignb` + `vpmaddubsw` +
 /// `vpmaddwd`, `_dpbusd` uses AVX-VNNI `vpdpbusd` (callable only where cpu_avxvnni_ok()), `_vnni` uses AVX-VNNI-INT8
 /// `vpdpbssd` directly on the signed bytes (callable only where cpu_avxvnni_int8_ok()). Every output bit is the same.

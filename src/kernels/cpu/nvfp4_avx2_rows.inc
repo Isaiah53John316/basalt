@@ -12,6 +12,7 @@
 // same two accumulators and the same final reduction, so results are bitwise equal.
 
 #include "nvfp4_activation.hpp"
+#include "act_prep.hpp"
 
 namespace basalt::kernels::cpu {
 namespace {
@@ -203,15 +204,17 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg,
     const block_q8_0* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
     const int nb = n / QK_NVFP4;
-    TokBuf* tb = tok_buf();
-    if constexpr (NT == 1) {
-        // Keep this separate from the down projection and multi-token scratch.
-        alignas(32) static thread_local TokBuf single[kMaxN / 64];
-        tb = single;
-        auto* scope = ActivationScope::current;
-        if (!scope || !scope->hit(y[0], tb, nb)) prep_tokens<1>(y, nb, tb);
-    } else {
-        prep_tokens<NT>(y, nb, tb);
+    TokBuf* tb = g_act_prepped ? (TokBuf*) g_act_prepped : tok_buf();
+    if (!g_act_prepped) {
+        if constexpr (NT == 1) {
+            // Keep this separate from the down projection and multi-token scratch.
+            alignas(32) static thread_local TokBuf single[kMaxN / 64];
+            tb = single;
+            auto* scope = ActivationScope::current;
+            if (!scope || !scope->hit(y[0], tb, nb)) prep_tokens<1>(y, nb, tb);
+        } else {
+            prep_tokens<NT>(y, nb, tb);
+        }
     }
     float res[2][kMaxT];
     for (int r = r0; r < r1; ++r) {
@@ -235,8 +238,8 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, float sd, const void*
     const block_q8_0* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
     const int nb = n / QK_NVFP4;
-    TokBuf* tb = tok_buf();
-    prep_tokens<NT>(y, nb, tb);
+    TokBuf* tb = g_act_prepped ? (TokBuf*) g_act_prepped : tok_buf();
+    if (!g_act_prepped) prep_tokens<NT>(y, nb, tb);
     float res[2][kMaxT];
     int r = r0;
     if constexpr (NT <= 2) {

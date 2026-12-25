@@ -335,6 +335,7 @@ private:
     struct alignas(64) FusedExpert {
         std::atomic<int> gu_left{0};
         std::atomic<int> ready{0};
+        std::atomic<int> gu_act{0};   // 0: gate/up activation not yet prepared, 1: being prepared, 2: ready in act_buf_
     };
     std::unique_ptr<FusedExpert[]> fused_;
     // A batch whose experts are all STQ on both projections, with the same shapes in whole 128-row blocks
@@ -390,6 +391,7 @@ private:
     std::vector<SplitBufMulti> split_multi_;
     struct Exl3PoolBuf;
     std::vector<std::unique_ptr<Exl3PoolBuf>> exl3_buf_;   ///< lazy once-per-expert prepped Exl3Act cache (empty for non-EXL3/STQ)
+    std::vector<std::unique_ptr<uint8_t[]>> act_buf_;      ///< lazy once-per-expert prepared Q8 activation for MXFP4/NVFP4 rows
     PoolAffinity affinity_ = PoolAffinity::All;
     CpuTopology topo_;
 };
