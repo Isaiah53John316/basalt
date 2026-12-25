@@ -373,8 +373,9 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
     }
     if (f.n_ffk > f.n_ff) {   // the padded columns' zeros
         thread_local std::vector<float> hk;
-        hk.assign((size_t) f.n_ffk, 0.f);
+        hk.resize((size_t) f.n_ffk);
         std::memcpy(hk.data(), h, (size_t) f.n_ff * sizeof(float));
+        std::memset(hk.data() + f.n_ff, 0, (size_t) (f.n_ffk - f.n_ff) * sizeof(float));
         quantize_act(f.d_act, hk.data(), dst, f.n_ffk);
         return;
     }
