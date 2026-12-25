@@ -128,6 +128,7 @@ struct Prefill::Impl {
     std::vector<int32_t> bounds_host;
     std::unique_ptr<mmq::Context> mmq_ctx;
     std::vector<int32_t> ids_host, slot_host, src_host, cnt, off;
+    std::vector<int32_t> fill;   // group()'s per-expert write cursor, reused across layers instead of per call
     // The pinned inputs are free for CPU results once every selected row has been quantized.
     float* cpu_rows = nullptr;
     size_t cpu_rows_n = 0;
