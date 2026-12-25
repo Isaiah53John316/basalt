@@ -457,7 +457,11 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
                 if (t < T) *cluster->map_shared_rank(&sm.wsum[t][rank], r) = v;
             }
         }
-        cluster->sync();
+        // The wsum slots above were written into every rank's shared memory by map_shared_rank; publish them with a
+        // release and ACQUIRE the cluster barrier so the norm's reads observe them.  A bare cluster.sync() waits
+        // relaxed (barrier.cluster.wait without .acquire), so a rank could read another's wsum before it lands.
+        asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+        asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
         stamp(a, 7);
 
         // ---- the gated RMS norm and the q8_1 of the output: one warp, one q8_1 block per token

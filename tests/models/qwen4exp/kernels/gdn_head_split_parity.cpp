@@ -333,11 +333,36 @@ long long check_mapped(const Card& whole, const GdnHeadSlice& g, int T, const st
         const auto mg = pack_rows(down(ga, (size_t) T * HV), HV, v1, T), mb = pack_rows(down(be, (size_t) T * HV), HV, v1, T);
         const auto my = down((const uint8_t*) y, yb);
         const size_t c = (size_t) g.c(), nv = (size_t) g.nv();
-        d += diff_slice(wh.data(), C * 4, mh.data(), c * 4, 4, qr, T);
-        d += diff_slice(wq.data(), C * 4, mq.data(), c * 4, 4, qr, T);
-        d += diff_slice(wg.data(), HV * 4, mg.data(), nv * 4, 4, v1, T);
-        d += diff_slice(wb.data(), HV * 4, mb.data(), nv * 4, 4, v1, T);
-        d += diff_slice(wy.data(), (ZV / 32) * Q81, my.data(), (zv / 32) * Q81, Q81, vb, T);
+        const long long dh = diff_slice(wh.data(), C * 4, mh.data(), c * 4, 4, qr, T);
+        const long long dq = diff_slice(wq.data(), C * 4, mq.data(), c * 4, 4, qr, T);
+        const long long dg = diff_slice(wg.data(), HV * 4, mg.data(), nv * 4, 4, v1, T);
+        const long long db = diff_slice(wb.data(), HV * 4, mb.data(), nv * 4, 4, v1, T);
+        const long long dy = diff_slice(wy.data(), (ZV / 32) * Q81, my.data(), (zv / 32) * Q81, Q81, vb, T);
+        d += dh + dq + dg + db + dy;
+        if (dh | dq | dg | db | dy)
+            std::printf("    mapped DIFF split=%d k0=%d nk=%d T=%d: h %lld qkv %lld gate %lld beta %lld yq %lld\n",
+                        split, g.k0, g.nk, T, dh, dq, dg, db, dy);
+        if (dy) {
+            const size_t sl_row = (zv / 32) * Q81;
+            std::vector<uint8_t> gg(sl_row);
+            int ft = -1, fb = -1;
+            for (int t = 0; t < T && ft < 0; ++t) {
+                basalt::core::gdn_gather_rows(wy.data() + (size_t) t * (ZV / 32) * Q81, Q81, vb, gg.data());
+                const uint8_t* bb = my.data() + (size_t) t * sl_row;
+                for (size_t i = 0; i < sl_row; ++i)
+                    if (gg[i] != bb[i]) { ft = t; fb = (int) (i / Q81); break; }
+            }
+            std::printf("    yq first diff: token %d block %d head %d rank %d\n", ft, fb, fb / 4, fb % 4);
+            const uint8_t* mblk = my.data() + (size_t) ft * sl_row + (size_t) fb * Q81;   // mapped block
+            const uint8_t* wblk = gg.data() + (size_t) fb * Q81;                           // whole block (gathered)
+            const float md = basalt::fp16_to_fp32(basalt::read_u16(mblk));
+            const float wd = basalt::fp16_to_fp32(basalt::read_u16(wblk));
+            int fq = -1;
+            for (int j = 4; j < Q81; ++j)
+                if (mblk[j] != wblk[j]) { fq = j; break; }
+            std::printf("    block scale ds: mapped %.6g whole %.6g; first qs diff at byte %d (mapped %d whole %d)\n", md, wd, fq,
+                        fq < 0 ? 0 : (int) mblk[fq], fq < 0 ? 0 : (int) wblk[fq]);
+        }
     }
     if (std::memcmp(down(whole.state, st0.size()).data(), st0.data(), st0.size() * 4) != 0) {
         std::printf("    state written in place\n");
