@@ -781,29 +781,33 @@ void Gemm::q8_multi(const uint16_t* X, int64_t T, int64_t K, const Q8Out* outs, 
     const auto out_ptr = [&](const Q8Out& o, int64_t r0) {
         return bf ? reinterpret_cast<float*>(static_cast<uint16_t*>(o.Y) + r0) : static_cast<float*>(o.Y) + r0;
     };
-    // up to three outputs' resident planes side by side: one launch, and a repeat chunk reads the planes it already
-    // converted instead of moving them again
-    if (n <= 3) {
+    // resident planes, up to three outputs per launch: a repeat chunk reads the planes it already converted instead of
+    // moving them again.  Residency is decided for every output before any launch, so an Add epilogue cannot run half
+    // the outputs resident and half again from the scratch.
+    void* bufs[8];
+    bool fresh[8];
+    bool resident = n <= 8;
+    for (int i = 0; i < n && resident; ++i) {
+        bufs[i] = converted(outs[i].W_blocks, outs[i].N, K, kConvQ8, &fresh[i]);
+        if (bufs[i] == nullptr) resident = false;
+    }
+    if (resident) {
         prefill::q8::Segment sg[3];
-        bool resident = true;
+        int ng = 0;
         for (int i = 0; i < n; ++i) {
             const Q8Out& o = outs[i];
-            bool fresh = false;
-            void* buf = converted(o.W_blocks, o.N, K, kConvQ8, &fresh);
-            if (buf == nullptr) {
-                resident = false;
-                break;
-            }
-            int8_t* codes = reinterpret_cast<int8_t*>(buf);
-            uint16_t* scales = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(buf) +
+            int8_t* codes = reinterpret_cast<int8_t*>(bufs[i]);
+            uint16_t* scales = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(bufs[i]) +
                                                             (((size_t) o.N * (size_t) K + 15) & ~size_t(15)));
-            if (fresh) prefill::q8::from_q8_0(o.W_blocks, 0, o.N, K, codes, scales, stream_);
-            sg[i] = prefill::q8::Segment{codes, o.N, scales, out_ptr(o, 0), o.ldy > 0 ? o.ldy : o.N};
+            if (fresh[i]) prefill::q8::from_q8_0(o.W_blocks, 0, o.N, K, codes, scales, stream_);
+            sg[ng++] = prefill::q8::Segment{codes, o.N, scales, out_ptr(o, 0), o.ldy > 0 ? o.ldy : o.N};
+            if (ng == 3) {
+                prefill::q8::gemm_segmented(sg, 3, K, i8_act_, T, epi, stream_);
+                ng = 0;
+            }
         }
-        if (resident) {
-            prefill::q8::gemm_segmented(sg, n, K, i8_act_, T, epi, stream_);
-            return;
-        }
+        if (ng > 0) prefill::q8::gemm_segmented(sg, ng, K, i8_act_, T, epi, stream_);
+        return;
     }
     // no resident plane (or more than three outputs): the planes in the scratch, side by side when they fit
     const auto plane_bytes = [&](int64_t rows) {
