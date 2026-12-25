@@ -11,6 +11,11 @@
 
 namespace basalt::kernels::cpu {
 
+/// --exp numa_place: re-place each group's cores onto the NUMA node that owns its first core, so a worker's
+/// reads of the experts and of its own stack stay on the node its data lives on.  A single-node machine gets
+/// the plan back.  Defined in pool.cpp.
+std::vector<std::vector<int>> numa_local_groups(std::vector<std::vector<int>> plan);
+
 /// Pauses on short waits without reading the clock, then yields the core once every `yield_every` so a worker
 /// preempted behind this spinner is not held up for a full OS scheduler slice.
 template <class Period>

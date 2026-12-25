@@ -15,7 +15,8 @@
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
 #include "basalt/core/diag.hpp"
-#include "basalt/core/kv_block_cache.hpp"
+#include "basalt/log.hpp"
+#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
@@ -209,15 +210,6 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     const bool bulk_d2h = staged && !disk_kv && m.history_copy != nullptr && !st.kv_hybrid &&
                           (p0 % s.page_size == 0) && ((p0 + T) % s.page_size == 0);
     const basalt::kernels::KvHostPools* host_w = (disk_kv || bulk_d2h) ? nullptr : &st.host;
-    // --kv-block-share: exact-position prefix reuse.  Hash the chunk's whole, page-aligned token blocks;
-    // a cached block at the same absolute position with the same provenance is copied byte-for-byte over
-    // this chunk's results after the append - identical KV without trusting the projection's rounding.
-    // The layer is part of the key: this QSA state's blocks are only ever reused by this QSA state.
-    const uint64_t kv_prov = owner.kv_provenance();
-    auto shared_entry = [&](int64_t page, basalt::core::KvBlockEntry& out) -> bool {
-        const uint64_t h = basalt::core::kv_block_hash(tokens + (page * s.page_size - p0), s.page_size);
-        return basalt::core::KvBlockCache::instance().find({h, kv_prov, (int) qsa_index}, page * s.page_size, out);
-    };
     if (m.qsa_bf16) {   // the default int8 / FP16 KV or NVFP4
         if (st.kv_fp4)
             basalt::kernels::kv_append_fp4_bf16(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kb, m.Vb, s, m.cs,
@@ -251,67 +243,96 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
                       host_w, staged ? &m.stage : nullptr, (int) s.n_head_kv);
     }
-    // --kv-block-share: overwrite the reused pages with the cached bytes (bitwise identical: same tokens,
-    // same position, same provenance).  Register this chunk's fresh pages as reuse sources.
-    if (owner.kv_block_share()) {
-        for (int64_t b = p0 / s.page_size; b * s.page_size < p0 + T; ++b) {
-            if (b * s.page_size < p0 || b * s.page_size + s.page_size > p0 + T) continue;
-            // the host mirror of the table (never the device pointer); a streamed table is the kernel's to write,
-            // so reuse reads it only in resident mode
-            const int32_t phys = st.kv_mode == 0 ? st.page_table_host[(size_t) b] : -1;
-            if (phys < 0) continue;
-            basalt::core::KvBlockEntry e;
-            if (shared_entry(b, e) && e.src_addr != nullptr) {
-                const int64_t stride_k = s.n_head_kv * s.page_size;
-                auto copy_page = [&](void* dst, const void* src, size_t bytes) {
-                    if (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, cs) != cudaSuccess)
-                        err = "kv-block-share: copying a shared KV page failed";
-                };
-                if (st.kv_hybrid) {
-                    copy_page((uint8_t*) st.k_q + phys * stride_k * s.head_dim, e.src_addr, (size_t) stride_k * s.head_dim);
-                    copy_page((uint8_t*) st.k_scale + phys * stride_k * (s.head_dim / basalt::kernels::KV_Q8_GROUP) * 2,
-                              e.src_addr + (size_t) stride_k * s.head_dim, (size_t) stride_k * (s.head_dim / basalt::kernels::KV_Q8_GROUP) * 2);
-                    copy_page((uint8_t*) st.v_q4 + phys * stride_k * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim),
-                              e.src_addr + (size_t) stride_k * (s.head_dim + s.head_dim / basalt::kernels::KV_Q8_GROUP * 2),
-                              (size_t) stride_k * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim));
-                } else if (st.kv_k8v5) {
-                    const size_t k80 = basalt::kernels::kv_k8v5_key_bytes_per_head((int) s.head_dim);
-                    const size_t v51 = basalt::kernels::kv_k8v5_value_bytes_per_head((int) s.head_dim);
-                    copy_page((uint8_t*) st.k_q80 + phys * stride_k * k80, e.src_addr, stride_k * k80);
-                    copy_page((uint8_t*) st.v_q51 + phys * stride_k * v51, e.src_addr + stride_k * k80, stride_k * v51);
-                } else if (st.kv_q4) {
-                    const size_t q4b = basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
-                    copy_page((uint8_t*) st.k_q4 + phys * stride_k * q4b, e.src_addr, stride_k * q4b);
-                    copy_page((uint8_t*) st.v_q4 + phys * stride_k * q4b, e.src_addr + stride_k * q4b, stride_k * q4b);
-                } else if (st.kv_int8) {
-                    const size_t sc = stride_k * (s.head_dim / basalt::kernels::KV_Q8_GROUP) * 2;
-                    copy_page((uint8_t*) st.k_q + phys * stride_k * s.head_dim, e.src_addr, stride_k * s.head_dim);
-                    copy_page((uint8_t*) st.v_q + phys * stride_k * s.head_dim, e.src_addr + stride_k * s.head_dim, stride_k * s.head_dim);
-                    copy_page((uint8_t*) st.k_scale + phys * sc, e.src_addr + stride_k * s.head_dim * 2, sc);
-                    copy_page((uint8_t*) st.v_scale + phys * sc, e.src_addr + stride_k * s.head_dim * 2 + sc, sc);
-                } else {
-                    const size_t fp16b = stride_k * s.head_dim * 2;
-                    copy_page((uint8_t*) st.k_pool + phys * fp16b, e.src_addr, fp16b);
-                    copy_page((uint8_t*) st.v_pool + phys * fp16b, e.src_addr + fp16b, fp16b);
-                }
-                ss.qsa_states[qsa_index].shared_from[b] = e.source_session;
+    // Only complete text prefixes whose history is known from position zero.
+    // Same stream orders the append, snapshot and restore without a host wait.
+    // A continuation cannot establish prefix identity from its local tokens.
+    if (owner.kv_block_share() && st.kv_mode == 0 && p0 == 0 && run.first_stage &&
+        // Vision also installs an identity position table for text. Actual image reads supply embd_rows.
+        tokens && !owner.embd_rows && !basalt::kernels::cvec().loaded() &&
+        s.page_size > 0 && T >= s.page_size) {
+        const size_t pages = std::min<size_t>({(size_t) (T / s.page_size), st.page_table_host.size(),
+                                               512u / (size_t) s.page_size});
+        if (pages) {
+            const size_t rows = (size_t) s.page_size * s.n_head_kv;
+            const size_t q8 = rows * s.head_dim, scale = q8 / basalt::kernels::KV_Q8_GROUP * 2;
+            const size_t q4 = rows * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+            struct Plane { uint8_t* base; size_t bytes; };
+            Plane planes[4];
+            size_t count = 0, stride = 0;
+            auto add = [&](void* base, size_t bytes) {
+                planes[count++] = {(uint8_t*) base, bytes};
+                stride += bytes;
+            };
+            if (st.kv_hybrid) {
+                add(st.k_q, q8); add(st.k_scale, scale); add(st.v_q4, q4);
+            } else if (st.kv_k8v5) {
+                add(st.k_q80, rows * basalt::kernels::kv_k8v5_key_bytes_per_head((int) s.head_dim));
+                add(st.v_q51, rows * basalt::kernels::kv_k8v5_value_bytes_per_head((int) s.head_dim));
+            } else if (st.kv_q4) {
+                add(st.k_q4, q4); add(st.v_q4, q4);
+            } else if (st.kv_int8) {
+                add(st.k_q, q8); add(st.v_q, q8); add(st.k_scale, scale); add(st.v_scale, scale);
+            } else {
+                add(st.k_pool, q8 * 2); add(st.v_pool, q8 * 2);
             }
-            // register this page as a reuse source for later sessions at the same position
-            const uint64_t h = basalt::core::kv_block_hash(tokens + (b * s.page_size - p0), s.page_size);
-            uint8_t* src = nullptr;
-            if (st.kv_hybrid) src = (uint8_t*) st.k_q + phys * s.n_head_kv * s.page_size * s.head_dim;
-            else if (st.kv_k8v5) src = (uint8_t*) st.k_q80 + phys * s.n_head_kv * s.page_size * basalt::kernels::kv_k8v5_key_bytes_per_head((int) s.head_dim);
-            else if (st.kv_q4) src = (uint8_t*) st.k_q4 + phys * s.n_head_kv * s.page_size * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
-            else if (st.kv_int8) src = (uint8_t*) st.k_q + phys * s.n_head_kv * s.page_size * s.head_dim;
-            else src = (uint8_t*) st.k_pool + phys * s.n_head_kv * s.page_size * s.head_dim * 2;
-            // retain the source page's reservoir handle so its bytes outlive this session's arena (K is array 0
-            // in every KV format; a grouped range spaces logical pages by `page_mul`)
-            basalt::core::KvArena* src_arena = st.kv_arena != nullptr ? st.kv_arena : st.kv_group;
-            basalt::core::KvBlockCache::instance().insert(
-                {h, kv_prov, (int) qsa_index},
-                {src, b * s.page_size, (int64_t) s.page_size, 0,
-                 src_arena != nullptr ? src_arena->res_handle(0, b * st.page_mul) : 0ull,
-                 src_arena != nullptr ? src_arena->reservoir() : nullptr, (int) qsa_index});
+            if (m.prefixes.size() <= (size_t) qsa_index) m.prefixes.resize((size_t) qsa_index + 1);
+            auto& cache = m.prefixes[(size_t) qsa_index];
+            constexpr size_t budget = 16u << 20;
+            const size_t wanted = stride * pages;
+            auto fail = [&](const char* action, cudaError_t rc) {
+                cache.tokens.clear();
+                err = std::string("kv-block-share: ") + action + " at QSA layer " + std::to_string(qsa_index) +
+                      ": " + cudaGetErrorString(rc);
+                return false;
+            };
+            if (!cache.data && wanted && wanted <= budget - m.prefix_bytes) {
+                const auto rc = cudaMallocAsync((void**) &cache.data, wanted, m.cs);
+                if (rc == cudaSuccess) {
+                    cache.capacity = wanted;
+                    m.prefix_bytes += wanted;
+                } else if (rc == cudaErrorMemoryAllocation) {
+                    cache.data = nullptr;
+                    (void) cudaGetLastError(); // no spare VRAM, keep the fresh append
+                } else return fail("allocating snapshot", rc);
+            }
+            const uint64_t prov = owner.kv_provenance();
+            const size_t usable = stride ? std::min(pages, cache.capacity / stride) : 0;
+            size_t valid = 0, reused = 0;
+            bool same = cache.provenance == prov;
+            for (size_t b = 0; b < usable; ++b) {
+                const int32_t phys = st.page_table_host[b];
+                if (phys < 0 || phys != (int64_t) b * st.page_mul) break;
+                const size_t end = valid + s.page_size;
+                same = same && end <= cache.tokens.size() &&
+                       std::equal(tokens + valid, tokens + end, cache.tokens.begin() + valid);
+                if (same) ++reused;
+                valid = end;
+            }
+            // Keep the snapshot plane-major. Each plane needs at most two transfers,
+            // including when the live pool interleaves several layers.
+            size_t offset = 0;
+            const size_t complete = valid / s.page_size;
+            for (size_t i = 0; i < count && complete; ++i) {
+                const auto plane = planes[i];
+                if (!plane.base || st.page_mul < 1) return fail("invalid KV layout", cudaErrorInvalidValue);
+                const size_t width = plane.bytes, pitch = width * st.page_mul;
+                auto* saved = cache.data + offset;
+                if (reused) {
+                    const auto rc = cudaMemcpy2DAsync(plane.base, pitch, saved, width, width, reused,
+                                                      cudaMemcpyDeviceToDevice, m.cs);
+                    if (rc != cudaSuccess) return fail("restoring prefix", rc);
+                }
+                if (complete > reused) {
+                    const auto rc = cudaMemcpy2DAsync(saved + reused * width, width, plane.base + reused * pitch,
+                                                      pitch, width, complete - reused, cudaMemcpyDeviceToDevice, m.cs);
+                    if (rc != cudaSuccess) return fail("saving prefix", rc);
+                }
+                offset += width * (cache.capacity / stride);
+            }
+            cache.tokens.assign(tokens, tokens + valid);
+            cache.provenance = prov;
+            if (qsa_index == 0 && valid)
+                basalt::log::info("basalt prefix", "first QSA layer: %zu complete pages, %zu reused", valid / s.page_size, reused);
         }
     }
     if (disk_kv) {

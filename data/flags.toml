@@ -75,7 +75,7 @@ kv-resident.help = "KV streaming: keep N cells of each QSA layer in VRAM (min 20
 kv-resident.doc = {type = "cells (Flash-Next and Qwen4-35B-A3B: min 20,480; from 10 verify rows, 2,056 cells a row) or `0`", default = "0", text = "Qwen3.8-Flash-Next, Qwen4-35B-A3B and Qwen3.8-27B. Keep N cells of KV in VRAM and the rest in pinned RAM. Flash-Next and Qwen4-35B-A3B: each slot streams its own K/V this way; `int8`, `k8v5` and `nvfp4` slots share batch windows, and the output is bitwise the resident cache's. Qwen3.8-27B: each attention layer keeps its first N positions on the card and every decoded token reads the rest over the bus, so decode slows with each one ([guide](../models/qwen38-27b.md#memory)); output is unchanged."}
 kv-block-share.flag = {models = ["qwen4exp"]}
 kv-block-share.help = "reuse exact-position prefix KV blocks across sessions"
-kv-block-share.doc = {type = "flag", default = "off", text = "Qwen4-35B-A3B. Reuses precomputed KV for prompt prefixes shared with earlier sessions at identical absolute positions. Exact reuse is bitwise; divergent writes copy-on-write."}
+kv-block-share.doc = {type = "flag", default = "off", text = "Qwen4-35B-A3B. Shares a private snapshot of complete text prefix pages across requests on the same prefill engine. Up to 512 initial tokens and 16 MiB per engine. Continuations and media keep their freshly computed pages."}
 
 kv-disk.flag = {value = "DIR", type = "string", models = ["qwen4exp"]}
 kv-disk.help = "disk-backed INT8 KV streaming: store committed K/V blocks in DIR instead of\nholding the full K/V in RAM (requires --kv int8, explicit --kv-resident N\nabove the window's minimum, single active conversation)"

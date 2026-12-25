@@ -39,6 +39,9 @@ void Prefill::release() {
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
     if (impl_->copy) cudaStreamSynchronize(impl_->copy);
     if (impl_->history_copy) cudaStreamSynchronize(impl_->history_copy);
+    for (auto& prefix : impl_->prefixes) if (prefix.data) cudaFree(prefix.data);
+    impl_->prefixes.clear();
+    impl_->prefix_bytes = 0;
     impl_->history_busy = false;
     if (impl_->cpu_s) cudaStreamSynchronize(impl_->cpu_s);
     impl_->peer_stage.release();

@@ -33,6 +33,15 @@ inline void tp_amax_exchange(void* user, float* buf, int64_t n, void* stream) {
 }
 
 struct Prefill::Impl {
+    // Stream-owned snapshots. Never retain another session's virtual page addresses.
+    struct Prefix {
+        uint8_t* data = nullptr;
+        size_t capacity = 0;
+        uint64_t provenance = 0;
+        std::vector<int64_t> tokens;
+    };
+    std::vector<Prefix> prefixes;
+    size_t prefix_bytes = 0;
     const core::WeightTable* wt = nullptr;
     const core::ModelGeometry* g = nullptr;
     core::SessionState* ss = nullptr;
