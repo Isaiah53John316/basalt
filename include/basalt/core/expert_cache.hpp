@@ -258,7 +258,6 @@ public:
     /// `pinned_src`: as `fill_slot`'s - a device alias of a registered RAM-tier span, D2D when non-null.
     bool fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0,
                           const uint8_t* pinned_src = nullptr);
-    bool fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0);
     /// `fill_slot_queued` for a list of (layer * n_expert + expert, slot): the blobs that left RAM are read side by side
     /// first, so no copy waits for its pages one fault at a time.  `src` keeps its blobs in place during the call.
     bool refill_queued(ExpertSource& src, const std::vector<std::pair<int32_t, int32_t>>& fills, std::string& err);

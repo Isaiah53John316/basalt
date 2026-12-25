@@ -255,8 +255,6 @@ unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
     return map_backing(va, bytes, out_of_memory, false);
 }
 
-unsigned long long map_host(uint8_t* va, uint64_t bytes) {
-    return map_backing(va, bytes, nullptr, true);
 unsigned long long map_host(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
     if (out_of_memory) *out_of_memory = false;
     const Fns& v = fns();

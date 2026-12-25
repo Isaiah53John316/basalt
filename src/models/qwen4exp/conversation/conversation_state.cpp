@@ -1,5 +1,6 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
+#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "conversation_checked.hpp"
 
 #include <algorithm>
@@ -485,7 +486,7 @@ DeviceConversation& DeviceConversation::operator=(DeviceConversation&& o) noexce
     if (mem) cudaFree(mem);
     live = std::move(o.live);
     checkpoints = std::move(o.checkpoints);
-    cvec = o.cvec;
+    adapter = o.adapter;
     from_slot = o.from_slot;
     mem = std::exchange(o.mem, nullptr);
     sizes = std::move(o.sizes);
@@ -535,7 +536,7 @@ bool conversation_device_save(DeviceConversation& image, const ConversationView&
     out.checkpoints = view.checkpoints;
     out.live.ids = view.ids;
     out.live.imgs = view.images;
-    out.cvec = view.cvec;
+    out.adapter = view.adapter;   // the pool matches a park by the adapter the session ran with
     out.layer_lo = ss.layer_lo;
     out.layer_hi = ss.layer_hi;
     image = std::move(out);

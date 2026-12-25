@@ -27,7 +27,7 @@ public:
 
     /// Resolve the selected chain again before copying. A length alone cannot identify a conversation.
     const basalt::core::DeviceConversation* resolve(const basalt::core::ConversationCheckpoint& chain,
-                                                     bool cvec, int64_t tokens) const;
+                                                     uint64_t adapter, int64_t tokens) const;
 
     /// Park `image`, dropping the oldest entries until its bytes fit beside `held` (the live conversation's own VRAM);
     /// false when even an empty pool cannot hold it, or its layout is wrong.  `evictions` returns how many left.
@@ -36,7 +36,7 @@ public:
     /// The longest pooled prefix for the request's tokens and images: its entry, the tokens it covers and whether that
     /// is the conversation's live state.  `tokens` 0 when nothing qualifies.
     Match best(const std::vector<int32_t>& prompt, const std::vector<basalt::core::ConversationImageKey>& images,
-               bool cvec) const;
+               uint64_t adapter) const;
 
     /// Evict the oldest conversations until at least `need` bytes are free; returns what was freed.
     size_t evict_for(size_t need);

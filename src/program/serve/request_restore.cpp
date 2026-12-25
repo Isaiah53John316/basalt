@@ -444,8 +444,8 @@ Flow Request::restore() {
     // Pick only after admission and the other tiers. Do not overwrite the outgoing state before parking it.
     basalt::model::ModelSession::VramPoolMatch pool_match;
     if (runtime_.o.conversation_vram && !incoming && slot_source < 0 && runtime_.o.prompt_cache > 0)
-        pool_match = runtime_.slot_session(0).vram_pool_best(ids32, runtime_.req_imgs, want_cvec);
-    const bool from_pool = pool_match.found && pool_match.cvec == want_cvec && pool_match.tokens > resume;
+        pool_match = runtime_.slot_session(0).vram_pool_best(ids32, runtime_.req_imgs, want_adapter);
+    const bool from_pool = pool_match.found && pool_match.adapter == want_adapter && pool_match.tokens > resume;
     const bool untiered = runtime_.bs.size() == 1 && !runtime_.conversations->enabled() && !runtime_.disk.enabled();
     const bool skip_untiered = untiered && incoming && runtime_.live_ok && incoming->adapter == runtime_.adapter_cached &&
         basalt::core::untiered_shares_turn(runtime_.checks, incoming->checkpoints, ids32, runtime_.req_imgs, in_tokens);
@@ -463,7 +463,6 @@ Flow Request::restore() {
             runtime_.live = std::move(live.ids);
             runtime_.live_imgs = std::move(live.imgs);
             runtime_.checks = std::move(checks);
-            runtime_.cvec_cached = pool_match.cvec;
             resume = pool_match.tokens;
             from_live = resume == (int64_t) runtime_.live.size() && starts_with(runtime_.live, runtime_.live_imgs);
             basalt::log::info("basalt serve", "conversation VRAM pool: restored %lld tokens in place", (long long) resume);

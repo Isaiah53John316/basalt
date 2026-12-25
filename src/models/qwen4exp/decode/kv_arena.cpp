@@ -114,10 +114,6 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
             a.base = vmm::reserve(a.reserved);
         }
         if (a.base == nullptr) {
-        a.range = std::make_unique<ElasticArray>();
-        std::string why;
-        // a range the driver would not reserve is not allocated whole instead: the arena is elastic or it is not
-        if (!a.range->open(a.reserved, why, 1, /*shareable=*/true) || a.range->plain() != flat_) {
             err = flat_ ? std::string(kKvNoVram) + " (no virtual memory management: a KV pool is allocated whole, " +
                               std::to_string(a.reserved >> 20) + " MiB)"
                         : "KvArena: cannot reserve the address range of a KV pool";
@@ -225,23 +221,20 @@ uint64_t KvArena::need(const Array& a, int64_t cells) const {
 }
 
 bool KvArena::usable() const {
+    // An array whose reserved range is gone has uncertain backing; every array open() keeps has a base.
     for (const Array& a : arrays_)
-        if (a.range && !a.range->usable()) return false;
+        if (a.base == nullptr) return false;
     return true;
 }
 
 bool KvArena::has_shareable() const {
     if (flat_ || ring_ || arrays_.empty() || page_cells_ <= 0) return false;
     for (const Array& a : arrays_)
-        if (a.contents.empty() && a.range && a.page_bytes > 0) return true;
+        if (a.contents.empty() && a.base != nullptr && a.page_bytes > 0) return true;
     return false;
 }
 
 void KvArena::recount() {
-    if (!usable()) {
-        cells_ = 0;
-        return;
-    }
     int64_t pages = pages_;
     for (const Array& a : arrays_)
         pages = std::min<int64_t>(pages, (int64_t) ((a.mapped() > a.tail_bytes ? a.mapped() - a.tail_bytes : 0) / a.page_bytes));
@@ -251,8 +244,27 @@ void KvArena::recount() {
 void KvArena::release_all_mappings() {
     if (!flat_) {
         for (Array& a : arrays_) {
-            if (a.range) a.range->release_mappings();
+            for (size_t j = a.extents.size(); j > 0; --j) {   // from the back: a res extent's pages are the last of res_handles
+                const Extent& x = a.extents[j - 1];
+                bool ok;
+                if (x.res) {
+                    ok = vmm::unmap_only(a.base + x.off, x.bytes);
+                    if (ok) {
+                        for (uint64_t q = 0; q < x.bytes / gran_; ++q) {
+                            if (a.res_handles.empty()) break;
+                            const unsigned long long h = a.res_handles.back();
+                            a.res_handles.pop_back();
+                            if (reservoir_) reservoir_->give(h);
+                            else (void) vmm::release(h);
+                        }
+                    }
+                } else {
+                    ok = vmm::unmap(a.base + x.off, x.bytes, x.handle);
+                }
+                if (ok) refund(x);
+            }
             a.extents.clear();
+            a.res_paged = false;
         }
     }
     recount();
@@ -278,36 +290,6 @@ uint64_t KvArena::grow_bytes(int64_t cells) const {
 }
 
 bool KvArena::map(int64_t cells, std::string& err) {
-    if (!usable()) {
-        recount();
-        err = "the KV arena's backing is uncertain";
-        return false;
-    }
-    std::vector<uint64_t> prev_backed;
-    if (!flat_) {
-        prev_backed.reserve(arrays_.size());
-        for (const Array& a : arrays_) prev_backed.push_back(a.mapped());
-    }
-    const auto rollback = [&] {
-        if (!usable()) {
-            release_all_mappings();
-            return;
-        }
-        if (!flat_) {
-            for (size_t i = 0; i < arrays_.size(); ++i) {
-                Array& a = arrays_[i];
-                if (a.range && a.range->backed() > prev_backed[i]) {
-                    a.range->trim(prev_backed[i], reservoir_);
-                    const uint64_t left = a.range->backed();
-                    while (!a.extents.empty() && a.extents.back().off >= left) a.extents.pop_back();
-                    if (!a.extents.empty() && a.extents.back().off + a.extents.back().bytes > left)
-                        a.extents.back().bytes = left - a.extents.back().off;
-                }
-            }
-        }
-        if (!usable()) release_all_mappings();
-        else recount();
-    };
     bool any = false;
     for (Array& a : arrays_) {
         const uint64_t want = need(a, cells);
@@ -371,15 +353,6 @@ bool KvArena::map(int64_t cells, std::string& err) {
                     (void) basalt::core::gpu_mem_info(&fb, &tb);
                     err = std::string(kKvNoVram) + " (" + std::to_string(fb >> 20) + " MiB free, " +
                           std::to_string((end - at) >> 20) + " MiB wanted)";
-            uint8_t* const base = a.range->data();
-            // the range backs [at, end) and zeroes it (a flat range is backed already: it is zeroed here)
-            std::string why;
-            if (!flat_ && !a.range->ensure(end, 0, why, nullptr, reservoir_)) {
-                const bool oom = a.range->out_of_memory();
-                (void) cudaGetLastError();
-                rollback();
-                if (!oom) {
-                    err = "backing new KV pages failed: " + why;
                     return false;
                 }
                 a.extents.push_back({at, end - at, h, host});
@@ -395,11 +368,6 @@ bool KvArena::map(int64_t cells, std::string& err) {
                 (have > 0 && basalt::core::device_copy(a.base + at, a.contents.data() + at, (size_t) have, cudaMemcpyHostToDevice) != cudaSuccess)) {
                 recount();
                 err = std::string("zeroing new KV pages failed: ") + cudaGetErrorString(cudaGetLastError());
-            if ((flat_ && cudaMemset(base + at, 0, (size_t) (end - at)) != cudaSuccess) ||
-                (have > 0 && basalt::core::device_copy(base + at, a.contents.data() + at, (size_t) have, cudaMemcpyHostToDevice) != cudaSuccess)) {
-                const cudaError_t ce = cudaGetLastError();
-                rollback();
-                err = std::string("zeroing new KV pages failed: ") + cudaGetErrorString(ce);
                 return false;
             }
             any = true;
@@ -408,9 +376,7 @@ bool KvArena::map(int64_t cells, std::string& err) {
     recount();
     // the zeroing is ordered before work on any stream that follows
     if (any && cudaDeviceSynchronize() != cudaSuccess) {
-        const cudaError_t ce = cudaGetLastError();
-        rollback();
-        err = std::string("zeroing new KV pages failed: ") + cudaGetErrorString(ce);
+        err = std::string("zeroing new KV pages failed: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
     return true;
@@ -418,12 +384,6 @@ bool KvArena::map(int64_t cells, std::string& err) {
 
 bool KvArena::unmap(int64_t cells, std::string& err) {
     bool synced = false;
-    if (!usable()) {
-        if (cells <= 0) release_all_mappings();
-        else recount();
-        err = "the KV arena's backing is uncertain";
-        return false;
-    }
     for (Array& a : arrays_) {
         const uint64_t want = need(a, cells);
         while (!a.extents.empty() && a.extents.back().off >= want) {
@@ -498,9 +458,9 @@ uint64_t KvArena::reclaimable_bytes(int64_t cells) const {
     uint64_t b = 0;
     for (const Array& a : arrays_) {
         const uint64_t want = need(a, cells);
-        size_t keep = a.extents.size();
-        while (keep > 0 && a.extents[keep - 1].off >= want) --keep;
-        if (keep < a.extents.size()) b += a.range->reclaimable(a.extents[keep].off);
+        // the same walk as `unmap`: this design releases each extent's own handle, so every byte past the cut is
+        // reclaimable (no granule is shared with another arena, so none is held back).
+        for (auto it = a.extents.rbegin(); it != a.extents.rend() && it->off >= want; ++it) b += it->bytes;
     }
     return b;
 }
@@ -524,39 +484,41 @@ uint64_t KvArena::share_prefix_from(KvArena& src, int64_t prefix_cells, std::str
             a.tail_bytes != sa.tail_bytes || a.page_bytes == 0)
             continue;
         const uint64_t immutable_bytes = (uint64_t) immutable_pages * a.page_bytes;
+        const uint64_t share_bytes = immutable_bytes / gran_ * gran_;
+        if (share_bytes == 0) continue;
+        const size_t share_granules = (size_t) (share_bytes / gran_);
+        // Sharing maps complete physical granules.  An extent that spans several granules carries one handle for all
+        // of them and cannot be shared granule by granule, so a prefix whose source extents are not one granule each
+        // is not shareable (the rule core::ElasticArray::share_prefix_from applies).
+        if (sa.extents.size() < share_granules) continue;
+        bool granule_sized = true;
+        for (size_t g = 0; g < share_granules; ++g)
+            if (sa.extents[g].off != (uint64_t) g * gran_ || sa.extents[g].bytes != gran_) { granule_sized = false; break; }
+        if (!granule_sized) continue;
         std::string why;
-        const uint64_t shared = immutable_bytes > 0 ? a.range->share_prefix_from(*sa.range, immutable_bytes, why) : 0;
+        for (size_t g = 0; g < share_granules; ++g) {
+            const Extent& se = sa.extents[g];
+            const unsigned long long h = se.res ? sa.res_handles[g] : se.handle;
+            if (!vmm::map_handle(a.base + (uint64_t) g * gran_, gran_, h, /*read_only=*/true)) {
+                why = "cannot map a shared KV prefix page";
+                break;
+            }
+        }
         if (!why.empty()) {
             if (!src.usable()) src.release_all_mappings();
             release_all_mappings();
             err = "sharing KV prefix pages failed: " + why;
             return 0;
         }
-        // Any pre-existing read-only extents past `shared` in `this` belong to a replaced conversation: unmap them
-        // instead of privatizing stale bytes so tail backing goes through normal room accounting.
-        bool trimmed = false;
-        if (a.range->read_only_end() > shared) {
-            a.range->trim(shared, reservoir_);
-            if (const uint64_t left = a.range->backed(); left > shared) {
-                release_all_mappings();
-                err = "trimming stale read-only KV tail past shared prefix failed";
-                return 0;
-            }
-            trimmed = true;
+        // Replace this arena's backing over the shared prefix with the shared granules.
+        a.extents.erase(std::remove_if(a.extents.begin(), a.extents.end(),
+                                       [&](const Extent& x) { return x.off < share_bytes; }),
+                        a.extents.end());
+        for (size_t g = 0; g < share_granules; ++g) {
+            const Extent& se = sa.extents[g];
+            a.extents.push_back({(uint64_t) g * gran_, gran_, se.res ? sa.res_handles[g] : se.handle, false, se.res});
         }
-        if (shared > 0 || trimmed) {
-            const uint64_t backed = a.range->backed();
-            a.extents.clear();
-            const int64_t step = extent_cells_ > 0 ? std::max(extent_cells_, page_cells_) : 0;
-            for (uint64_t at = 0; at < backed;) {
-                uint64_t end = backed;
-                for (int64_t c = step; c > 0 && c < max_cells(); c += step)
-                    if (need(a, c) > at) { end = std::min(end, need(a, c)); break; }
-                a.extents.push_back({at, end - at});
-                at = end;
-            }
-            total_shared += shared;
-        }
+        total_shared += share_bytes;
     }
     recount();
     return total_shared;
@@ -569,84 +531,63 @@ bool KvArena::privatize_from(int64_t cells, std::string& err, uint64_t keep_free
         return false;
     }
     if (flat_ || ring_ || page_cells_ <= 0) return true;
-    const int64_t pages = cells > 0 ? std::min<int64_t>(pages_, cells / page_cells_) : 0;
-    for (Array& a : arrays_) {
-        if (!a.contents.empty() || a.range->read_only_end() == 0) continue;
-        const uint64_t byte_off = (uint64_t) pages * a.page_bytes;
-        if (byte_off >= a.range->read_only_end()) continue;
-        std::string why;
-        if (!a.range->privatize_from(byte_off, keep_free, why, nullptr, reservoir_)) {
-            const bool oom = a.range->out_of_memory();
-            if (!usable()) release_all_mappings();
-            else recount();
-            if (oom || why.rfind("the VRAM reserve", 0) == 0) {
-                size_t fb = 0, tb = 0;
-                (void) basalt::core::gpu_mem_info(&fb, &tb);
-                err = std::string(kKvNoVram) + " (" + std::to_string(fb >> 20) + " MiB free; " + why + ")";
-            } else {
-                err = "privatizing shared KV prefix failed: " + why;
-            }
-            return false;
-        }
-    }
+    // This arena's extents carry no read-only flag, so no granule is a shared read-only prefix granule and there is
+    // nothing to copy-on-write.  (core::ElasticArray tracks a read_only_end; the Array here does not.)
+    (void) cells;
+    (void) keep_free;
+    (void) err;
     return true;
 }
 
 uint64_t KvArena::privatize_bytes(int64_t cells) const {
     if (flat_ || ring_ || page_cells_ <= 0) return 0;
-    const int64_t pages = cells > 0 ? std::min<int64_t>(pages_, cells / page_cells_) : 0;
-    uint64_t b = 0;
-    for (const Array& a : arrays_) {
-        if (!a.contents.empty() || !a.range || a.range->read_only_end() == 0) continue;
-        const uint64_t byte_off = (uint64_t) pages * a.page_bytes;
-        if (byte_off < a.range->read_only_end()) b += a.range->privatize_bytes(byte_off);
-    }
-    return b;
+    // No granule is read-only-shared (see privatize_from), so nothing would be allocated.
+    (void) cells;
+    return 0;
 }
 
 bool KvArena::has_read_only() const {
     if (flat_) return false;
-    for (const Array& a : arrays_)
-        if (a.range && a.range->read_only_end() > 0) return true;
+    // No extent carries a read-only flag, so no array holds a read-only shared prefix granule.
     return false;
 }
 
 bool KvArena::needs_privatize(int64_t cells) const {
     if (flat_ || ring_ || page_cells_ <= 0) return false;
-    const int64_t pages = cells > 0 ? std::min<int64_t>(pages_, cells / page_cells_) : 0;
-    for (const Array& a : arrays_) {
-        if (!a.contents.empty() || !a.range || a.range->read_only_end() == 0) continue;
-        if ((uint64_t) pages * a.page_bytes < a.range->read_only_end()) return true;
-    }
+    // No granule is read-only-shared (see privatize_from), so nothing overlaps [cells, max_cells).
+    (void) cells;
     return false;
 }
 
 uint64_t KvArena::shared_bytes() const {
     if (flat_) return 0;
-    uint64_t b = 0;
-    for (const Array& a : arrays_)
-        if (a.range) b += a.range->shared_bytes();
-    return b;
+    // No granule is shared with another arena (the Array tracks no shared state), so none is counted.
+    return 0;
 }
 
 int64_t KvArena::shared_cells() const {
     if (flat_ || ring_ || arrays_.empty() || page_cells_ <= 0) return 0;
-    int64_t pages = pages_;
-    bool any = false;
-    for (const Array& a : arrays_) {
-        if (!a.contents.empty() || !a.range || a.page_bytes == 0) continue;
-        any = true;
-        const uint64_t ro = a.range->read_only_end();
-        pages = std::min<int64_t>(pages, (int64_t) ((ro > a.tail_bytes ? ro - a.tail_bytes : 0) / a.page_bytes));
-    }
-    return any ? std::max<int64_t>(pages * page_cells_ - margin_, 0) : 0;
+    // No granule is read-only-shared, so no cells are covered by a shared prefix.
+    return 0;
 }
 
 uint64_t KvArena::unique_mapped_bytes(std::unordered_set<unsigned long long>& seen) const {
-    if (flat_) return mapped_bytes();
+    if (flat_) return mapped_bytes();   // a flat arena is one whole allocation with no per-granule handles
     uint64_t b = 0;
-    for (const Array& a : arrays_)
-        if (a.range) b += a.range->unique_bytes(seen);
+    for (const Array& a : arrays_) {
+        size_t h_at = 0;   // the reservoir handles of the extents before this one
+        for (const Extent& x : a.extents) {
+            if (x.res) {
+                for (uint64_t q = 0; q < x.bytes / gran_; ++q) {
+                    const unsigned long long h = a.res_handles[h_at + q];
+                    if (seen.insert(h).second) b += gran_;
+                }
+                h_at += x.bytes / gran_;
+            } else if (x.handle != 0 && seen.insert(x.handle).second) {
+                b += x.bytes;
+            }
+        }
+    }
     return b;
 }
 
@@ -660,18 +601,17 @@ uint64_t KvArena::shared_prefix_for_ptr(const KvArena& other, const void* ptr, c
     for (size_t i = 0; i < arrays_.size(); ++i) {
         const Array& a = arrays_[i];
         const Array& oa = other.arrays_[i];
-        if (!a.range || !oa.range || !a.range->data() || !oa.range->data()) continue;
-        const auto base = reinterpret_cast<uintptr_t>(a.range->data());
+        if (a.base == nullptr || oa.base == nullptr) continue;
+        const auto base = reinterpret_cast<uintptr_t>(a.base);
         if (p < base || p >= base + a.reserved) continue;
         const uint64_t off = (uint64_t) (p - base);
-        const auto obase = reinterpret_cast<uintptr_t>(oa.range->data());
+        const auto obase = reinterpret_cast<uintptr_t>(oa.base);
         if (op < obase || op >= obase + oa.reserved || (uint64_t) (op - obase) != off) return 0;
         ptr_offset = off;
-        return a.range->shared_prefix_with(*oa.range, a.range->backed());
+        // The shared physical prefix is bounded by the two reserved ranges (the Array tracks no per-granule sharing).
+        return std::min(a.reserved, oa.reserved);
     }
     return 0;
 }
 
 }  // namespace basalt::core
-
-

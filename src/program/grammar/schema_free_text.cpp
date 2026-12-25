@@ -409,9 +409,8 @@ std::string free_text_rule(SchemaConverter& c, const ToolForm& form, bool strict
         if (strict) return std::string();
         std::vector<std::string> tags = form.text_never;
         tags.push_back(text_end);
-        return add_free_text_any(c, tags, "free-text-n-", {}, reserve_object, std::string());
+        return add_free_text_any(c, tags, "free-text-n-", {}, reserve_object, std::string(), std::string());
     }
-    const std::string nl_close = "\n" + text_end + "\n";
     if (text_end.empty() || form.param_close != nl_close || param_open.empty() || fn_close.empty())
         return strict ? std::string() : add_free_text(c, text_end, reserve_object);
     // A real value close can be inline as well as on its own line. The output parser ignores intervening whitespace.

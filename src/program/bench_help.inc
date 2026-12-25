@@ -20,10 +20,7 @@
     "                     through the decode path, adaptation off, --spec 5. Alone it runs\n" \
     "                     only the gate; with -p / -t it runs after them\n" \
     "  --kld-base FILE    llama.cpp KL-divergence base for the wikitext KLD gate\n" \
-    "  --kld-t T          tokens per verify window in the wikitext KLD gate (default 3)\n" \
-    "  --seed N           sampling seed (N >= 1) sent with every decode request, so the sampled fixtures\n" \
-    "                     (conv, prose) give the same text on every run; without it each request is seeded\n" \
-    "                     from the clock\n"
+    "  --kld-t T          tokens per verify window in the wikitext KLD gate (default 3)\n"
 #define BASALT_BENCH_HELP_COMMUNITY \
     "  --community        the fixed preset \"community-1\" for the public benchmark table: the three decode\n" \
     "                     fixtures, a 16384-token prefill and a 65536-token prefill, once each, with int8 KV cache\n" \
@@ -46,18 +43,8 @@
     "  --hardware         measure and print this machine's CPU, RAM read speed and, per GPU, PCIe link and\n" \
     "                     host-to-device copy speed (the figures --community records), then exit; no model, no engine\n"
 #define BASALT_BENCH_HELP_ENGINE \
-    "  --model FILE       a .basalt model file\n" \
-    "  --config FILE      read the model, GPUs and engine flags from a single-model serve config (needs Python).\n" \
-    "                     Command-line flags win. Cannot be used with --model, --community or --hardware\n" \
-    "  --gpu A,B,..|all   the GPUs, as for the server and the engine (default: GPU 0 alone); --gpu-mode MODE and\n" \
-    "                     --gpu-share A,B,.. as for the engine (two or more GPUs need a mode; --community takes all three). Every\n" \
-    "                     other --flag is an engine flag, passed on as given (same names as `basalt`; the engine\n" \
-    "                     rejects a bad one at startup); --print-command shows the command and exits\n" \
     "  --engine BIN       engine binary (default: basalt beside this program, else the build's)\n" \
-    "  --set \"F V ...\"    FLAG VALUE pairs that replace or add engine arguments (repeatable)\n" \
-    "  --spec N           speculation window for the engine (--spec N, e.g. 7; also --spec after --); without it\n" \
-    "                     the engine default (speculation with the pack drafter, window 8); --spec 0 is a\n" \
-    "                     plain-decode baseline\n"
+    "  --set \"F V ...\"    FLAG VALUE pairs that replace or add engine arguments (repeatable)\n"
 #define BASALT_BENCH_HELP_OUTPUT \
     "  -o md|json         a markdown table (default), or the full detail as JSON on stdout: per-repetition\n" \
     "                     values, tokens, drafted, accepted, ms/window, verify ms by window width, GPU names,\n" \

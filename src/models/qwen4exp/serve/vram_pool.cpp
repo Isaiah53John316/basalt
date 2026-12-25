@@ -10,10 +10,10 @@
 namespace basalt::models::qwen4exp::serve {
 
 const basalt::core::DeviceConversation* VramConversationPool::resolve(
-    const basalt::core::ConversationCheckpoint& chain, bool cvec, int64_t tokens) const {
+    const basalt::core::ConversationCheckpoint& chain, uint64_t adapter, int64_t tokens) const {
     if (tokens <= 0) return nullptr;
     for (auto it = entries_.rbegin(); it != entries_.rend(); ++it) {
-        if (it->cvec != cvec || it->live.ids != chain.ids || it->live.imgs != chain.imgs) continue;
+        if (it->adapter != adapter || it->live.ids != chain.ids || it->live.imgs != chain.imgs) continue;
         if ((int64_t) chain.ids.size() == tokens) return &*it;
         for (const auto& c : it->checkpoints)
             if (basalt::core::conversation_prefix(c, chain.ids, chain.imgs) == tokens) return &*it;
@@ -38,11 +38,11 @@ bool VramConversationPool::put(basalt::core::DeviceConversation&& image, size_t 
 
 VramConversationPool::Match VramConversationPool::best(const std::vector<int32_t>& prompt,
                                                        const std::vector<basalt::core::ConversationImageKey>& images,
-                                                       bool cvec) const {
+                                                       uint64_t adapter) const {
     Match best;
     for (size_t i = entries_.size(); i-- > 0;) {
         const basalt::core::DeviceConversation& e = entries_[i];
-        if (e.cvec != cvec) continue;
+        if (e.adapter != adapter) continue;
         const int64_t n = basalt::core::conversation_prefix(e.live, prompt, images);
         if (n > best.tokens || (n > 0 && n == best.tokens && !best.live)) best = {&e, n, true};
         for (const auto& c : e.checkpoints) {

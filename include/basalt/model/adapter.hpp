@@ -590,13 +590,13 @@ public:
     virtual bool vram_pool_park(const basalt::core::ConversationView& view, size_t held_bytes, std::string& error) {
         (void) view; (void) held_bytes; (void) error; return false;
     }
-    /// --conversation-vram: the best pooled match for a request's tokens, pictures and cvec (the longest prefix,
+    /// --conversation-vram: the best pooled match for a request's tokens, pictures and adapter (the longest prefix,
     /// checkpoints included): its tokens and the conversation state it restores to. `tokens` 0 when nothing qualifies.
     struct VramPoolMatch { bool found = false; int64_t tokens = 0; basalt::core::ConversationCheckpoint live;
-                           std::vector<basalt::core::ConversationCheckpoint> checks; bool cvec = true; };
+                           std::vector<basalt::core::ConversationCheckpoint> checks; uint64_t adapter = 0; };
     virtual VramPoolMatch vram_pool_best(const std::vector<int32_t>& prompt,
-                                         const std::vector<basalt::core::ConversationImageKey>& images, bool cvec) {
-        (void) prompt; (void) images; (void) cvec; return {};
+                                         const std::vector<basalt::core::ConversationImageKey>& images, uint64_t adapter) {
+        (void) prompt; (void) images; (void) adapter; return {};
     }
     /// --conversation-vram: restore `match` into the session and hand back the conversation state the request goes on
     /// from: its live checkpoint, and its checks (those below the match are the session's own, joined with the image's).

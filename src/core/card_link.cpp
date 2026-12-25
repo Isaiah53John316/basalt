@@ -26,16 +26,6 @@ int card_host_numa_id(int device) {
     return node;
 }
 
-int enable_peer_access(int n, int& tried) {
-    int pairs = 0, prev = 0;
-    tried = 0;
-    cudaGetDevice(&prev);
-    for (int a = 0; a < n; ++a)
-        for (int b = 0; b < n; ++b) {
-            int can = 0;
-            if (a == b || cudaDeviceCanAccessPeer(&can, a, b) != cudaSuccess || !can) {
-                (void) cudaGetLastError();
-                continue;
 namespace detail {
 cudaError_t launch_peer_uva_copy_xor(uint32_t* dst, const uint32_t* src, size_t n_words, uint32_t mask,
                                      cudaStream_t stream);

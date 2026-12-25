@@ -233,9 +233,9 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;
     if (basalt::core::conversation_keeps_latest_turn(checks, kept)) return true;
     // Reuse a covering RAM entry first. Otherwise try a device-to-device park.
-    if (o.conversation_vram && !(conversations->enabled() && conversations->covers_park(live, live_imgs, checks, cvec_cached))) {
+    if (o.conversation_vram && !(conversations->enabled() && conversations->covers_park(live, live_imgs, checks, adapter_cached))) {
         std::string pool_err;
-        const basalt::core::ConversationView view{live, live_imgs, checks, cvec_cached};
+        const basalt::core::ConversationView view{live, live_imgs, checks, adapter_cached};
         if (session().vram_pool_park(view, session().running_bytes(), pool_err)) {
             basalt::log::info("basalt serve", "conversation cache: parked in VRAM (%zu tokens, %.0f MiB)",
                               live.size(), session().running_bytes() / (1024.0 * 1024.0));
@@ -245,7 +245,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
                 live_imgs.clear();
                 checks.clear();
                 live_ok = false;
-                cvec_cached = false;
+                adapter_cached = 0;
             }
             return true;
         }

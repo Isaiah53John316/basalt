@@ -410,30 +410,33 @@ void full_session(int fmt, int mode, int experts) {
         for (int i=1; i<=3; ++i) {
             DeviceConversation entry;
             entry.mem_bytes=10;
+            entry.adapter=7;
             entry.live.ids={1,i==1 ? 2 : 3};
             entry.live.imgs={{0,(uint64_t)i}};
             entry.checkpoints.emplace_back().ids={1};
             entry.checkpoints.back().imgs=entry.live.imgs;
             check(pool.put(std::move(entry),0,evictions),"park equal-length chains");
         }
-        const auto hit=pool.best({1,3,4},{{0,2}},true);
+        const auto hit=pool.best({1,3,4},{{0,2}},7);
         check(hit.live && hit.entry && hit.tokens==2,"select by token and image");
         const auto chain=hit.entry->live;
-        check(pool.resolve(chain,true,2)==hit.entry && !pool.resolve(chain,false,2),"exact chain and control");
-        check(pool.resolve(chain,true,1)==hit.entry && !pool.resolve(chain,true,3),"checkpoint identity");
+        check(pool.resolve(chain,7,2)==hit.entry && !pool.resolve(chain,8,2),"exact chain and adapter");
+        check(pool.resolve(chain,7,1)==hit.entry && !pool.resolve(chain,7,3),"checkpoint identity");
         check(!pool.evict_for(0) && pool.size()==3,"no eviction without pressure");
-        check(pool.evict_for(11)==20 && !pool.resolve(chain,true,2),"evicted match cannot select same-length peer");
+        check(pool.evict_for(11)==20 && !pool.resolve(chain,7,2),"evicted match cannot select same-length peer");
         DeviceConversation short_live;
         short_live.mem_bytes=10;
+        short_live.adapter=7;
         short_live.live.ids={1};
         short_live.live.imgs={{0,3}};
         check(pool.put(std::move(short_live),0,evictions),"park shorter live chain");
         DeviceConversation longer;
         longer.mem_bytes=10;
+        longer.adapter=7;
         longer.live.ids={1,5};
         longer.live.imgs={{0,3}};
         longer.checkpoints.push_back(pool.entries().back().live);
-        check(pool.put(std::move(longer),0,evictions) && pool.best({1,9},{{0,3}},true).live,
+        check(pool.put(std::move(longer),0,evictions) && pool.best({1,9},{{0,3}},7).live,
               "prefer the exact live state over an equally deep newer checkpoint");
         DeviceConversation moved=std::move(dev);
         check(dev.bytes()==0 && moved.bytes()>0,"a device image moves its allocation");

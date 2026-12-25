@@ -175,12 +175,8 @@ protected:
     bool part_checkpoint(int64_t to) const {
         return to == turn_at || to == root_at || to == document_at || to == media_at || to == media_prefix_at ||
                stride_checkpoint(to) || std::binary_search(spread_ats.begin(), spread_ats.end(), to);
-    std::vector<int64_t> shared_at;
-    /// Whether the read stops at `to` to save a conversation checkpoint.
-    bool part_checkpoint(int64_t to) const {
-        return to == turn_at || to == root_at || to == document_at || to == media_at || to == media_prefix_at ||
-               stride_checkpoint(to) || std::binary_search(shared_at.begin(), shared_at.end(), to);
     }
+    std::vector<int64_t> shared_at;
     /// The read's stops inside its long text parts (stride_stops), ascending.
     std::vector<int64_t> stride_at{};
     /// The part being read, between two stops that are no strides.

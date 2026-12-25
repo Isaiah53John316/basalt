@@ -203,18 +203,16 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg,
     const block_q8_0* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
     const int nb = n / QK_NVFP4;
-    TokBlk* tb = tok_buf();
+    TokBuf* tb = tok_buf();
     if constexpr (NT == 1) {
         // Keep this separate from the down projection and multi-token scratch.
-        alignas(32) static thread_local TokBlk single[kMaxN / 64];
+        alignas(32) static thread_local TokBuf single[kMaxN / 64];
         tb = single;
         auto* scope = ActivationScope::current;
         if (!scope || !scope->hit(y[0], tb, nb)) prep_tokens<1>(y, nb, tb);
     } else {
         prep_tokens<NT>(y, nb, tb);
     }
-    TokBuf* tb = tok_buf();
-    prep_tokens<NT>(y, nb, tb);
     float res[2][kMaxT];
     for (int r = r0; r < r1; ++r) {
         const block_nvfp4* w[2] = {(const block_nvfp4*) (blob + (size_t) r * gu_row),

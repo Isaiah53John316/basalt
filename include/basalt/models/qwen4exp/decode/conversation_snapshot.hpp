@@ -143,7 +143,7 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
 struct DeviceConversation {
     ConversationCheckpoint live;   ///< ids and images; the running state is in `mem`
     std::vector<ConversationCheckpoint> checkpoints;
-    bool cvec = true;
+    uint64_t adapter = 0;
     bool from_slot = false;   ///< always false: the cache's slot entries are RAM images
     void* mem = nullptr;
     std::vector<size_t> sizes;   ///< the regions in `mem`, in save order

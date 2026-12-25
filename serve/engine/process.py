@@ -203,7 +203,6 @@ class LiveLimits:
             self.lock.release()
 
 
-class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
 class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EnginePrefixes):
     """The resident engine process. Per-request sampling goes as `k=v` keys between max_new and the ids;
     an absent or zero temperature is greedy and not forwarded."""
