@@ -116,7 +116,7 @@ __device__ __forceinline__ void hc_fused_body(const HcLaunch& L) {
             const bool lst = lst_off + (int) (lst_p + lst_s) <= SMEM_CAP;
             float* const lsm = reinterpret_cast<float*>(smem + lst_off);
             if (tid == 0) {
-                qpeek = *reinterpret_cast<const volatile unsigned*>(&sy->q.v);
+                qpeek = __nv_atomic_load_n(&sy->q.v, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
                 while (ld_acquire(&sy->down.v) < (unsigned) CN_ND) {}
                 if (lst) {
                     asm volatile("fence.proxy.async;" ::: "memory");
@@ -212,9 +212,11 @@ __device__ __forceinline__ void hc_fused_body(const HcLaunch& L) {
     stamp<DBG>(dbg, b, 7, tid);
     if (tid == 0) {
         __threadfence();
-        if (atomicAdd(&sy->exit.v, 1u) == (unsigned) nb - 1) {
-            sy->epoch.v += 1u; sy->q.v = 0; sy->down.v = 0; sy->up.v = 0; sy->exit.v = 0;
+        // Wrap the exit count atomically. Acquire all claims and stage updates
+        // before advancing the tag or recycling this slot's other counters.
+        if (atomicInc(&sy->exit.v, (unsigned) nb - 1) == (unsigned) nb - 1) {
             __threadfence();
+            sy->epoch.v += 1u; sy->q.v = 0; sy->down.v = 0; sy->up.v = 0;
         }
     }
 }

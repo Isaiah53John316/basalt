@@ -83,17 +83,17 @@ bool kq256_kquant(int type) noexcept {
            type == GGML_TYPE_Q6_K;
 }
 
-bool kq256_use_type(int type, int nt, bool avx2, bool avx512, bool avxvnni) noexcept {
+bool kq256_use_type(int type, int nt, bool avx2, bool avx512, bool avxvnni, bool avxvnni_int8) noexcept {
     if (!avx2 || nt <= 0) return false;
     // On AVX2 without VNNI (Comet Lake), use the inlined one-row specialization for
     // the Q4_K/Q5_K/Q6_K projections too. It shares the GGML integer and FMA order,
     // avoiding the per-output-row indirect vec_dot call on the frequent singletons.
     if (nt == 1 && !avx512 && !avxvnni)
         return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
+    if (type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q8_0) return !avx512 && (nt >= 2 || avxvnni || avxvnni_int8);
     if (nt < 2 && (avx512 || !avxvnni)) return false;
     if (kq256_kquant(type)) return true;
     if (type == GGML_TYPE_Q5_1) return !avx512 || nt >= 3;
-    if (type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q8_0) return !avx512;
     return false;
 }
 
@@ -416,6 +416,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     static const bool avx512_novbmi = cpu_avx512_novbmi_ok();
     static const bool avx2 = cpu_avx2_ok();
     static const bool avxvnni = cpu_avxvnni_ok();
+    static const bool avxvnni_int8 = cpu_avxvnni_int8_ok();
     static const bool cpu512 = avx512;
     // only the NVFP4 rows below take the softcapped SwiGLU: a softcapped layer of another type takes the ggml dot
     const bool soft = f.gate_softcap > 0.f || f.up_softcap > 0.f;
@@ -436,8 +437,8 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
             return;
         }
-        if (f.tail == 0 && kq256_use_type(f.gu_type, nt, avx2, avx512, avxvnni) &&
-            kq256_use_type(f.up_type, nt, avx2, avx512, avxvnni)) {
+        if (kq256_use_type(f.gu_type, nt, avx2, avx512, avxvnni, avxvnni_int8) &&
+            kq256_use_type(f.up_type, nt, avx2, avx512, avxvnni, avxvnni_int8)) {
             gu_rows_kq(f, blob, act, nt, ff, r0, r1);
             return;
         }
@@ -464,7 +465,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
         return;
     }
-    if (f.tail == 0 && kq256_use_type(f.gu_type, nt, avx2, avx512, avxvnni)) {
+    if (kq256_use_type(f.gu_type, nt, avx2, avx512, avxvnni, avxvnni_int8)) {
         gu_rows_kq(f, blob, act, nt, ff, r0, r1);
         return;
     }
@@ -554,6 +555,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     static const bool avx512_novbmi = cpu_avx512_novbmi_ok();
     static const bool avx2 = cpu_avx2_ok();
     static const bool avxvnni = cpu_avxvnni_ok();
+    static const bool avxvnni_int8 = cpu_avxvnni_int8_ok();
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles once per block instead of once per token;
     // the ggml dot is single-token.
     if (avx2 && f.d_type == 20 && iq4nl256_fits((int) f.n_ff)) {   // the same rule as the gate/up rows
@@ -566,7 +568,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     }
     const int n = (int) f.n_ff;
     // Multi-token K-quant, Q5_0, Q5_1, and Q8_0 rows amortize weight loads and bit-unpacking across tokens.
-    if (f.tail == 0 && kq256_use_type(f.d_type, nt, avx2, avx512, avxvnni)) {
+    if (kq256_use_type(f.d_type, nt, avx2, avx512, avxvnni, avxvnni_int8)) {
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }

@@ -12,6 +12,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "basalt/program/grammar/tool_form.hpp"
 #include "json_value.hpp"
 
 #include "basalt/program/grammar/tool_form.hpp"

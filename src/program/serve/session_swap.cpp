@@ -93,6 +93,7 @@ bool SessionRuntime::swap_in(int b) {
     if (std::string e; r.ok() && !basalt::core::running_copy_in(rs, sl.swap_state.data(), e)) r = {basalt::model::Status::Error, e};
     if (r.ok()) r = s.running_restored(sl.p, sl.swap_state.data());
     if (r.ok() && (int64_t) sl.ids.size() >= sl.p) r = s.set_history(sl.ids.data(), sl.p);
+    if (r.ok()) s.set_adapter(sl.active_adapter());
     if (!r.ok()) {
         basalt::log::warn("basalt serve", "KV pool: slot %d could not resume (%s)", b, r.message.c_str());
         return false;
@@ -143,6 +144,7 @@ constexpr auto kSwappedRoomGrace = std::chrono::milliseconds(2000);
 bool SessionRuntime::next_batch_window() {
     // The next-decode gap: the wall ms from the last prompt turn's end to this window's entry, stamped for the serve counters.
     if (const double gap = sessions_[(size_t) 0]->take_prefill_turn_gap_ms(); gap >= 0) prefill_next_decode_ms = gap;
+    drain_partial_releases();
     struct InWindow {
         bool& on;
         const bool was;

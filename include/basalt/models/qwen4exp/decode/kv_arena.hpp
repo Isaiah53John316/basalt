@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace basalt::core {
@@ -91,6 +92,10 @@ public:
     bool bind_budget(const std::shared_ptr<KvBudget>& budget, std::string& err);
     uint64_t host_bytes() const { return host_bytes_; }
     bool valid() const { return !arrays_.empty(); }
+    /// False once any underlying range has uncertain backing (failed map, remap, access change, or release).
+    bool usable() const;
+    /// True when this arena holds VMM-backed cache arrays eligible for copy-on-write prefix sharing.
+    bool has_shareable() const;
     /// The ranges are allocated whole (no virtual memory management): `unmap` gives nothing back.
     bool flat() const { return flat_; }
 
@@ -132,6 +137,29 @@ public:
     /// The reservoir handle backing logical page `page` of array `i` (0: the page is not reservoir-backed or not
     /// mapped).  A block-share cache entry retains it so the source page's bytes outlive the source arena.
     unsigned long long res_handle(size_t i, int64_t page) const;
+    /// Physical device bytes `unmap(cells)` would actually free (excludes COW-shared granules still held by another arena).
+    uint64_t reclaimable_bytes(int64_t cells) const;
+    /// Maps complete immutable physical prefix granules of `src` strictly within `[0, prefix_cells)` read-only at the
+    /// same offsets in this arena (zero copy, zero new physical VRAM). Returns total bytes shared across arrays.
+    uint64_t share_prefix_from(KvArena& src, int64_t prefix_cells, std::string& err);
+    /// Ensures all backed granules overlapping `[cells, max_cells)` are privately writable (copy-on-write).
+    bool privatize_from(int64_t cells, std::string& err, uint64_t keep_free = 0);
+    /// Physical bytes `privatize_from(cells)` would allocate for still-shared granules (`use_count > 1`).
+    uint64_t privatize_bytes(int64_t cells) const;
+    /// No-sync check whether any array currently holds read-only shared prefix granules.
+    bool has_read_only() const;
+    /// No-sync check whether any read-only shared prefix granule overlaps `[cells, max_cells)`.
+    bool needs_privatize(int64_t cells) const;
+    /// Total bytes backed by physical granules currently shared with at least one other arena.
+    uint64_t shared_bytes() const;
+    /// Complete cells covered by read-only shared prefix granules across all cache arrays (same min-page basis as cells()).
+    int64_t shared_cells() const;
+    /// Physical bytes mapped by this arena not yet counted in `seen` (inserts their handles into `seen`).
+    uint64_t unique_mapped_bytes(std::unordered_set<unsigned long long>& seen) const;
+    /// If `ptr` lies within one of this arena's arrays and `other_ptr` lies at the same offset in `other`'s matching
+    /// array, returns the shared physical byte prefix `[0, returned)` and sets `ptr_offset`; otherwise 0.
+    uint64_t shared_prefix_for_ptr(const KvArena& other, const void* ptr, const void* other_ptr,
+                                   uint64_t& ptr_offset) const;
 
 private:
     struct Extent { uint64_t off, bytes; unsigned long long handle; bool host = false, res = false; };
@@ -154,6 +182,7 @@ private:
     };
     uint64_t need(const Array& a, int64_t cells) const;
     void recount();
+    void release_all_mappings();
     std::vector<Array> arrays_;
     int64_t pages_ = 0;
     int64_t page_cells_ = 0;
