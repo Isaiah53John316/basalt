@@ -145,13 +145,42 @@ __global__ void __launch_bounds__(256) router_kernel(const float* __restrict__ x
 
 __device__ __forceinline__ float load_y(const float* y, size_t i) { return y[i]; }
 __device__ __forceinline__ float load_y(const __half* y, size_t i) { return __half2float(y[i]); }
+__device__ __forceinline__ void load_y2(const float* y, size_t i, float& a, float& b) {
+    const float2 v = *reinterpret_cast<const float2*>(y + i);
+    a = v.x;
+    b = v.y;
+}
+__device__ __forceinline__ void load_y2(const __half* y, size_t i, float& a, float& b) {
+    const __half2 v = *reinterpret_cast<const __half2*>(y + i);
+    a = __half2float(v.x);
+    b = __half2float(v.y);
+}
 
 template <typename Y>
 __global__ void combine_kernel(uint16_t* __restrict__ resid, const Y* __restrict__ y, const float* __restrict__ wgt,
                                const float* __restrict__ sgate, int ld, const float* __restrict__ shared, int n_used, int hidden) {
     const int t = blockIdx.x;
     const float sg = 1.0f / (1.0f + __expf(-sgate[(size_t) t * ld]));
-    for (int c = threadIdx.x; c < hidden; c += blockDim.x) {
+    // two columns per iteration: the y pair, the residual pair and the shared pair each move as one vector
+    for (int c = threadIdx.x * 2; c + 1 < hidden; c += blockDim.x * 2) {
+        float r0 = 0.0f, r1 = 0.0f;
+        for (int k = 0; k < n_used; ++k) {
+            const float w = wgt[(size_t) t * n_used + k];
+            float a, b;
+            load_y2(y, ((size_t) t * n_used + k) * hidden + c, a, b);
+            r0 += w * a;
+            r1 += w * b;
+        }
+        const size_t at = (size_t) t * hidden + c;
+        const uint32_t rr = *reinterpret_cast<const uint32_t*>(resid + at);
+        const float2 sh = *reinterpret_cast<const float2*>(shared + at);
+        const float x0 = __uint_as_float(rr << 16), x1 = __uint_as_float(rr & 0xFFFF0000u);
+        const uint32_t out = (uint32_t) __bfloat16_as_ushort(__float2bfloat16_rn((x0 + r0) + sg * sh.x)) |
+                             ((uint32_t) __bfloat16_as_ushort(__float2bfloat16_rn((x1 + r1) + sg * sh.y)) << 16);
+        *reinterpret_cast<uint32_t*>(resid + at) = out;
+    }
+    if (threadIdx.x == 0 && (hidden & 1)) {   // an odd hidden leaves one column past the pairs
+        const int c = hidden - 1;
         float routed = 0.0f;
         for (int k = 0; k < n_used; ++k) routed += wgt[(size_t) t * n_used + k] * load_y(y, ((size_t) t * n_used + k) * hidden + c);
         const size_t at = (size_t) t * hidden + c;
