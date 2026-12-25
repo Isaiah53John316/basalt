@@ -311,8 +311,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     const auto c2 = std::chrono::steady_clock::now();
     int njobs = 0;
     const bool per_exp = native && lay.has_per_expert(d.layers);
-    std::vector<NativeFmt> per_fmts;
-    if (per_exp) per_fmts.reserve((size_t) n);
+    d.per_fmts.clear();
+    if (per_exp) d.per_fmts.reserve((size_t) n);
     for (int64_t t = 0; t < n_tok; ++t)
         for (int64_t j = 0; j < k; ++j) {
             const int64_t i = t * k + j;
@@ -371,8 +371,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                         d.fail_expert = e;
                         return;
                     }
-                    per_fmts.push_back(ef);
-                    nj.fmt = &per_fmts.back();
+                    d.per_fmts.push_back(ef);
+                    nj.fmt = &d.per_fmts.back();
                 } else {
                     nj.fmt = nullptr;
                 }

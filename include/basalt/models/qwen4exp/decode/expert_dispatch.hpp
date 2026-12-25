@@ -109,6 +109,9 @@ struct ExpertDispatch {
     std::vector<uint8_t> nact_multi;
     std::vector<basalt::kernels::cpu::ExpertJobMulti> jobs_multi;
     std::vector<int16_t> job_of;
+    /// Per-expert native formats of this window's jobs (only when the pack has per-expert formats); reused
+    /// across layers so the dispatch allocates nothing per layer.
+    std::vector<basalt::kernels::cpu::NativeFmt> per_fmts;
     /// The verify window's GPU plan (VRAM hits + the PCIe share of the misses); `pcie_num`/256 of each layer's distinct
     /// missed experts (the last ones in routing order) are read by the GPU over PCIe.
     GpuPlanSink* plan = nullptr;
