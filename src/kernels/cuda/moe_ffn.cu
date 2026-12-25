@@ -23,10 +23,10 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-// softmax and the n_used largest of a token's logits (a block of 256 threads per token)
+// the n_used largest of a token's logits and their renormalized exponentials (a block of 256 threads per token):
+// exp is monotonic, so selection runs on the logits and the exponentials are taken only for the selected set
 __global__ void top_k_kernel(const float* __restrict__ logits, int ld, int n_expert, int n_used, int32_t* __restrict__ idx,
                              float* __restrict__ wgt) {
-    __shared__ float p[kMaxExperts];
     __shared__ float red[32];
     __shared__ float top_v[kMaxUsed];
     __shared__ int top_i[kMaxUsed];
@@ -43,35 +43,27 @@ __global__ void top_k_kernel(const float* __restrict__ logits, int ld, int n_exp
     m = red[0];
     for (int w = 1; w < nwarps; ++w) m = fmaxf(m, red[w]);
     __syncthreads();
-    float z = 0.0f;
-    for (int i = tid; i < n_expert; i += blockDim.x) {
-        const float v = __expf(l[i] - m);
-        p[i] = v;
-        z += v;
-    }
-    z = warp_sum(z);
-    if (lane == 0) red[warp] = z;
-    __syncthreads();
-    z = 0.0f;
-    for (int w = 0; w < nwarps; ++w) z += red[w];
-    __syncthreads();
-    for (int i = tid; i < n_expert; i += blockDim.x) p[i] /= z;
-    __syncthreads();
-    if (tid < 32) {   // n_used rounds of arg-max over the warp's slice of the probabilities, ties to the lower expert
+    if (tid < 32) {   // n_used rounds of arg-max over the warp's slice of the logits, ties to the lower expert
         float sum = 0.0f;
+        int pick = -1;
         for (int k = 0; k < n_used; ++k) {
-            float bv = -1.0f;
+            float bv = -INFINITY;
             int bi = 0x7FFFFFFF;
             for (int i = lane; i < n_expert; i += 32)
-                if (p[i] > bv) { bv = p[i]; bi = i; }
+                if (i != pick && l[i] > bv) { bv = l[i]; bi = i; }
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) {
                 const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
                 const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
                 if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
             }
-            if (lane == 0) { top_v[k] = bv; top_i[k] = bi; p[bi] = -2.0f; }
-            sum += bv;
+            pick = __shfl_sync(0xffffffffu, bi, 0);   // every lane drops the expert lane 0 took next round
+            if (lane == 0) {
+                const float v = __expf(bv - m);
+                top_v[k] = v;
+                top_i[k] = bi;
+                sum += v;
+            }
             __syncwarp();
         }
         if (lane == 0) {
