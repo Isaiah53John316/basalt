@@ -718,6 +718,15 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         q8_multi(X, T, K, &o, 1, beta != 0.0f ? prefill::q8::Epilogue::Add : prefill::q8::Epilogue::Store);
         return;
     }
+    // a resident FP16 copy of the weight: a long prompt's later chunks multiply against it instead of dequantizing again
+    bool fresh = false;
+    void* buf = converted(W_blocks, N, K, kConvF16, &fresh);
+    if (buf != nullptr) {
+        if (fresh) basalt::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, reinterpret_cast<uint16_t*>(buf), stream_);
+        f16(X, reinterpret_cast<const uint16_t*>(buf), Y, T, N, K, ldy, beta);
+        return;
+    }
+    // no room for the resident copy: the scratch, in row slices when it cannot hold the whole weight at once
     if (N * K > scratch_elems_) {
         // Too large for the scratch at once: in row slices.
         const int64_t rows = scratch_elems_ / K;
