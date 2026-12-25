@@ -143,10 +143,26 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
             const auto t0 = Clock::now();
             if (cudaStreamSynchronize(m.cpu_s) != cudaSuccess) return false;
             // Each input may feed several jobs. Finish all quantization before any job writes back to cpu_rows.
-            for (size_t i = 0; i < inputs; ++i) {
-                const float* x = m.cpu_rows + i * N;
-                if (q2) kc::act_quant_any(x, (int) N, m.cpu_actq[i]);
-                else kc::native_quant_act(cf, x, m.cpu_nact.data() + i * act_stride);
+            // The rows are independent, so shard the range: shard 0 runs here, the rest on async workers.
+            const auto quant_part = [&](size_t a, size_t b) {
+                for (size_t i = a; i < b; ++i) {
+                    const float* x = m.cpu_rows + i * N;
+                    if (q2) kc::act_quant_any(x, (int) N, m.cpu_actq[i]);
+                    else kc::native_quant_act(cf, x, m.cpu_nact.data() + i * act_stride);
+                }
+            };
+            constexpr size_t kPerThread = 512;
+            const int nt = (int) std::clamp((inputs + kPerThread - 1) / kPerThread, (size_t) 1, (size_t) 8);
+            if (nt == 1) {
+                quant_part(0, inputs);
+            } else {
+                std::vector<std::future<void>> fut;
+                fut.reserve((size_t) nt - 1);
+                for (int w = 1; w < nt; ++w)
+                    fut.push_back(std::async(std::launch::async, quant_part, inputs * (size_t) w / (size_t) nt,
+                                             inputs * (size_t) (w + 1) / (size_t) nt));
+                quant_part(0, inputs / (size_t) nt);
+                for (std::future<void>& f : fut) f.get();
             }
             owner.cpu_pool_->run_split_multi_native(cf, m.cpu_jobs.data(), (int) m.cpu_jobs.size());
             cpu_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
