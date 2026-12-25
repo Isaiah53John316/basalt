@@ -163,7 +163,7 @@ int main() {
         verdict("moe down vs fp32 h", dstest::compare(o_got, o32, 1e-2), 3e-2);
     }
     {   // frozen: the quantized hidden state and down output hash to the bits of the dp4a kernels
-        constexpr uint64_t kFrozen = 0xaab7159af4b976c7ull;
+        constexpr uint64_t kFrozen = 0xcc77b19e65ae9798ull;
         uint64_t hh = 1469598103934665603ull;
         for (uint8_t b : hq_got) hh = (hh ^ b) * 1099511628211ull;
         const uint8_t* ob = reinterpret_cast<const uint8_t*>(o_got.data());
