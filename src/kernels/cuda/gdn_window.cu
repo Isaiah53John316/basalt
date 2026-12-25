@@ -94,7 +94,7 @@ template<int M>
 struct RecSmemCore {
     float qn[M][S], kn[M][S];
     float v[M][32];
-    float red_kv[RG][32], red_o[RG][32];
+    float red_kv[RG][32], red_o[2][RG][32];   // red_o ping-pongs by token parity (the chain below)
     float part[2][M][RG];   // the q/k L2 partials
     float g[M], b[M];
 };
@@ -347,7 +347,7 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
                 o = fmaf(s[r], sm.qn[t][rg * RPG + r], o);
             }
             sm.red_kv[rg][lane] = kv;
-            sm.red_o[rg][lane] = o;
+            sm.red_o[0][rg][lane] = o;
             rec_sync<SUB>();
             if (rg == 0) {
                 const int p = a.tree_parent[t];
@@ -358,7 +358,7 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
                 const float exp_g = __expf(sm.g[t]);
                 const float exp_gp = p >= 0 ? __expf(gp) : 1.0f;
                 const float kv_base = sm.red_kv[0][lane] + sm.red_kv[1][lane] + sm.red_kv[2][lane] + sm.red_kv[3][lane];
-                const float o_base = sm.red_o[0][lane] + sm.red_o[1][lane] + sm.red_o[2][lane] + sm.red_o[3][lane];
+                const float o_base = sm.red_o[0][0][lane] + sm.red_o[0][1][lane] + sm.red_o[0][2][lane] + sm.red_o[0][3][lane];
                 float kv_col = exp_gp * kv_base;
                 float o_col = exp_gp * o_base;
                 for (int u = p; u >= 0; u = a.tree_parent[u]) {
@@ -385,13 +385,27 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
             rec_sync<SUB>();
         }
     } else {
+    // the chain: row t's output partials in red_o[t & 1]; the barrier of row t + 1 (or the closing one) publishes
+    // them, which warp 0 sums before it reaches the next barrier — one barrier a row, as rec_split_seg_kernel's chain
     for (int t = 0; t < T; ++t) {
+        const int u = t & 1;
         const float g = __expf(sm.g[t]);
         float kv = 0.0f;
 #pragma unroll
         for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sm.kn[t][rg * RPG + r], kv);
         sm.red_kv[rg][lane] = kv;
         rec_sync<SUB>();
+        if (rg == 0 && t > 0) {   // the previous row's partials, published by this barrier
+            const float oc = (sm.red_o[u ^ 1][0][lane] + sm.red_o[u ^ 1][1][lane] + sm.red_o[u ^ 1][2][lane] +
+                              sm.red_o[u ^ 1][3][lane]) * rsqrtf((float) S);
+            if constexpr (SPLIT) {
+                a.o[(size_t) (t - 1) * value_dim + head * S + col] = oc;
+            } else {
+                const float sq_part = sq32(oc);
+                sm.oc[t - 1][lane] = oc;
+                if (lane == t - 1) wsum_t = sq_part;
+            }
+        }
         const float kv_col = sm.red_kv[0][lane] + sm.red_kv[1][lane] + sm.red_kv[2][lane] + sm.red_kv[3][lane];
         const float delta = (sm.v[t][lane] - g * kv_col) * sm.b[t];
         float o = 0.0f;
@@ -400,18 +414,19 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
             s[r] = fmaf(g, s[r], sm.kn[t][rg * RPG + r] * delta);
             o = fmaf(s[r], sm.qn[t][rg * RPG + r], o);
         }
-        sm.red_o[rg][lane] = o;
-        rec_sync<SUB>();
-        if (rg == 0) {
-            const float oc = (sm.red_o[0][lane] + sm.red_o[1][lane] + sm.red_o[2][lane] + sm.red_o[3][lane]) *
-                             rsqrtf((float) S);
-            if constexpr (SPLIT) {
-                a.o[(size_t) t * value_dim + head * S + col] = oc;
-            } else {
-                const float sq_part = sq32(oc);
-                sm.oc[t][lane] = oc;
-                if (lane == t) wsum_t = sq_part;
-            }
+        sm.red_o[u][rg][lane] = o;
+    }
+    rec_sync<SUB>();
+    if (rg == 0) {   // the last row's partials, published by the closing barrier
+        const int u = (T - 1) & 1;
+        const float oc = (sm.red_o[u][0][lane] + sm.red_o[u][1][lane] + sm.red_o[u][2][lane] + sm.red_o[u][3][lane]) *
+                         rsqrtf((float) S);
+        if constexpr (SPLIT) {
+            a.o[(size_t) (T - 1) * value_dim + head * S + col] = oc;
+        } else {
+            const float sq_part = sq32(oc);
+            sm.oc[T - 1][lane] = oc;
+            if (lane == T - 1) wsum_t = sq_part;
         }
     }
     }
