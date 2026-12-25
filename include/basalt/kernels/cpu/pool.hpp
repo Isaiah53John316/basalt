@@ -240,8 +240,9 @@ private:
     /// output finishes it.
     void down_rows_done(int e, int r0, int r1);
     /// A down part that finds its expert's intermediate not yet quantized: prefetch its `bytes` of down rows at `p`
-    /// while the gate/up parts finish, stopping early once they have.
-    void prefetch_until_ready(int e, const uint8_t* p, size_t bytes) const;
+    /// while the gate/up parts finish, stopping early once they have.  The line touches accumulate into `sink`, which
+    /// the caller folds into warm_sink_ once per drain instead of per part.
+    void prefetch_until_ready(int e, const uint8_t* p, size_t bytes, uint64_t& sink) const;
     void native_down_range(int e, int r0, int r1);
     /// Claim the next job of batch `epoch`, or -1 (that batch is exhausted, or it is not the current one).
     int claim(uint32_t epoch);

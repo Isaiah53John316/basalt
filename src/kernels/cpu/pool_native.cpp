@@ -15,7 +15,7 @@
 
 namespace basalt::kernels::cpu {
 
-void ExpertPool::prefetch_until_ready(int e, const uint8_t* p, size_t bytes) const {
+void ExpertPool::prefetch_until_ready(int e, const uint8_t* p, size_t bytes, uint64_t& sink) const {
     // into L2 (a part is tens of KB, more than L1 holds) by a load a cache line, checking every 4 KB whether the wait is
     // already over: a software prefetch is a hint the core drops when its miss queue is full (on Zen 5 most of these were)
     uint64_t acc = 0;
@@ -23,7 +23,7 @@ void ExpertPool::prefetch_until_ready(int e, const uint8_t* p, size_t bytes) con
         acc += *(const volatile uint8_t*) (p + o);
         if ((o & 4095) == 4032 && fused_[(size_t) e].ready.load(std::memory_order_relaxed) != 0) break;
     }
-    warm_sink_.fetch_add(acc, std::memory_order_relaxed);
+    sink += acc;
 }
 
 void ExpertPool::native_gu_range(int e, int r0, int r1, int which) {

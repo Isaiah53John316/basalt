@@ -492,6 +492,7 @@ void ExpertPool::help_until_ready(int e, uint32_t epoch, const uint8_t* down, si
     YieldSpin spin(kYieldEvery);
     const uint32_t gu_tasks = (uint32_t) (fused_n_ * group_gu_parts_);
     bool loaded = false;
+    uint64_t warm = 0;
     while (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
         int g = 0, i = -1;
         for (; g < n_groups_ && i < 0; ++g) i = claim_from(ghead_[g].h, epoch, gu_tasks);
@@ -501,7 +502,7 @@ void ExpertPool::help_until_ready(int e, uint32_t epoch, const uint8_t* down, si
             continue;
         }
         if (!loaded) {   // nothing left to help with: this part's down rows into the cache meanwhile
-            prefetch_until_ready(e, down, down_bytes);
+            prefetch_until_ready(e, down, down_bytes, warm);
             loaded = true;
             continue;
         }
@@ -513,6 +514,7 @@ void ExpertPool::help_until_ready(int e, uint32_t epoch, const uint8_t* down, si
             stalled();
         }
     }
+    if (warm) warm_sink_.fetch_add(warm, std::memory_order_relaxed);
 }
 
 // Split output rows only. Each slice still reuses each loaded weight across
@@ -560,6 +562,7 @@ void ExpertPool::drain(int id, uint32_t epoch) {
     ActivationScope inputs;
     const bool trace = trace_cpu_epoch(epoch);
     int slices = 0;
+    uint64_t warm = 0;   // this worker's prefetch line touches, folded into warm_sink_ once at the end
     std::chrono::steady_clock::time_point first, last;
     for (;;) {
         const int ci = claim(epoch);
@@ -594,7 +597,7 @@ void ExpertPool::drain(int id, uint32_t epoch) {
                 if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
                     if (!jf.sparse_down)
                         prefetch_until_ready(e, mjobs_[e].blob + jf.down_off + (size_t) r0 * jf.d_row,
-                                             (size_t) (r1 - r0) * jf.d_row);
+                                             (size_t) (r1 - r0) * jf.d_row, warm);
                     if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) wait_ready(e);
                 }
                 native_down_range(e, r0, r1);
@@ -611,6 +614,7 @@ void ExpertPool::drain(int id, uint32_t epoch) {
             done_cv_.notify_all();
         }
     }
+    if (warm) warm_sink_.fetch_add(warm, std::memory_order_relaxed);
     // Only use local state after publishing completion. A new batch can already own the pool.
     if (slices) {
         using namespace std::chrono;
