@@ -319,6 +319,17 @@ PinnedWidth pinned_layouts(Pinned& p, cublasLtHandle_t lt, int device, int type,
     return p.bc.emplace(key, PinnedWidth{b, c, ok, ok ? chk.workspaceSize : 0}).first->second;
 }
 
+// product()'s two lookups per call - the shape's Pinned and this (device, T)'s PinnedWidth, each under
+// g_pin_mu - memoised per thread: g_pinned's nodes and the layouts they hold are never destroyed, so the
+// cached pointer stays valid, and a thread's own memo needs no lock.  A miss falls through to the lookups.
+struct PinMemo {
+    std::tuple<int, int64_t, int64_t, int64_t, int64_t, int> key{};   // type, N, K, ldy, T, device
+    Pinned* p = nullptr;
+    PinnedWidth w{};
+    bool valid = false;
+};
+thread_local PinMemo g_pin_memo;
+
 // The pinned algorithm was valid at every probed width but not at this one: cublasGemmEx runs the chunk, so its bits can
 // differ from a pinned width's.  Warn once per shape instead of leaving the mixed case silent.
 void warn_width_fallback(Pinned& p, int64_t T, int64_t N, int64_t K) {
@@ -552,9 +563,17 @@ void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int
     if (lt_ != nullptr && (device_ == 0 || basalt::core::diagnostics().main_card_bits)) {
         // The shape's one algorithm, whatever this launch's width (#132).  A peer stage keeps its own cuBLAS choice
         // unless the diagnostic asks it to read with the main card's bits, as before.
-        Pinned& p = pinned(type, N, K, ldy, ws_bytes_);
+        PinMemo& memo = g_pin_memo;
+        const auto key = std::make_tuple(type, N, K, ldy, T, device_);
+        if (!memo.valid || memo.key != key) {
+            memo.key = key;
+            memo.p = &pinned(type, N, K, ldy, ws_bytes_);
+            memo.w = pinned_layouts(*memo.p, (cublasLtHandle_t) lt_, device_, type, N, K, T, ldy);
+            memo.valid = true;
+        }
+        Pinned& p = *memo.p;
         if (p.ok && p.need_ws <= ws_bytes_) {
-            const PinnedWidth w = pinned_layouts(p, (cublasLtHandle_t) lt_, device_, type, N, K, T, ldy);
+            const PinnedWidth w = memo.w;
             if (w.b != nullptr && w.ok && w.need_ws <= ws_bytes_) {
                 ck(cublasLtMatmul((cublasLtHandle_t) lt_, p.op, &alpha, W, p.a, X, w.b, &beta, Y, w.c, Y, w.c,
                                   &p.algo, workspace_, ws_bytes_, (cudaStream_t) stream_),
