@@ -413,8 +413,6 @@ std::string free_text_rule(SchemaConverter& c, const ToolForm& form, bool strict
         form.fn_close.empty())
         return strict ? std::string() : add_free_text(c, form.text_end, reserve_object);
     const std::string &text_end = form.text_end, &param_open = form.param_open, &fn_close = form.fn_close;
-    if (text_end.empty() || form.param_close != nl_close || param_open.empty() || fn_close.empty())
-        return strict ? std::string() : add_free_text(c, text_end, reserve_object);
     // A real value close can be inline as well as on its own line. The output parser ignores intervening whitespace.
     // When required parameters remain, also rule out any closing tag after a parameter's close on its own line,
     // and a value ending in a close on its own line, so the model must write the remaining parameters. The function's
