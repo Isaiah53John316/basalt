@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import queue
 import time
+from collections import deque
 
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine.errors import EngineDied
@@ -56,7 +57,7 @@ class EngineBatch:
         if isinstance(ids, PromptText) and ids.clip:
             keys += " clip=1"
         out: list[int] = []
-        pending: list[int] = []
+        pending: deque[int] = deque()
         cap_limit = left = int(max_new)
         eff_prompt: int | None = None
         eff_cap_seen = False
@@ -233,7 +234,7 @@ class EngineBatch:
                         if pending:
                             sync_resume(run0)
                         while pending:
-                            t = pending.pop(0)
+                            t = pending.popleft()
                             out.append(t)
                             yield t
                         if x is None:                       # heartbeat
@@ -257,7 +258,7 @@ class EngineBatch:
                         sync_resume(run0)
                     self._note_first_reused(first, last0)
                     while pending:
-                        t = pending.pop(0)
+                        t = pending.popleft()
                         out.append(t)
                         yield t
                     if self._yielded is not None and reserved is not None and self._yielded[0] == reserved:
@@ -421,7 +422,7 @@ class EngineBatch:
                             if pending:
                                 sync_resume(admit0)
                             while pending:
-                                t = pending.pop(0)
+                                t = pending.popleft()
                                 out.append(t)
                                 yield t
                             if x is None:
@@ -472,7 +473,7 @@ class EngineBatch:
                         # Count this admission's T before another request takes the control channel.
                         received = len(out) - admit0 + len(pending)
                         while pending:
-                            t = pending.pop(0)
+                            t = pending.popleft()
                             out.append(t)
                             yield t
                         if yielded_here:

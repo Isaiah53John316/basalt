@@ -156,7 +156,11 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
         arrived = getattr(self.request_ctx, "arrived", None) or time.time()
         # when the engine starts reading the prompt; an engine that does not say has no queue of its own, so the
         # request is admitted when the server hands it over
-        stamps, takes_stamps = {}, "stamps" in inspect.signature(self.engine.generate).parameters
+        if not hasattr(self, "_gen_params"):
+            gp = inspect.signature(self.engine.generate).parameters
+            self._gen_params = ("stamps" in gp, "stop_soon" in gp)
+        takes_stamps, soft_stops = self._gen_params
+        stamps = {}
         kv_refused = None                               # "admit" or "grow": the KV pool had no room for it
         with self.status_lock:
             self.status["queued"] += 1
@@ -211,7 +215,6 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                         live.state = "prompt"
                     prompt, thought = ids, 0            # reasoning tokens so far
                     # answer now stops an engine that takes `stop_soon` at its own pace (see the pass below)
-                    soft_stops = "stop_soon" in inspect.signature(self.engine.generate).parameters
                     closed_early = False                # the thinking was already closed once
                     thinking_closed, reopen_closes = False, 0
                     quoted, quoted_n, marker = False, 0, ""   # the answer ended inside a quote: its marker is text

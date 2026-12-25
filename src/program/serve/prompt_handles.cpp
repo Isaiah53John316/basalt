@@ -91,7 +91,8 @@ void Runtime::prompt_free_input(const std::string& cmd) {
         uint64_t replacement = 0;
         if (it != prompts.end()) {
             const auto again = std::find_if(prompts.begin(), prompts.end(), [&](const auto& p) {
-                return p.first != handle && p.second.media == it->second.media && p.second.ids == it->second.ids;
+                return p.first != handle && p.second.media == it->second.media &&
+                       p.second.ids.size() == it->second.ids.size() && p.second.ids == it->second.ids;
             });
             if (again != prompts.end()) replacement = again->first;
             prompts.erase(it);
