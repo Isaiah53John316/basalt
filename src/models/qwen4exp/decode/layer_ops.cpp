@@ -125,17 +125,11 @@ st_end(layer, 11, stream);
 // each walks 2,560 elements alone.  The split form is several times faster, and there are two of them, in all 36
 // GDN layers.
 st_begin(layer, 12, stream);
-    if (fused_pre) {
-        fused_gdn_ab(mixed, (const uint16_t*) w_alpha->data, (const uint16_t*) w_beta->data, dt, ssm_a, b.gate, b.beta,
-                     (int) g.n_embd, (int) g.ssm_v_heads, stream);
-    } else {
-    project_bf16(mixed, (const uint16_t*) w_alpha->data, b.alpha, g.n_embd, g.ssm_v_heads, stream);
-    project_bf16(mixed, (const uint16_t*) w_beta->data, b.beta, g.n_embd, g.ssm_v_heads, stream);
-    }
-    if (!fused_pre) try {
-        native_gdn_beta_gate(b.beta, g.ssm_v_heads, stream);
-        native_gdn_gate(b.alpha, dt, ssm_a, b.gate, g.ssm_v_heads, stream);
-    } catch (const std::exception& error) { err = v.name("gdn_gate") + ": " + error.what(); return false; }
+    // alpha/beta is ONE kernel for every geometry: gdn_ab_kernel walks both weight sets against the same
+    // activation with their epilogues (gate = softplus(alpha + dt) * ssm_a, beta = sigmoid(beta)), so the
+    // fallback's two MMVFs and two elementwise kernels are gone too.
+    fused_gdn_ab(mixed, (const uint16_t*) w_alpha->data, (const uint16_t*) w_beta->data, dt, ssm_a, b.gate, b.beta,
+                 (int) g.n_embd, (int) g.ssm_v_heads, stream);
     st_end(layer, 12, stream); st_begin(layer, 13, stream);
     GdnShapes gs{g.ssm_state_size, g.ssm_k_heads, g.ssm_v_heads};
     // the step and the output norm are one kernel (after the z GEMV).
