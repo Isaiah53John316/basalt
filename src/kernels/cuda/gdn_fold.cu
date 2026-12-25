@@ -45,14 +45,35 @@ __global__ void __launch_bounds__(256) fold_stash_kernel(const GdnFoldStash a) {
     float* pv = pk + (size_t) kFoldMaxK * qk;
     float* pg = pv + (size_t) kFoldMaxK * vd;
     float* pb = pg + (size_t) kFoldMaxK * a.h_v;
+    // qk and vd are multiples of 128 floats; when every stride is a multiple of 4 floats (the bases are 16 B
+    // aligned) the rows move as float4, else scalar as before.
+    const bool vec = (a.p_layer & 3) == 0 && (a.p_slot & 3) == 0 && (a.h_stride & 3) == 0 && (a.gb_stride & 3) == 0 &&
+                     (a.C & 3) == 0 && (a.h_v & 3) == 0;
+    const int qk4 = qk / 4, vd4 = vd / 4, hv4 = a.h_v / 4;
+    float4* pk4 = reinterpret_cast<float4*>(pk);
+    float4* pv4 = reinterpret_cast<float4*>(pv);
+    float4* pg4 = reinterpret_cast<float4*>(pg);
+    float4* pb4 = reinterpret_cast<float4*>(pb);
     for (int t = 0; t < K; ++t) {
         const size_t row = (size_t) r.row0 + t;
         const float* h = a.h + (size_t) l * a.h_stride + row * a.C;
-        for (int i = threadIdx.x; i < qk; i += blockDim.x) pk[(size_t) t * qk + i] = h[qk + i];
-        for (int i = threadIdx.x; i < vd; i += blockDim.x) pv[(size_t) t * vd + i] = h[2 * qk + i];
-        for (int i = threadIdx.x; i < a.h_v; i += blockDim.x) {
-            pg[(size_t) t * a.h_v + i] = a.gate[(size_t) l * a.gb_stride + row * a.h_v + i];
-            pb[(size_t) t * a.h_v + i] = a.beta[(size_t) l * a.gb_stride + row * a.h_v + i];
+        if (vec) {
+            const float4* h4 = reinterpret_cast<const float4*>(h);
+            for (int i = threadIdx.x; i < qk4; i += blockDim.x) pk4[(size_t) t * qk4 + i] = h4[qk4 + i];
+            for (int i = threadIdx.x; i < vd4; i += blockDim.x) pv4[(size_t) t * vd4 + i] = h4[2 * qk4 + i];
+            const float4* g4 = reinterpret_cast<const float4*>(a.gate + (size_t) l * a.gb_stride + row * a.h_v);
+            const float4* b4 = reinterpret_cast<const float4*>(a.beta + (size_t) l * a.gb_stride + row * a.h_v);
+            for (int i = threadIdx.x; i < hv4; i += blockDim.x) {
+                pg4[(size_t) t * hv4 + i] = g4[i];
+                pb4[(size_t) t * hv4 + i] = b4[i];
+            }
+        } else {
+            for (int i = threadIdx.x; i < qk; i += blockDim.x) pk[(size_t) t * qk + i] = h[qk + i];
+            for (int i = threadIdx.x; i < vd; i += blockDim.x) pv[(size_t) t * vd + i] = h[2 * qk + i];
+            for (int i = threadIdx.x; i < a.h_v; i += blockDim.x) {
+                pg[(size_t) t * a.h_v + i] = a.gate[(size_t) l * a.gb_stride + row * a.h_v + i];
+                pb[(size_t) t * a.h_v + i] = a.beta[(size_t) l * a.gb_stride + row * a.h_v + i];
+            }
         }
     }
 }
