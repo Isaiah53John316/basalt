@@ -513,20 +513,11 @@ void prep_q8_1(const void* const* act, int nb, __m256i* yq, float* yd, float* ys
 }
 #endif  // !BASALT_KQ_AVX2_VNNI_INT8
 
+// The dot loop over a prepared activation (yd, and yq when packed): shared by rows_q5_0 and the gate/up
+// pair, which prepares the activation once and feeds it to both products.
 template<int NT>
-void rows_q5_0(const uint8_t* w, size_t row_bytes, int nb, const void* const* act, float* const* out, int r0, int r1) {
-    alignas(32) float yd_stack[kStackBlocks * NT];
-    alignas(32) __m256i yq_stack[kPackBlocks * NT];
-    std::vector<float> yd_heap;
-    float* yd = yd_stack;
-    if (nb > kStackBlocks) {
-        yd_heap.resize((size_t) nb * NT);
-        yd = yd_heap.data();
-    }
-    const bool pack = nb <= kPackBlocks && (r1 - r0) >= 8;
-    __m256i* yq = pack ? yq_stack : nullptr;
-    if (pack) prep_q8_0<NT, true>(act, nb, yq, yd);
-    else prep_q8_0<NT, false>(act, nb, nullptr, yd);
+void rows_q5_0_dot(const uint8_t* w, size_t row_bytes, int nb, const void* const* act, float* const* out, int r0, int r1,
+                   const float* yd, const __m256i* yq, bool pack) {
     int r = r0;
     if constexpr (NT <= 2) {
         float s[2][NT];
@@ -550,25 +541,29 @@ void rows_q5_0(const uint8_t* w, size_t row_bytes, int nb, const void* const* ac
     }
 }
 
-#if !BASALT_KQ_AVX2_VNNI_INT8
 template<int NT>
-void rows_q5_1(const uint8_t* w, size_t row_bytes, int nb, const void* const* act, float* const* out, int r0, int r1) {
+void rows_q5_0(const uint8_t* w, size_t row_bytes, int nb, const void* const* act, float* const* out, int r0, int r1) {
     alignas(32) float yd_stack[kStackBlocks * NT];
-    alignas(32) float ys_stack[kStackBlocks * NT];
     alignas(32) __m256i yq_stack[kPackBlocks * NT];
-    std::vector<float> yd_heap, ys_heap;
+    std::vector<float> yd_heap;
     float* yd = yd_stack;
-    float* ys = ys_stack;
     if (nb > kStackBlocks) {
         yd_heap.resize((size_t) nb * NT);
-        ys_heap.resize((size_t) nb * NT);
         yd = yd_heap.data();
-        ys = ys_heap.data();
     }
     const bool pack = nb <= kPackBlocks && (r1 - r0) >= 8;
     __m256i* yq = pack ? yq_stack : nullptr;
-    if (pack) prep_q8_1<NT, true>(act, nb, yq, yd, ys);
-    else prep_q8_1<NT, false>(act, nb, nullptr, yd, ys);
+    if (pack) prep_q8_0<NT, true>(act, nb, yq, yd);
+    else prep_q8_0<NT, false>(act, nb, nullptr, yd);
+    rows_q5_0_dot<NT>(w, row_bytes, nb, act, out, r0, r1, yd, yq, pack);
+}
+
+#if !BASALT_KQ_AVX2_VNNI_INT8
+// The dot loop over a prepared activation (yd, ys, and yq when packed): shared by rows_q5_1 and the
+// gate/up pair, which prepares the activation once and feeds it to both products.
+template<int NT>
+void rows_q5_1_dot(const uint8_t* w, size_t row_bytes, int nb, const void* const* act, float* const* out, int r0, int r1,
+                   const float* yd, const __m256i* yq, const float* ys, bool pack) {
     int r = r0;
     if constexpr (NT <= 2) {
         float s[2][NT];
@@ -591,22 +586,34 @@ void rows_q5_1(const uint8_t* w, size_t row_bytes, int nb, const void* const* ac
         for (int t = 0; t < NT; ++t) out[t][r] = s1[0][t];
     }
 }
-#endif  // !BASALT_KQ_AVX2_VNNI_INT8
 
 template<int NT>
-void rows_q8_0(const uint8_t* w, size_t row_bytes, int nb, const void* const* act, float* const* out, int r0, int r1) {
+void rows_q5_1(const uint8_t* w, size_t row_bytes, int nb, const void* const* act, float* const* out, int r0, int r1) {
     alignas(32) float yd_stack[kStackBlocks * NT];
+    alignas(32) float ys_stack[kStackBlocks * NT];
     alignas(32) __m256i yq_stack[kPackBlocks * NT];
-    std::vector<float> yd_heap;
+    std::vector<float> yd_heap, ys_heap;
     float* yd = yd_stack;
+    float* ys = ys_stack;
     if (nb > kStackBlocks) {
         yd_heap.resize((size_t) nb * NT);
+        ys_heap.resize((size_t) nb * NT);
         yd = yd_heap.data();
+        ys = ys_heap.data();
     }
     const bool pack = nb <= kPackBlocks && (r1 - r0) >= 8;
     __m256i* yq = pack ? yq_stack : nullptr;
-    if (pack) prep_q8_0<NT, true>(act, nb, yq, yd);
-    else prep_q8_0<NT, false>(act, nb, nullptr, yd);
+    if (pack) prep_q8_1<NT, true>(act, nb, yq, yd, ys);
+    else prep_q8_1<NT, false>(act, nb, nullptr, yd, ys);
+    rows_q5_1_dot<NT>(w, row_bytes, nb, act, out, r0, r1, yd, yq, ys, pack);
+}
+#endif  // !BASALT_KQ_AVX2_VNNI_INT8
+
+// The dot loop over a prepared activation (yd, and yq when packed): shared by rows_q8_0 and the gate/up
+// pair, which prepares the activation once and feeds it to both products.
+template<int NT>
+void rows_q8_0_dot(const uint8_t* w, size_t row_bytes, int nb, const void* const* act, float* const* out, int r0, int r1,
+                   const float* yd, const __m256i* yq, bool pack) {
     int r = r0;
     if constexpr (NT <= 2) {
         float s[2][NT];
@@ -631,6 +638,23 @@ void rows_q8_0(const uint8_t* w, size_t row_bytes, int nb, const void* const* ac
 }
 
 template<int NT>
+void rows_q8_0(const uint8_t* w, size_t row_bytes, int nb, const void* const* act, float* const* out, int r0, int r1) {
+    alignas(32) float yd_stack[kStackBlocks * NT];
+    alignas(32) __m256i yq_stack[kPackBlocks * NT];
+    std::vector<float> yd_heap;
+    float* yd = yd_stack;
+    if (nb > kStackBlocks) {
+        yd_heap.resize((size_t) nb * NT);
+        yd = yd_heap.data();
+    }
+    const bool pack = nb <= kPackBlocks && (r1 - r0) >= 8;
+    __m256i* yq = pack ? yq_stack : nullptr;
+    if (pack) prep_q8_0<NT, true>(act, nb, yq, yd);
+    else prep_q8_0<NT, false>(act, nb, nullptr, yd);
+    rows_q8_0_dot<NT>(w, row_bytes, nb, act, out, r0, r1, yd, yq, pack);
+}
+
+template<int NT>
 void rows_nt(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0,
              int r1) {
     switch (type) {
@@ -645,6 +669,87 @@ void rows_nt(int type, const uint8_t* w, size_t row_bytes, int n, const void* co
         case GGML_TYPE_Q5_0: rows_q5_0<NT>(w, row_bytes, n / QK5_0, act, out, r0, r1); break;
         case GGML_TYPE_Q8_0: rows_q8_0<NT>(w, row_bytes, n / QK8_0, act, out, r0, r1); break;
         default: break;
+    }
+}
+
+// The gate/up pair of one tile: the activation is prepared ONCE and both products read it (gate and up
+// share the activation, so the old two kq256_rows calls prepared it twice per tile).
+template<int NT>
+void rows_q5_0_gu(const uint8_t* blob, size_t gu_row, size_t up_off, int nb, const void* const* act, float* const* ff,
+                  float* const* up, int r0, int r1) {
+    alignas(32) float yd_stack[kStackBlocks * NT];
+    alignas(32) __m256i yq_stack[kPackBlocks * NT];
+    std::vector<float> yd_heap;
+    float* yd = yd_stack;
+    if (nb > kStackBlocks) {
+        yd_heap.resize((size_t) nb * NT);
+        yd = yd_heap.data();
+    }
+    const bool pack = nb <= kPackBlocks && (r1 - r0) >= 8;
+    __m256i* yq = pack ? yq_stack : nullptr;
+    if (pack) prep_q8_0<NT, true>(act, nb, yq, yd);
+    else prep_q8_0<NT, false>(act, nb, nullptr, yd);
+    rows_q5_0_dot<NT>(blob, gu_row, nb, act, ff, r0, r1, yd, yq, pack);
+    rows_q5_0_dot<NT>(blob + up_off + (size_t) r0 * gu_row, gu_row, nb, act, up, 0, r1 - r0, yd, yq, pack);
+}
+
+#if !BASALT_KQ_AVX2_VNNI_INT8
+template<int NT>
+void rows_q5_1_gu(const uint8_t* blob, size_t gu_row, size_t up_off, int nb, const void* const* act, float* const* ff,
+                  float* const* up, int r0, int r1) {
+    alignas(32) float yd_stack[kStackBlocks * NT];
+    alignas(32) float ys_stack[kStackBlocks * NT];
+    alignas(32) __m256i yq_stack[kPackBlocks * NT];
+    std::vector<float> yd_heap, ys_heap;
+    float* yd = yd_stack;
+    float* ys = ys_stack;
+    if (nb > kStackBlocks) {
+        yd_heap.resize((size_t) nb * NT);
+        ys_heap.resize((size_t) nb * NT);
+        yd = yd_heap.data();
+        ys = ys_heap.data();
+    }
+    const bool pack = nb <= kPackBlocks && (r1 - r0) >= 8;
+    __m256i* yq = pack ? yq_stack : nullptr;
+    if (pack) prep_q8_1<NT, true>(act, nb, yq, yd, ys);
+    else prep_q8_1<NT, false>(act, nb, nullptr, yd, ys);
+    rows_q5_1_dot<NT>(blob, gu_row, nb, act, ff, r0, r1, yd, yq, ys, pack);
+    rows_q5_1_dot<NT>(blob + up_off + (size_t) r0 * gu_row, gu_row, nb, act, up, 0, r1 - r0, yd, yq, ys, pack);
+}
+#endif
+
+template<int NT>
+void rows_q8_0_gu(const uint8_t* blob, size_t gu_row, size_t up_off, int nb, const void* const* act, float* const* ff,
+                  float* const* up, int r0, int r1) {
+    alignas(32) float yd_stack[kStackBlocks * NT];
+    alignas(32) __m256i yq_stack[kPackBlocks * NT];
+    std::vector<float> yd_heap;
+    float* yd = yd_stack;
+    if (nb > kStackBlocks) {
+        yd_heap.resize((size_t) nb * NT);
+        yd = yd_heap.data();
+    }
+    const bool pack = nb <= kPackBlocks && (r1 - r0) >= 8;
+    __m256i* yq = pack ? yq_stack : nullptr;
+    if (pack) prep_q8_0<NT, true>(act, nb, yq, yd);
+    else prep_q8_0<NT, false>(act, nb, nullptr, yd);
+    rows_q8_0_dot<NT>(blob, gu_row, nb, act, ff, r0, r1, yd, yq, pack);
+    rows_q8_0_dot<NT>(blob + up_off + (size_t) r0 * gu_row, gu_row, nb, act, up, 0, r1 - r0, yd, yq, pack);
+}
+
+template<int NT>
+void rows_gu_nt(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
+                float* const* ff, float* const* up, int r0, int r1) {
+    switch (type) {
+#if !BASALT_KQ_AVX2_VNNI_INT8
+        case GGML_TYPE_Q5_1: rows_q5_1_gu<NT>(blob, gu_row, up_off, n / QK5_1, act, ff, up, r0, r1); break;
+#endif
+        case GGML_TYPE_Q5_0: rows_q5_0_gu<NT>(blob, gu_row, up_off, n / QK5_0, act, ff, up, r0, r1); break;
+        case GGML_TYPE_Q8_0: rows_q8_0_gu<NT>(blob, gu_row, up_off, n / QK8_0, act, ff, up, r0, r1); break;
+        default:   // the K-quant types prepare nothing: the two row ranges run as before
+            rows_nt<NT>(type, blob, gu_row, n, act, ff, r0, r1);
+            rows_nt<NT>(type, blob + up_off + (size_t) r0 * gu_row, gu_row, n, act, up, 0, r1 - r0);
+            break;
     }
 }
 
@@ -680,9 +785,17 @@ void BASALT_KQ_EXPORT(kq256_gu_rows)(int type, const uint8_t* blob, size_t gu_ro
             const int b = a + kTile < r1 ? a + kTile : r1;
             float* up[kKqMaxT];
             for (int t = 0; t < m; ++t) up[t] = ub[t];
-            BASALT_KQ_EXPORT(kq256_rows)(type, blob, gu_row, n, act + t0, m, ff + t0, a, b);
-            BASALT_KQ_EXPORT(kq256_rows)(type, blob + up_off + (size_t) a * gu_row, gu_row, n, act + t0, m, up, 0,
-                                         b - a);
+            switch (m) {
+                case 1: rows_gu_nt<1>(type, blob, gu_row, up_off, n, act + t0, ff + t0, up, a, b); break;
+                case 2: rows_gu_nt<2>(type, blob, gu_row, up_off, n, act + t0, ff + t0, up, a, b); break;
+                case 3: rows_gu_nt<3>(type, blob, gu_row, up_off, n, act + t0, ff + t0, up, a, b); break;
+                case 4: rows_gu_nt<4>(type, blob, gu_row, up_off, n, act + t0, ff + t0, up, a, b); break;
+                case 5: rows_gu_nt<5>(type, blob, gu_row, up_off, n, act + t0, ff + t0, up, a, b); break;
+                case 6: rows_gu_nt<6>(type, blob, gu_row, up_off, n, act + t0, ff + t0, up, a, b); break;
+                case 7: rows_gu_nt<7>(type, blob, gu_row, up_off, n, act + t0, ff + t0, up, a, b); break;
+                case 8: rows_gu_nt<8>(type, blob, gu_row, up_off, n, act + t0, ff + t0, up, a, b); break;
+                default: break;
+            }
             for (int t = 0; t < m; ++t)
                 for (int r = a; r < b; ++r) {
                     const float g = ff[t0 + t][r], u = ub[t][r - a];
