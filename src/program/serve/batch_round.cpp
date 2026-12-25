@@ -718,13 +718,14 @@ bool Runtime::batch_round() {
     part_adapted_groups(groups, adapted);
     // each group's rows down to a count whose graphs the model captured ahead: the longest decoding windows give up their
     // last draft rows first (a slot keeps its row; a slot reading its prompt is not trimmed)
+    std::vector<int> want;   // reused across the groups: the round's rows, trimmed per group
     for (const std::vector<size_t>& group : groups) {
         int total = 0;
         for (const size_t i : group) total += rows[i];
         const int target = slot_session(act[0]).window_rows_class(total);
         if (target >= total) continue;
         if (cut_count_on_) cut_counts_.graphclass += total - target;
-        std::vector<int> want(rows);
+        want.assign(rows.begin(), rows.end());
         for (int over = total - target; over > 0; --over) {
             size_t best = SIZE_MAX;
             for (const size_t i : group)
@@ -764,10 +765,25 @@ bool Runtime::batch_round() {
     // how many tokens are proposed, verification still decides, so the change is lossless.
     const int width = basalt::core::live_policy().width.load();
     const bool dyn_width = width < 0 ? basalt::core::exp_flag("spec_dynamic_width") != 0 : width != 0;
+    // the group loop's scratch, reused across groups and rounds: the group's sessions and requests, then its kept
+    // rows and the drafts it asks for
+    std::vector<basalt::model::ModelSession*> ss;
+    std::vector<basalt::model::DecodeRequest> rq;
+    std::vector<int> kept;
+    std::vector<basalt::model::ModelSession*> ds;
+    std::vector<int32_t> anchors;
+    std::vector<int64_t> dpos;
+    std::vector<int> dn;
     for (const std::vector<size_t>& group : groups) {
         const Clock::time_point t0 = Clock::now();
         stats_lookups_begin();
-        std::vector<basalt::model::ModelSession*> ss;
+        ss.clear();
+        rq.clear();
+        kept.clear();
+        ds.clear();
+        anchors.clear();
+        dpos.clear();
+        dn.clear();
         for (const size_t i : group) ss.push_back(&slot_session(act[i]));
         basalt::core::WindowParts wp0{}, wp1{};
         const bool have_parts = ss[0]->window_parts(wp0);
@@ -783,7 +799,6 @@ bool Runtime::batch_round() {
                     const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
                     if (const basalt::model::Result r = ss[0]->decode_window(wins[group[0]].d); !r.ok()) return failed(r.message);
                 } else {
-                    std::vector<basalt::model::DecodeRequest> rq;
                     for (const size_t i : group) rq.push_back(wins[i].d);
                     const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
                     if (const basalt::model::Result r = ss[0]->decode_batch(ss.data(), rq.data(), (int) group.size()); !r.ok()) return failed(r.message);
@@ -813,11 +828,6 @@ bool Runtime::batch_round() {
         }
         // every slot's tokens and the rows each keeps, then the group's drafts as one pass, then each slot's tokens out
         // and drafts read
-        std::vector<int> kept;
-        std::vector<basalt::model::ModelSession*> ds;
-        std::vector<int32_t> anchors;
-        std::vector<int64_t> dpos;
-        std::vector<int> dn;
         for (const size_t i : group) {
             wins[i].round0 = t0;
             wins[i].tw0 = tw0;
