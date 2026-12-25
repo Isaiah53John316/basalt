@@ -80,8 +80,6 @@
 #include "basalt/spec/suffix_drafter.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/core/progress.hpp"
-#include "basalt/core/device.hpp"
-#include "basalt/core/draft_cum.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
 #include "basalt/vision/mmproj.hpp"

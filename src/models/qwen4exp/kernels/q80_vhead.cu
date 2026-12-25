@@ -13,7 +13,6 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>

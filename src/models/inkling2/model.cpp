@@ -24,7 +24,6 @@
 #include "basalt/models/inkling2/kernels.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
-#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/platform/system.hpp"

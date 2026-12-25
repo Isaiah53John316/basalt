@@ -3,7 +3,6 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
-#include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"

@@ -15,8 +15,6 @@
 #include "basalt/program/grammar/tool_form.hpp"
 #include "json_value.hpp"
 
-#include "basalt/program/grammar/tool_form.hpp"
-
 namespace basalt::program::grammar {
 
 /// Splits str at every occurrence of delimiter (an empty str gives one empty part).
