@@ -23,6 +23,8 @@ struct RouteTable {
     static constexpr uint32_t kWarmObs = 8, kWarmLinks = 8;
     // The marginal tie-break pull, as a fraction of the layer's marginal mass, weak next to per-row probabilities.
     static constexpr double kMarginalPull = 0.25;
+    // Counts age by this factor on every update, so recent transitions weigh more than stale ones.
+    static constexpr double kDecay = 0.99;
 
     void ensure(int layers, int experts) {
         if (n_layers == layers && n_expert == experts) return;
@@ -34,10 +36,11 @@ struct RouteTable {
         links.assign(layers, 0);
     }
 
-    // Count layer's routed ids into its marginal.
+    // Count layer's routed ids into its marginal, ageing the marginal first so recent routings weigh more.
     void observe(int layer, const int32_t* ids, int n) {
         if (layer < 0 || layer >= n_layers) return;
         uint32_t* f = freq.data() + (size_t) layer * n_expert;
+        for (int e = 0; e < n_expert; ++e) f[e] = (uint32_t) (f[e] * kDecay);
         for (int i = 0; i < n; ++i) {
             const int32_t e = ids[i];
             if (e >= 0 && e < n_expert) ++f[e];
@@ -45,7 +48,8 @@ struct RouteTable {
         ++obs[layer];
     }
 
-    // Count that layer `src`'s set `cur` was followed by layer `src + 1`'s set `nxt`.
+    // Count that layer `src`'s set `cur` was followed by layer `src + 1`'s set `nxt`, ageing each source row
+    // first so recent transitions weigh more than stale ones.
     void link(int src, const int32_t* cur, int nc, const int32_t* nxt, int nn) {
         if (src < 0 || src + 1 >= n_layers) return;
         uint32_t* t = trans.data() + (size_t) src * n_expert * n_expert;
@@ -53,6 +57,7 @@ struct RouteTable {
             const int32_t c = cur[i];
             if (c < 0 || c >= n_expert) continue;
             uint32_t* row = t + (size_t) c * n_expert;
+            for (int e = 0; e < n_expert; ++e) row[e] = (uint32_t) (row[e] * kDecay);
             for (int j = 0; j < nn; ++j) {
                 const int32_t e = nxt[j];
                 if (e >= 0 && e < n_expert) ++row[e];
