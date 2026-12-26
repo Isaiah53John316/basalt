@@ -281,25 +281,43 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             if (m.prefixes.size() <= (size_t) qsa_index) m.prefixes.resize((size_t) qsa_index + 1);
             auto& cache = m.prefixes[(size_t) qsa_index];
             constexpr size_t budget = 16u << 20;
-            const size_t wanted = stride * pages;
+            // #1: a short first prompt must not cap later reuse, so the block grows with the longest prefix
+            // seen.  Bound the growth by the budget: at most what is left of it plus this layer's own block.
+            const size_t room = (budget - m.prefix_bytes + (cache.data ? cache.capacity : 0)) / stride;
+            const size_t snap_pages = std::min(pages, room);
+            const size_t wanted = stride * snap_pages;
             auto fail = [&](const char* action, cudaError_t rc) {
                 cache.tokens.clear();
                 err = std::string("kv-block-share: ") + action + " at QSA layer " + std::to_string(qsa_index) +
                       ": " + cudaGetErrorString(rc);
                 return false;
             };
-            if (!cache.data && wanted && wanted <= budget - m.prefix_bytes) {
-                const auto rc = cudaMallocAsync((void**) &cache.data, wanted, m.cs);
+            if (wanted > (cache.data ? cache.capacity : 0)) {
+                uint8_t* nd = nullptr;
+                const auto rc = cudaMallocAsync((void**) &nd, wanted, m.cs);
                 if (rc == cudaSuccess) {
+                    // carry the saved bytes across so the restore below still reads the reused prefix
+                    if (cache.data && cache.capacity) {
+                        const auto rc2 = cudaMemcpyAsync(nd, cache.data, cache.capacity,
+                                                         cudaMemcpyDeviceToDevice, m.cs);
+                        if (rc2 != cudaSuccess) {
+                            cudaFreeAsync(nd, m.cs);
+                            return fail("growing snapshot", rc2);
+                        }
+                    }
+                    if (cache.data) {
+                        m.prefix_bytes -= cache.capacity;
+                        cudaFreeAsync(cache.data, m.cs);
+                    }
+                    cache.data = nd;
                     cache.capacity = wanted;
                     m.prefix_bytes += wanted;
                 } else if (rc == cudaErrorMemoryAllocation) {
-                    cache.data = nullptr;
-                    (void) cudaGetLastError(); // no spare VRAM, keep the fresh append
+                    (void) cudaGetLastError(); // no spare VRAM, keep the old block and the fresh append
                 } else return fail("allocating snapshot", rc);
             }
             const uint64_t prov = owner.kv_provenance();
-            const size_t usable = stride ? std::min(pages, cache.capacity / stride) : 0;
+            const size_t usable = stride ? std::min(snap_pages, cache.capacity / stride) : 0;
             size_t valid = 0, reused = 0;
             bool same = cache.provenance == prov;
             for (size_t b = 0; b < usable; ++b) {
@@ -315,7 +333,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             // including when the live pool interleaves several layers.
             size_t offset = 0;
             const size_t complete = valid / s.page_size;
-            for (size_t i = 0; i < count && complete; ++i) {
+            for (size_t i = 0; i < count && complete && cache.data; ++i) {
                 const auto plane = planes[i];
                 if (!plane.base || st.page_mul < 1) return fail("invalid KV layout", cudaErrorInvalidValue);
                 const size_t width = plane.bytes, pitch = width * st.page_mul;
