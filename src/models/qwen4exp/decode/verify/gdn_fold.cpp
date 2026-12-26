@@ -536,7 +536,7 @@ void Verifier::fold_record_inputs(int T, cudaStream_t cs) {
 void Verifier::fold_record_layer(int64_t gi, const basalt::kernels::DecRecArgs& ra, int n, cudaStream_t cs) {
     using namespace basalt::kernels;
     GdnFold& f = *fold_;
-    const int max_n = std::min(n, kVerifySegMaxT);
+    const int max_n = std::min(n, kSegMaxT);   // the split kernels hold kSegMaxT rows a segment: a batch slot's window caps at it, the shadow's rows at kFoldMaxK
     dec_gdn_rec_seg_split_fold(ra, segf_, (size_t) gi * f.gdn_floats, std::min(n, segf_cap_), max_n, n, cs, gab_, f.d_tab,
                                (size_t) gi * f.p_layer);
     if (f.mode < 2) return;
