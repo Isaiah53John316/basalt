@@ -529,7 +529,7 @@ public:
         }
         w_ = kKeep * w_ + 1.0;
         ++n_;
-        fit();
+        fit_dirty_ = true;   // the fit is only read by shares/predict/ready/describe, at most once per round: defer it
     }
     /// The drafter's pass of a round took `ms`.
     void observe_draft(double ms) {
@@ -537,8 +537,11 @@ public:
         draft_ms_ = nd_ == 0 ? ms : draft_ms_ + 0.1 * (ms - draft_ms_);
         ++nd_;
     }
-    bool ready() const { return ok_; }
-    double predict(int rows) const { return std::max(1e-3, p_[0] + p_[1] * rows + p_[2] * uniq(rows)); }
+    bool ready() const { ensure_fit(); return ok_; }
+    double predict(int rows) const {
+        ensure_fit();
+        return std::max(1e-3, p_[0] + p_[1] * rows + p_[2] * uniq(rows));
+    }
     /// Every slot's rows (one at least, `most` at most) from each slot's chances that its drafts 1.. are all accepted
     /// (joint[i][j], falling in j): the drafts taken in order of their chance while the expected tokens a ms grow.
     /// When `trim_rows` is given (window_rows_class), only executable widths that will not be silently trimmed are scored.
@@ -547,6 +550,7 @@ public:
                             DraftCuts* cuts = nullptr, const std::function<int(int)>& trim_rows = {}) {
         const int n = (int) joint.size();
         if (n == 0) return {};
+        ensure_fit();
         std::vector<int> out((size_t) n, 1);
         ++rounds_;
         std::vector<std::pair<double, int>> marg;
@@ -608,6 +612,7 @@ public:
         return out;
     }
     std::string describe() const {
+        ensure_fit();
         char b[160];
         std::snprintf(b, sizeof b, "t(R) = %.3f + %.4f R + %.4f U(R) ms, drafter %.3f ms (%s, %lld windows)", p_[0], p_[1], p_[2],
                       draft_ms_, ok_ ? "fitted" : "calibrating", (long long) n_);
@@ -618,7 +623,7 @@ private:
     uint32_t rng() { return seed_ = seed_ * 1664525u + 1013904223u; }
     // Non-negative least squares by coordinate descent on the columns scaled to unit RMS, a small ridge on the scaled
     // coefficients (NInfer's SpeculativeCostModel::fit)
-    void fit() {
+    void fit() const {
         if (n_ < kMinWindows || w_ <= 0.0) return;
         double norm[3], g[3][3], r[3], x[3] = {0.0, 0.0, 0.0};
         for (int i = 0; i < 3; ++i) norm[i] = std::sqrt(m_[i][i] / w_);
@@ -646,12 +651,20 @@ private:
         for (int i = 0; i < 3; ++i) p_[i] = p[i];
         ok_ = true;
     }
+    void ensure_fit() const {
+        if (fit_dirty_) {
+            fit_dirty_ = false;
+            fit();
+        }
+    }
     static constexpr int64_t kMinWindows = 24;
     int e_ = 0, k_ = 0, last_rows_ = 0;
-    double m_[3][3] = {}, v_[3] = {}, p_[3] = {}, w_ = 0.0;
+    double m_[3][3] = {}, v_[3] = {}, w_ = 0.0;
+    mutable double p_[3] = {};
     double draft_ms_ = 0.0;
     int64_t n_ = 0, nd_ = 0, rounds_ = 0;
-    bool ok_ = false;
+    mutable bool ok_ = false;
+    mutable bool fit_dirty_ = false;
     uint32_t seed_ = 12345u;
 };
 
