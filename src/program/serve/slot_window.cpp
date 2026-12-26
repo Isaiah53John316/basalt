@@ -92,12 +92,15 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     }
     int T = w.T;
     std::copy(sl.dprob, sl.dprob + std::min(T - 1, sl.n_dr), w.chance);
-    w.win.assign((size_t) std::max(T, most), 0);
+    // The grammar branch below may append up to cap <= most-1 drafts past the window, so it alone needs the room; the
+    // common path is exactly T rows and every one is overwritten below, so it needs no fill.
+    const bool grammar_room = sl.guard != nullptr && sl.guard->on() && most >= 2 && !(is_tree && !w.from_sfx);
+    w.win.resize((size_t) (grammar_room ? std::max(T, most) : T));
     w.win[0] = sl.x;
     std::copy_n(w.from_sfx ? sl.sbuf.data() : sl.dr, T - 1, w.win.begin() + 1);
     bool grammar_added = false;
     w.n_neural = w.from_sfx ? 0 : (T - 1);
-    if (sl.guard != nullptr && sl.guard->on() && most >= 2 && !(is_tree && !w.from_sfx)) {
+    if (grammar_room) {
         const int n_in = T - 1;
         const int cap = (int) std::min<int64_t>((int64_t) (most - 1), std::max<int64_t>(0, sl.max_new - sl.produced - 1));
         const bool allow_extend = w.from_sfx || sp.greedy || sp.temperature <= 0.0f;
