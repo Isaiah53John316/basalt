@@ -243,6 +243,11 @@ void KvArena::recount() {
 
 void KvArena::release_all_mappings() {
     if (!flat_) {
+        // A queued batch window's KV copy (or any in-flight work) may still read these granules, so let the device
+        // drain before unmapping - as every other elastic unmap path does (unmap, close, ElasticArray's trim,
+        // release_mappings and privatize_from all synchronize first).  Unmapping under a queued copy leaves the
+        // driver reading a granule that is reserved-but-unmapped, an access violation at a granule-aligned address.
+        (void) cudaDeviceSynchronize();
         for (Array& a : arrays_) {
             for (size_t j = a.extents.size(); j > 0; --j) {   // from the back: a res extent's pages are the last of res_handles
                 const Extent& x = a.extents[j - 1];
