@@ -385,8 +385,9 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
             rec_sync<SUB>();
         }
     } else {
-    // the chain: row t's output partials in red_o[t & 1]; the barrier of row t + 1 (or the closing one) publishes
-    // them, which warp 0 sums before it reaches the next barrier — one barrier a row, as rec_split_seg_kernel's chain
+    // the chain: row t's output partials in red_o[t & 1]; a barrier a row publishes them and warp 0 sums them for
+    // that same row, before the next row reuses the buffer — the ping-pong's cross-row read let warp 0 sum a buffer
+    // another warp had not published yet
     for (int t = 0; t < T; ++t) {
         const int u = t & 1;
         const float g = __expf(sm.g[t]);
@@ -395,17 +396,6 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
         for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sm.kn[t][rg * RPG + r], kv);
         sm.red_kv[rg][lane] = kv;
         rec_sync<SUB>();
-        if (rg == 0 && t > 0) {   // the previous row's partials, published by this barrier
-            const float oc = (sm.red_o[u ^ 1][0][lane] + sm.red_o[u ^ 1][1][lane] + sm.red_o[u ^ 1][2][lane] +
-                              sm.red_o[u ^ 1][3][lane]) * rsqrtf((float) S);
-            if constexpr (SPLIT) {
-                a.o[(size_t) (t - 1) * value_dim + head * S + col] = oc;
-            } else {
-                const float sq_part = sq32(oc);
-                sm.oc[t - 1][lane] = oc;
-                if (lane == t - 1) wsum_t = sq_part;
-            }
-        }
         const float kv_col = sm.red_kv[0][lane] + sm.red_kv[1][lane] + sm.red_kv[2][lane] + sm.red_kv[3][lane];
         const float delta = (sm.v[t][lane] - g * kv_col) * sm.b[t];
         float o = 0.0f;
@@ -415,18 +405,17 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
             o = fmaf(s[r], sm.qn[t][rg * RPG + r], o);
         }
         sm.red_o[u][rg][lane] = o;
-    }
-    rec_sync<SUB>();
-    if (rg == 0) {   // the last row's partials, published by the closing barrier
-        const int u = (T - 1) & 1;
-        const float oc = (sm.red_o[u][0][lane] + sm.red_o[u][1][lane] + sm.red_o[u][2][lane] + sm.red_o[u][3][lane]) *
-                         rsqrtf((float) S);
-        if constexpr (SPLIT) {
-            a.o[(size_t) (T - 1) * value_dim + head * S + col] = oc;
-        } else {
-            const float sq_part = sq32(oc);
-            sm.oc[T - 1][lane] = oc;
-            if (lane == T - 1) wsum_t = sq_part;
+        rec_sync<SUB>();
+        if (rg == 0) {
+            const float oc = (sm.red_o[u][0][lane] + sm.red_o[u][1][lane] + sm.red_o[u][2][lane] + sm.red_o[u][3][lane]) *
+                             rsqrtf((float) S);
+            if constexpr (SPLIT) {
+                a.o[(size_t) t * value_dim + head * S + col] = oc;
+            } else {
+                const float sq_part = sq32(oc);
+                sm.oc[t][lane] = oc;
+                if (lane == t) wsum_t = sq_part;
+            }
         }
     }
     }
