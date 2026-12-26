@@ -96,6 +96,7 @@ struct Verifier::WindowRecorder {
     const int32_t* pos_k = nullptr;
     const int32_t* pos_i = nullptr;
     std::vector<int64_t> gdn_idx, qsa_idx;
+    std::vector<kernels::FusedGrArgs> gr_fa_;   // the gr read's per-token args, reused across a window's halves and layers
     int64_t gdn_first = -1;
     bool lazy = false;
     kernels::GdnCommitLayers lazy_args{};
