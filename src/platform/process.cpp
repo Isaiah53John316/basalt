@@ -19,6 +19,7 @@
 
 #if defined(_WIN32)
 #include "basalt/platform/win.hpp"
+#include <tlhelp32.h>
 #include <fcntl.h>   // _O_BINARY, _O_WRONLY, _O_RDONLY
 #include <io.h>      // _open_osfhandle, _read, _write, _close
 #else
@@ -528,11 +529,40 @@ void write_crash_backtrace() noexcept {
 #if defined(_WIN32)
     const USHORT n = CaptureStackBackTrace(0, 24, frames, nullptr);
     if (n > 0) {
+        // Resolve each frame to its module so a raw backtrace is symbolizable offline: snapshot the module list once.
+        struct Mod { uintptr_t base, end; char name[MAX_PATH]; };
+        Mod mods[128];
+        int nmod = 0;
+        {
+            HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+            if (snap != INVALID_HANDLE_VALUE) {
+                MODULEENTRY32 me{};
+                me.dwSize = sizeof(me);
+                for (BOOL ok = Module32First(snap, &me); ok; ok = Module32Next(snap, &me)) {
+                    if (nmod < 128) {
+                        mods[nmod].base = (uintptr_t) me.modBaseAddr;
+                        mods[nmod].end = (uintptr_t) me.modBaseAddr + me.modBaseSize;
+                        lstrcpynA(mods[nmod].name, me.szModule, MAX_PATH);
+                        ++nmod;
+                    }
+                }
+                CloseHandle(snap);
+            }
+        }
         CrashBuf b;
         b.puts("basalt crash: error: backtrace:");
         for (USHORT i = 0; i < n; ++i) {
             b.putc(' ');
             b.put_hex((uintptr_t) frames[i]);
+            const uintptr_t f = (uintptr_t) frames[i];
+            for (int m = 0; m < nmod; ++m)
+                if (f >= mods[m].base && f < mods[m].end) {
+                    b.puts(" ");
+                    b.puts(mods[m].name);
+                    b.puts("+0x");
+                    b.put_hex(f - mods[m].base);
+                    break;
+                }
         }
         b.putc('\n');
         write_crash_line(b);
