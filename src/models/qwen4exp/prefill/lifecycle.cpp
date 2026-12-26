@@ -39,7 +39,9 @@ void Prefill::release() {
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
     if (impl_->copy) cudaStreamSynchronize(impl_->copy);
     if (impl_->history_copy) cudaStreamSynchronize(impl_->history_copy);
-    for (auto& prefix : impl_->prefixes) if (prefix.data) cudaFree(prefix.data);
+    if (impl_->prefix_arena) cudaFree(impl_->prefix_arena);
+    impl_->prefix_arena = nullptr;
+    impl_->prefix_arena_bytes = 0;
     impl_->prefixes.clear();
     impl_->prefix_bytes = 0;
     impl_->history_busy = false;

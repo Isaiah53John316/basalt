@@ -289,43 +289,41 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         if (pages) {
             if (m.prefixes.size() <= (size_t) qsa_index) m.prefixes.resize((size_t) qsa_index + 1);
             auto& cache = m.prefixes[(size_t) qsa_index];
-            // #1: a short first prompt must not cap later reuse, so the block grows with the longest prefix
-            // seen.  Bound the growth by the budget: at most what is left of it plus this layer's own block.
-            const size_t room = (budget - m.prefix_bytes + (cache.data ? cache.capacity : 0)) / stride;
-            const size_t snap_pages = std::min(pages, room);
-            const size_t wanted = stride * snap_pages;
             auto fail = [&](const char* action, cudaError_t rc) {
                 cache.tokens.clear();
                 err = std::string("kv-block-share: ") + action + " at QSA layer " + std::to_string(qsa_index) +
                       ": " + cudaGetErrorString(rc);
                 return false;
             };
-            if (wanted > (cache.data ? cache.capacity : 0)) {
+            // #4: one arena for every QSA layer, a fixed per_layer-byte slot each, instead of twelve separate
+            // device allocations fragmenting the budget.  #1: it grows (free the old, allocate bigger, carry
+            // the saved bytes across) if a later prompt needs more than the arena holds.
+            const size_t needed = per_layer * (size_t) std::max<int64_t>(1, n_qsa);
+            if (needed > m.prefix_arena_bytes) {
                 uint8_t* nd = nullptr;
-                const auto rc = cudaMallocAsync((void**) &nd, wanted, m.cs);
+                const auto rc = cudaMallocAsync((void**) &nd, needed, m.cs);
                 if (rc == cudaSuccess) {
-                    // carry the saved bytes across so the restore below still reads the reused prefix
-                    if (cache.data && cache.capacity) {
-                        const auto rc2 = cudaMemcpyAsync(nd, cache.data, cache.capacity,
+                    if (m.prefix_arena && m.prefix_arena_bytes) {
+                        const auto rc2 = cudaMemcpyAsync(nd, m.prefix_arena, m.prefix_arena_bytes,
                                                          cudaMemcpyDeviceToDevice, m.cs);
                         if (rc2 != cudaSuccess) {
                             cudaFreeAsync(nd, m.cs);
-                            return fail("growing snapshot", rc2);
+                            return fail("growing snapshot arena", rc2);
                         }
                     }
-                    if (cache.data) {
-                        m.prefix_bytes -= cache.capacity;
-                        cudaFreeAsync(cache.data, m.cs);
-                    }
-                    cache.data = nd;
-                    cache.capacity = wanted;
-                    m.prefix_bytes += wanted;
+                    if (m.prefix_arena) cudaFreeAsync(m.prefix_arena, m.cs);
+                    m.prefix_arena = nd;
+                    m.prefix_arena_bytes = needed;
+                    for (size_t i = 0; i < m.prefixes.size(); ++i) m.prefixes[i].data = nd + i * per_layer;
                 } else if (rc == cudaErrorMemoryAllocation) {
-                    (void) cudaGetLastError(); // no spare VRAM, keep the old block and the fresh append
-                } else return fail("allocating snapshot", rc);
+                    (void) cudaGetLastError(); // no spare VRAM, keep the old arena and the fresh append
+                } else return fail("allocating snapshot arena", rc);
             }
+            m.prefix_bytes = m.prefix_arena_bytes;
+            cache.data = m.prefix_arena ? m.prefix_arena + (size_t) qsa_index * per_layer : nullptr;
+            cache.capacity = per_layer;
             const uint64_t prov = owner.kv_provenance();
-            const size_t usable = stride ? std::min(snap_pages, cache.capacity / stride) : 0;
+            const size_t usable = stride ? std::min(pages, per_layer / stride) : 0;
             size_t valid = 0, reused = 0;
             bool same = cache.provenance == prov;
             for (size_t b = 0; b < usable; ++b) {

@@ -42,6 +42,8 @@ struct Prefill::Impl {
     };
     std::vector<Prefix> prefixes;
     size_t prefix_bytes = 0;
+    uint8_t* prefix_arena = nullptr;     // #4: one device block for every QSA layer's snapshot, per-layer slots
+    size_t prefix_arena_bytes = 0;
     const core::WeightTable* wt = nullptr;
     const core::ModelGeometry* g = nullptr;
     core::SessionState* ss = nullptr;
