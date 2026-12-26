@@ -320,7 +320,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                         tails.push_back(2 * prow);
                     }
                     KvArena* ga = new KvArena();
-                    if (!ga->open(stride, pages, s.page_size, err, tails)) {
+                    // the CoW ranges hold a sub-range per (state, plane): layers states x n_kv planes each
+                    if (!ga->open(stride, pages, s.page_size, err, tails, grp->layers * (int64_t) n_kv)) {
                         basalt::log::error("basalt", "elastic KV: %s", err.c_str());
                         delete ga;
                         return 0;
@@ -413,14 +414,28 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             return grouped ? grp->arena->array((size_t) tenant[i]) + (uint64_t) tenant_at[i] * kv_pb[i] : a->array(i);
         };
         st.kv_arena = a;
-        st.cow_ext_base = a != nullptr ? a->cow_base(0) : nullptr;   // --kv-block-share: CoW slots live right after the pool
-        st.cow_reservoir = a != nullptr ? a->reservoir() : nullptr;
-        // --kv-block-share: the per-plane CoW slot bases and the slot stride, so a rewritten page-table entry
-        // (n_pages + page) resolves to the copied bytes in the kernel (qsa_cow.hpp).  Each pool array has its own
-        // CoW range; the slot stride is granule-aligned and holds the array's whole page plane.
-        if (a != nullptr) {
+        // --kv-block-share copy-on-write: the range this state's CoW slots live in.  A grouped state's planes are
+        // tenants of the GROUP arena's arrays, so its CoW slots live in the group arena's per-array CoW ranges, in a
+        // sub-range of its own (state ordinal `cow_j`, plane `plane`): sub = cow_j * n_kv + plane.  An ungrouped state's
+        // planes are its own arena's arrays in plane order, sub-range 0.  Without the sub-range two states - or two
+        // same-size planes of one state - CoW'ing the same logical page would write the same physical slot and clobber.
+        const int64_t cow_j = grouped ? grp->cow_next++ : 0;
+        const KvArena* cow_src = grouped ? grp->arena : a;
+        const uint64_t cow_stride = cow_src != nullptr ? cow_src->cow_slot(0) : 0;
+        const auto cow_of = [&](int plane) -> uint8_t* {
+            if (cow_src == nullptr) return nullptr;
+            const size_t arr = grouped ? (size_t) tenant[plane] : (size_t) plane;
+            const uint64_t off =
+                grouped ? (uint64_t) (cow_j * (int64_t) n_kv + plane) * (uint64_t) pages * cow_stride : 0;
+            return cow_src->cow_base(arr) + off;
+        };
+        st.cow_ext_base = cow_of(0);
+        st.cow_reservoir = cow_src != nullptr ? cow_src->reservoir() : nullptr;
+        // the per-plane CoW slot bases and the slot stride, so a rewritten page-table entry (n_pages + page) resolves
+        // to the copied bytes in the kernel (qsa_cow.hpp).  The stride is granule-aligned and holds a plane's whole page.
+        if (cow_src != nullptr) {
             st.cow.n_pages = pages;
-            st.cow.stride = a->cow_slot(0);
+            st.cow.stride = cow_stride;
         }
         if (pooled_grouped) {
             st.idx_pooled = (float*) (grp->arena->array((size_t) grp->pooled) + (uint64_t) pooled_tenant * row);
@@ -435,22 +450,22 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         }
         if (st.kv_hybrid) {
             st.k_q = (int8_t*) pool_array(0); st.k_scale = (uint16_t*) pool_array(1); st.v_q4 = pool_array(2);
-            st.cow.k_q = a ? a->cow_base(0) : nullptr; st.cow.k_scale = a ? a->cow_base(1) : nullptr;
-            st.cow.v_q4 = a ? a->cow_base(2) : nullptr;
+            st.cow.k_q = cow_of(0); st.cow.k_scale = cow_of(1);
+            st.cow.v_q4 = cow_of(2);
         } else if (st.kv_k8v5) {
             st.k_q80 = pool_array(0); st.v_q51 = pool_array(1);
-            st.cow.k_q80 = a ? a->cow_base(0) : nullptr; st.cow.v_q51 = a ? a->cow_base(1) : nullptr;
+            st.cow.k_q80 = cow_of(0); st.cow.v_q51 = cow_of(1);
         } else if (st.kv_q4) {
             st.k_q4 = pool_array(0); st.v_q4 = pool_array(1);
-            st.cow.k_q4 = a ? a->cow_base(0) : nullptr; st.cow.v_q4 = a ? a->cow_base(1) : nullptr;
+            st.cow.k_q4 = cow_of(0); st.cow.v_q4 = cow_of(1);
         } else if (st.kv_int8) {
             st.k_q = (int8_t*) pool_array(0); st.v_q = (int8_t*) pool_array(1);
             st.k_scale = (uint16_t*) pool_array(2); st.v_scale = (uint16_t*) pool_array(3);
-            st.cow.k_q = a ? a->cow_base(0) : nullptr; st.cow.v_q = a ? a->cow_base(1) : nullptr;
-            st.cow.k_scale = a ? a->cow_base(2) : nullptr; st.cow.v_scale = a ? a->cow_base(3) : nullptr;
+            st.cow.k_q = cow_of(0); st.cow.v_q = cow_of(1);
+            st.cow.k_scale = cow_of(2); st.cow.v_scale = cow_of(3);
         } else {
             st.k_pool = (uint16_t*) pool_array(0); st.v_pool = (uint16_t*) pool_array(1);
-            st.cow.k_pool = a ? a->cow_base(0) : nullptr; st.cow.v_pool = a ? a->cow_base(1) : nullptr;
+            st.cow.k_pool = cow_of(0); st.cow.v_pool = cow_of(1);
         }
     } else if (g_kv_external && p.mode == 0) {
         // the caller's pools: the pointers stay null until it sets them

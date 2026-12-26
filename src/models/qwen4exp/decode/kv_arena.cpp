@@ -89,7 +89,7 @@ KvReservoir* current_card_reservoir() {
 KvArena::~KvArena() { close(); }
 
 bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64_t page_cells, std::string& err,
-                   const std::vector<uint64_t>& tail_bytes) {
+                   const std::vector<uint64_t>& tail_bytes, int64_t cow_tenants) {
     close();
     if (pages <= 0 || page_cells <= 0 || page_bytes.empty()) {
         err = "KvArena: empty layout";
@@ -129,9 +129,10 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
         // slot, so adjacent pages overlapped and the last overran).
         if (!flat_ && g_cow_reserve) {
             const uint64_t slot = (a.page_bytes + gran_ - 1) / gran_ * gran_;
-            const uint64_t cow_bytes = slot * (uint64_t) pages;
+            const uint64_t cow_bytes = slot * (uint64_t) pages * (uint64_t) (cow_tenants > 0 ? cow_tenants : 1);
             a.cow_base = cow_bytes ? vmm::reserve(cow_bytes) : nullptr;
             a.cow_slot = slot;
+            a.cow_range = cow_bytes;
         }
         arrays_.push_back(a);
     }
@@ -199,7 +200,7 @@ void KvArena::close() {
             if (ok) refund(x);
         }
         if (!a.borrowed) vmm::release_range(a.base, a.reserved);   // a borrowed range's address belongs to its owner
-        if (a.cow_base != nullptr && !a.borrowed) vmm::release_range(a.cow_base, a.cow_slot * pages_);
+        if (a.cow_base != nullptr && !a.borrowed) vmm::release_range(a.cow_base, a.cow_range);
     }
     arrays_.clear();
     budget_.reset();

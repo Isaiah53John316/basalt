@@ -384,6 +384,10 @@ struct QsaKvGroup {
     /// when a page holds one pooled row; -1: each state keeps its pooled keys in its own range.
     int pooled = -1;
     int64_t pooled_taken = 0;           ///< pooled tenants taken so far
+    /// --kv-block-share: the next state's CoW sub-range ordinal.  Each grouped state takes one (its planes' CoW slots
+    /// live at sub = ord * n_kv + plane inside the group arena's per-array CoW ranges), so two states - or two same-size
+    /// planes of one state - CoW'ing the same logical page never share a physical slot.
+    int64_t cow_next = 0;
 };
 void qsa_set_kv_group(QsaKvGroup* group);
 int64_t qsa_kv_elastic();

@@ -69,8 +69,11 @@ public:
     /// granularity).  The tail is a few rows past the last page that an array keeps once it has any page (the
     /// indexer's spare rows).  Nothing is backed yet.  Without the driver's virtual memory management each range is
     /// allocated whole instead (flat): `map` then only zeroes, `unmap` gives nothing back, and `grow_bytes` is 0.
+    /// `cow_tenants` is how many states share this arena's copy-on-write ranges (a grouped session's layers x their
+    /// planes): each array's CoW range holds `cow_tenants * pages` granule-aligned slots instead of `pages`, so no two
+    /// states' (or two same-size planes of one state's) CoW of the same logical page land on one slot.  1: a private arena.
     bool open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64_t page_cells, std::string& err,
-              const std::vector<uint64_t>& tail_bytes = {});
+              const std::vector<uint64_t>& tail_bytes = {}, int64_t cow_tenants = 1);
     /// The same arrays on ranges another (not flat) arena reserved (`bases`, each `page_bytes[i] * pages` bytes rounded up
     /// to the granularity, starting on a granule): this arena backs and gives back pages there, and never releases the
     /// ranges.  The owner outlives it; no two arenas back the same bytes.
@@ -182,6 +185,7 @@ private:
         bool res_paged = false;   // its device extents come from the card's reservoir until it holds none again
         uint8_t* cow_base = nullptr;   // --kv-block-share CoW extension range, right after `reserved` (null: none)
         uint64_t cow_slot = 0;         // bytes per CoW slot in that range: round_up(page_bytes, gran)
+        uint64_t cow_range = 0;        // the whole CoW range reserved (cow_slot * pages * cow_tenants), for close()
         uint64_t mapped() const { return extents.empty() ? 0 : extents.back().off + extents.back().bytes; }
     };
     uint64_t need(const Array& a, int64_t cells) const;
