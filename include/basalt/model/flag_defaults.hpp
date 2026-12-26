@@ -9,7 +9,6 @@ inline constexpr const char* ple_io = "direct";
 inline constexpr int64_t ple_row_cache = 1048576;
 inline constexpr int ple_inflight = 256;
 inline constexpr double ple_delay_us = 0.0;
-inline constexpr int64_t kv_resident = 0;
 inline constexpr int64_t kv_vram_mib = 0;
 inline constexpr double decode_cpu_share = 0.0;
 inline constexpr double pcie_share = 0.0;

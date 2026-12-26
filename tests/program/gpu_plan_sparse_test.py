@@ -125,7 +125,8 @@ def main():
                 if sparse["arch"] == "qwen4exp":
                     check_qwen_cache(basalt, copy, env)
                     args = ("--gpu", "0", "--kv", "k8v4", "--spec", "0", "--max-context", "262144", "--kv-resident")
-                    unstreamed, _ = plan(basalt, copy, env, *args, "0")
+                    # A zero resident window must consume exactly one value and leave the next flag intact.
+                    unstreamed, _ = plan(basalt, copy, env, *args, "0", "--kv-vram-mib", "0")
                     if unstreamed["memory"] is None:
                         print(f"FAIL {pack}: K8V4 without streaming has no plan")
                         failed += 1
