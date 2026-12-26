@@ -223,7 +223,7 @@ Add-Setting 4 'gdn_fold' 'Deferred GDN updates' 'Apply pending state during the 
 Add-Setting 4 'direct_nvfp4' 'Direct NVFP4 attention' 'Requires NVFP4 KV on Qwen4. Results may differ slightly from standard attention.' 'choice' 'Off|On' 0
 Add-Setting 4 'kv_prefetch' 'KV prefetch' 'Fetch the next value tile early. Requires Direct NVFP4 attention and nvfp4 KV.' 'choice' 'Off|On' 0
 Add-Setting 4 'kv_locality' 'KV batch locality' 'Group similar history lengths across adjacent decode batches. No effect with a single batch.' 'choice' 'Off|On' 0
-Add-Setting 4 'graph_prio_low' 'Low priority for secondary graphs' 'Restart required. Give competing streams priority.' 'choice' 'Off|On' 0
+Add-Setting 4 'graph_prio_low' 'Low priority for secondary graphs' 'Restart required. Give competing streams priority.' 'choice' 'Off|On' 1
 Add-Setting 4 'numa_place' 'NUMA worker placement' 'Restart required. Intended for multiple memory nodes.' 'choice' 'Off|On' 0
 Add-Setting 4 'tokenizer_parallel' 'Parallel native tokenizer' 'Restart required. Large native inputs can use eight vocabulary copies. Python tokenization is separate.' 'choice' 'Off|On' 0
 Add-Setting 4 'attn_f16qk' 'FP16 attention tile scores' 'Restart required. Changes precision on supported attention paths. Compare output quality.' 'choice' 'Off|On' 0
@@ -234,7 +234,7 @@ Add-Setting 4 'park_kv_int8' 'INT8 KV parking' 'Restart required. Park KV as INT
 Add-Setting 4 'kv_offload' 'KV offload' 'Restart required. Stream KV over PCIe to free VRAM.' 'choice' 'Off|On' 1
 Add-Setting 4 'dec_bs' 'Block-scaled decode' 'Restart required. Experimental E4M3 block-scaled GPU expert tiles. Output can change.' 'choice' 'Off|On' 0
 Add-Setting 4 'engine.kv-block-share' 'KV block share' 'Restart required. Reuse exact-position prefix KV blocks across sessions.' 'choice' 'Off|On' 1
-Add-Setting 4 'graph_prio_raise' 'Raise GDN/QSA graph priority' 'Restart required. Post-capture, run GDN/QSA nodes at greatest priority. Off until an ABBA confirms the win.' 'choice' 'Off|On' 0
+Add-Setting 4 'graph_prio_raise' 'Raise GDN/QSA graph priority' 'Restart required. Post-capture, run GDN/QSA nodes at greatest priority. Off until an ABBA confirms the win.' 'choice' 'Off|On' 1
 $notice=[Windows.Controls.TextBlock]::new()
 $notice.Text=@"
 Now available (validated by targeted checks)
