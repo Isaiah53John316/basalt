@@ -196,25 +196,21 @@ void launch_rows_f16(const float* x, int rows, uint16_t* xh, cudaStream_t s) {
 }
 
 bool compact_sm() {
+    // The thread's device never changes under it (peer threads live on their peer, engine threads on device 0), so the
+    // index is queried once and the compact-SM verdict cached with it.
     static thread_local int cached_dev = -1;
     static thread_local bool cached = false;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) {
-        (void) cudaGetLastError();
-        cached_dev = -1;
-        cached = false;
-        return false;
-    }
-    if (cached_dev != dev) {
+    if (cached_dev < 0) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
         int integrated = 0, sms = 0;
         if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess
             && cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess) {
             cached = integrated != 0 && sms > 0 && sms <= kCompactSmMax;
             cached_dev = dev;
-        } else {
-            (void) cudaGetLastError();
-            cached_dev = -1;
-            cached = false;
         }
     }
     return cached;
