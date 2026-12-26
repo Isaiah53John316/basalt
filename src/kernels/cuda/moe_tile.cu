@@ -19,8 +19,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
-#include <utility>
-#include <vector>
 
 namespace basalt::kernels::moe {
 namespace {
@@ -153,14 +151,22 @@ NativeExpertLayout layout_of(const Experts& e) {
 
 void ensure_smem(const void* kern, size_t smem) {
     if (smem <= 44 * 1024) return;
-    static thread_local std::vector<std::pair<const void*, int>> set_kerns;
+    // The (kernel, device) pairs whose smem allowance is raised, in a fixed array: a model launches few distinct
+    // large-smem kernels, and a full array just re-sets the attribute (idempotent) rather than growing anything.
+    constexpr int kSetMax = 64;
+    static thread_local const void* ks[kSetMax] = {};
+    static thread_local int devs[kSetMax] = {};
+    static thread_local int n = 0;
     int dev = 0;
     check_err(cudaGetDevice(&dev), "moe tile device");
-    for (const auto& kd : set_kerns) {
-        if (kd.first == kern && kd.second == dev) return;
-    }
+    for (int i = 0; i < n; ++i)
+        if (ks[i] == kern && devs[i] == dev) return;
     check_err(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem), "moe tile smem");
-    set_kerns.emplace_back(kern, dev);
+    if (n < kSetMax) {
+        ks[n] = kern;
+        devs[n] = dev;
+        ++n;
+    }
 }
 
 // Launches a kernel in the mode matching the PDL launch state: only the PDL instantiation emits griddepcontrol.wait /
