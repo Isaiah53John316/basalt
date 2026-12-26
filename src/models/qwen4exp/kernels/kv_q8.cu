@@ -33,7 +33,7 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
                                     uint16_t* __restrict__ k_scale, uint16_t* __restrict__ v_scale,
                                     const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                                     const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
-                                    int head_dim, int page_size, KvHostPools host) {
+                                    int head_dim, int page_size, KvHostPools host, QsaCow cow) {
     const long long pos = (long long) __ldg(step + kStepPos);
     const int h = blockIdx.x, g = blockIdx.y, t = threadIdx.x;
     const bool is_v = blockIdx.z == 1;
@@ -56,9 +56,17 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
     // KV streaming: the host copy (identity layout) always, the VRAM page only if the block is resident
     const long long page = (long long) table[pos / page_size];
     if (page >= 0) {
-        const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
-        (is_v ? v_q : k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
-        if (t == 0) (is_v ? v_scale : k_scale)[row * groups + g] = gs.sbits;
+        // a CoW'd page (entry >= n_pages) writes into its plane's CoW slot, not the pool (qsa_cow.hpp)
+        const long long intra = (long long) h * page_size + (pos % page_size);
+        const long long code_pb = (long long) kv_heads * page_size * head_dim;
+        const long long scale_pb = (long long) kv_heads * page_size * groups * 2;
+        if (is_v) {
+            qsa_cow_base(v_q, cow.v_q, cow, page, code_pb)[intra * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+            if (t == 0) qsa_cow_base(v_scale, cow.v_scale, cow, page, scale_pb)[intra * groups + g] = gs.sbits;
+        } else {
+            qsa_cow_base(k_q, cow.k_q, cow, page, code_pb)[intra * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+            if (t == 0) qsa_cow_base(k_scale, cow.k_scale, cow, page, scale_pb)[intra * groups + g] = gs.sbits;
+        }
     }
     if (host.k_q != nullptr) {
         const long long blk = host.ring_blocks > 0 ? ((pos / page_size) % host.ring_blocks) : (pos / page_size);
@@ -114,12 +122,12 @@ __global__ void kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t
 
 void kv_append_q8_step(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, const int32_t* page_table,
                        const int32_t* step, const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
-                       const KvHostPools* host) {
+                       const KvHostPools* host, QsaCow cow) {
     validate(s, "kv_append_q8");
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), 2);
     kv_append_q8_kernel<<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
         k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
-        (int) s.page_size, host ? *host : KvHostPools{});
+        (int) s.page_size, host ? *host : KvHostPools{}, cow);
     check("kv_append_q8 launch");
 }
 

@@ -36,6 +36,7 @@
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_cow.hpp"
 #include "basalt/models/qwen4exp/kernels/ple.hpp"
 
 #include <cstdio>
@@ -242,6 +243,10 @@ struct QsaState {
     uint8_t* cow_ext_base = nullptr;
     /// The reservoir that can hand out fresh physical pages for CoW.  Null: no CoW.
     struct KvReservoir* cow_reservoir = nullptr;
+    /// --kv-block-share: per-plane CoW slot bases and the slot stride, so a rewritten page-table entry
+    /// (n_pages + page) resolves to the copied bytes in the kernel (kernels/qsa_cow.hpp).  Filled from the
+    /// arena's per-array CoW ranges at init; null bases mean that plane has no CoW range.
+    basalt::kernels::QsaCow cow;
     /// The elastic KV (qsa_set_kv_elastic): the pool arrays above live in this arena's ranges, and only its first
     /// `cells()` cells are backed.  Null: the pools are carved from the session arena, all backed.
     KvArena* kv_arena = nullptr;

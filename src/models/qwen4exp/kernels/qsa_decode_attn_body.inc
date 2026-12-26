@@ -22,8 +22,12 @@ __device__ __forceinline__ float warp_max(float v) {
 
 // 8 consecutive values of one cell's key or value row for KV head `kvh`, dimensions [d0, d0+8).
 // Per-format bodies; `load8` below is the KV_MODE dispatcher. value=false is the K side, true the V side.
-__device__ __forceinline__ void load8_f16(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
-    const uint16_t* base = (value ? p.v_pool : p.k_pool) + row * HD + d0;
+// `page` is the page-table entry and `intra` the offset within the page, so a CoW'd page (entry >= n_pages) reads
+// its plane's CoW slot and a pool page reads the pool (qsa_cow.hpp); `nkv_ps` is kv_heads * page_size.
+__device__ __forceinline__ void load8_f16(const QsaAttnPools& p, bool value, long long page, long long intra, int d0,
+                                          long long nkv_ps, float* out) {
+    const long long pb = nkv_ps * HD * 2;
+    const uint16_t* base = qsa_cow_base(value ? p.v_pool : p.k_pool, value ? p.cow.v_pool : p.cow.k_pool, p.cow, page, pb) + intra * HD + d0;
     const uint4 raw = *reinterpret_cast<const uint4*>(base);
     const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
 #pragma unroll
@@ -33,20 +37,24 @@ __device__ __forceinline__ void load8_f16(const QsaAttnPools& p, bool value, lon
         out[2 * j + 1] = f.y;
     }
 }
-__device__ __forceinline__ void load8_q8(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
-    const int8_t* codes = (value ? p.v_q : p.k_q) + row * HD + d0;
-    const uint16_t sbits = (value ? p.v_scale : p.k_scale)[row * (HD / KV_Q8_GROUP) + d0 / KV_Q8_GROUP];
+__device__ __forceinline__ void load8_q8(const QsaAttnPools& p, bool value, long long page, long long intra, int d0,
+                                         long long nkv_ps, float* out) {
+    const long long code_pb = nkv_ps * HD, scale_pb = nkv_ps * (HD / KV_Q8_GROUP) * 2;
+    const int8_t* codes = qsa_cow_base(value ? p.v_q : p.k_q, value ? p.cow.v_q : p.cow.k_q, p.cow, page, code_pb) + intra * HD + d0;
+    const uint16_t sbits = qsa_cow_base(value ? p.v_scale : p.k_scale, value ? p.cow.v_scale : p.cow.k_scale, p.cow, page, scale_pb)[intra * (HD / KV_Q8_GROUP) + d0 / KV_Q8_GROUP];
     const float sc0 = __half2float(__ushort_as_half(sbits));
     const float sc = isfinite(sc0) ? sc0 : 0.0f;   // a group saved before the write clamp holds inf: inf * 0 is a NaN
     const uint2 raw = *reinterpret_cast<const uint2*>(codes);
 #pragma unroll
     for (int j = 0; j < 8; ++j) out[j] = (float) packed_s8(j < 4 ? raw.x : raw.y, j & 3) * sc;
 }
-__device__ __forceinline__ void load8_q4(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
+__device__ __forceinline__ void load8_q4(const QsaAttnPools& p, bool value, long long page, long long intra, int d0,
+                                         long long nkv_ps, float* out) {
     constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
+    const long long pb = nkv_ps * bytes_per_head;
     const int b = d0 / QK4_0;
     const int rem = d0 % QK4_0;
-    const block_q4_0* blk = reinterpret_cast<const block_q4_0*>((value ? p.v_q4 : p.k_q4) + row * bytes_per_head) + b;
+    const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(qsa_cow_base(value ? p.v_q4 : p.k_q4, value ? p.cow.v_q4 : p.cow.k_q4, p.cow, page, pb) + intra * bytes_per_head) + b;
     const float d = __half2float(__ushort_as_half(blk->d));
     const int j = (rem == 0 || rem == 16) ? 0 : 8;
     const uint8_t* bytes = blk->qs + j;
@@ -58,11 +66,13 @@ __device__ __forceinline__ void load8_q4(const QsaAttnPools& p, bool value, long
         for (int k = 0; k < 8; ++k) out[k] = (float) ((int)(bytes[k] >> 4) - 8) * d;
     }
 }
-__device__ __forceinline__ void load8_fp4(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
+__device__ __forceinline__ void load8_fp4(const QsaAttnPools& p, bool value, long long page, long long intra, int d0,
+                                          long long nkv_ps, float* out) {
     constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
+    const long long pb = nkv_ps * bytes_per_head;
     const int b = d0 / QK4_0;
     const int rem = d0 % QK4_0;
-    const block_q4_0* blk = reinterpret_cast<const block_q4_0*>((value ? p.v_q4 : p.k_q4) + row * bytes_per_head) + b;
+    const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(qsa_cow_base(value ? p.v_q4 : p.k_q4, value ? p.cow.v_q4 : p.cow.k_q4, p.cow, page, pb) + intra * bytes_per_head) + b;
     const float d = kv4_e4m3_value(rem < 16 ? (blk->d & 0xffu) : (blk->d >> 8)) * 16384.0f;
     const int j = (rem == 0 || rem == 16) ? 0 : 8;
     const uint8_t* bytes = blk->qs + j;
@@ -74,18 +84,22 @@ __device__ __forceinline__ void load8_fp4(const QsaAttnPools& p, bool value, lon
         for (int k = 0; k < 8; ++k) out[k] = kv4_e2m1_value14(bytes[k] >> 4) * d;
     }
 }
-__device__ __forceinline__ void load8_q80(const QsaAttnPools& p, long long row, int d0, float* out) {
+__device__ __forceinline__ void load8_q80(const QsaAttnPools& p, long long page, long long intra, int d0, long long nkv_ps,
+                                          float* out) {
     constexpr int bytes_per_head = (HD / K8V5_BLOCK) * sizeof(block_q8_0_kv);
-    const block_q8_0_kv* blk = reinterpret_cast<const block_q8_0_kv*>(p.k_q80 + row * bytes_per_head) + d0 / K8V5_BLOCK;
+    const long long pb = nkv_ps * bytes_per_head;
+    const block_q8_0_kv* blk = reinterpret_cast<const block_q8_0_kv*>(qsa_cow_base(p.k_q80, p.cow.k_q80, p.cow, page, pb) + intra * bytes_per_head) + d0 / K8V5_BLOCK;
     const float d = __half2float(__ushort_as_half(blk->d));
     const int at = d0 % K8V5_BLOCK;
 #pragma unroll
     for (int j = 0; j < 8; ++j) out[j] = (float) blk->qs[at + j] * d;
 }
-__device__ __forceinline__ void load8_q51(const QsaAttnPools& p, long long row, int d0, float* out) {
+__device__ __forceinline__ void load8_q51(const QsaAttnPools& p, long long page, long long intra, int d0, long long nkv_ps,
+                                          float* out) {
     constexpr int bytes_per_head = (HD / K8V5_BLOCK) * sizeof(block_q5_1_kv);
+    const long long pb = nkv_ps * bytes_per_head;
     const block_q5_1_kv* blk =
-        reinterpret_cast<const block_q5_1_kv*>(p.v_q51 + row * bytes_per_head) + d0 / K8V5_BLOCK;
+        reinterpret_cast<const block_q5_1_kv*>(qsa_cow_base(p.v_q51, p.cow.v_q51, p.cow, page, pb) + intra * bytes_per_head) + d0 / K8V5_BLOCK;
     const float d = __half2float(__ushort_as_half(blk->d)), m = __half2float(__ushort_as_half(blk->m));
     uint32_t qh = 0;
 #pragma unroll
@@ -99,16 +113,17 @@ __device__ __forceinline__ void load8_q51(const QsaAttnPools& p, long long row, 
     }
 }
 template <int KV_MODE>
-__device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
-    if constexpr (KV_MODE == 0) load8_f16(p, value, row, d0, out);
-    else if constexpr (KV_MODE == 1) load8_q8(p, value, row, d0, out);
-    else if constexpr (KV_MODE == 4) load8_fp4(p, value, row, d0, out);
+__device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long long page, long long intra, int d0,
+                                      long long nkv_ps, float* out) {
+    if constexpr (KV_MODE == 0) load8_f16(p, value, page, intra, d0, nkv_ps, out);
+    else if constexpr (KV_MODE == 1) load8_q8(p, value, page, intra, d0, nkv_ps, out);
+    else if constexpr (KV_MODE == 4) load8_fp4(p, value, page, intra, d0, nkv_ps, out);
     else if constexpr (KV_MODE == 7) {
-        if (value) load8_q51(p, row, d0, out);
-        else load8_q80(p, row, d0, out);
+        if (value) load8_q51(p, page, intra, d0, nkv_ps, out);
+        else load8_q80(p, page, intra, d0, nkv_ps, out);
     }
     else if constexpr (KV_MODE == 3)
-        load8_q8(p, false, row, d0, out);   // K8V4's K is INT8, the only side read here; its V has the reader below
+        load8_q8(p, false, page, intra, d0, nkv_ps, out);   // K8V4's K is INT8, the only side read here; its V has the reader below
 }
 
 template <int KV_MODE, bool SEG = false>
@@ -128,7 +143,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
     part_l += (size_t) blockIdx.z * (size_t) scratch_stride;
     __shared__ __align__(16) float sq[G][HD];     // 12 KB: this KV head's query heads
     __shared__ float sp[G][CHUNK];                // scores, then probabilities
-    __shared__ long long srow[CHUNK];             // pool row of each cell (page, kv head, slot)
+    __shared__ long long srow[CHUNK];             // offset of each cell within its page (kv head, slot)
+    __shared__ long long spage[CHUNK];            // the cell's page-table entry (pool page or CoW slot index)
     const int n_ids = __ldg(step + kStepWidth);
     const int chunk = blockIdx.x, kvh = blockIdx.y;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -149,25 +165,29 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
     }
     for (int i = t; i < G * HD; i += THREADS) sq[i / HD][i % HD] = q[(size_t) (kvh * G) * HD + i];
     if (t < CHUNK) {
-        long long r = -1;
+        spage[t] = -1;
+        srow[t] = 0;
         if (t < n_here) {
             const int cell = ids[c0 + t];
             const long long page = (long long) p.page_table[cell / page_size];
             // a block the KV streaming could not make resident keeps page -1 (ctl[3]); its cells are masked
             // (score -FLT_MAX, weight 0) instead of being read from before the pool.
-            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            if (page >= 0) {
+                spage[t] = page;
+                srow[t] = (long long) kvh * page_size + (cell % page_size);
+            }
         }
-        srow[t] = r;
     }
     __syncthreads();
     // scores: each warp takes cells warp, warp+8, ...; each lane holds 8 of the 256 dimensions.
+    const long long nkv_ps = (long long) n_kv_heads * page_size;
     for (int c = warp; c < CHUNK; c += WARPS) {
-        if (c >= n_here || srow[c] < 0) {
+        if (c >= n_here || spage[c] < 0) {
             if (lane < G) sp[lane][c] = -FLT_MAX;
             continue;
         }
         float k8[8];
-        load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
+        load8<KV_MODE>(p, false, spage[c], srow[c], lane * 8, nkv_ps, k8);
 #pragma unroll
         for (int h = 0; h < G; ++h) {
             const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
@@ -183,8 +203,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
     for (int h = warp; h < G; h += WARPS) {
         const float a = sp[h][lane], b = sp[h][lane + 32];
         const float m = warp_max(fmaxf(a, b));
-        const float ea = (lane < n_here && srow[lane] >= 0) ? __expf(a - m) : 0.0f;
-        const float eb = (lane + 32 < n_here && srow[lane + 32] >= 0) ? __expf(b - m) : 0.0f;
+        const float ea = (lane < n_here && spage[lane] >= 0) ? __expf(a - m) : 0.0f;
+        const float eb = (lane + 32 < n_here && spage[lane + 32] >= 0) ? __expf(b - m) : 0.0f;
         sp[h][lane] = ea;
         sp[h][lane + 32] = eb;
         const float l = warp_sum(ea + eb);
@@ -196,17 +216,21 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
 #pragma unroll
     for (int h = 0; h < G; ++h) acc[h] = 0.0f;
     for (int c = 0; c < n_here; ++c) {
-        if (srow[c] < 0) continue;   // masked above, weight 0
+        if (spage[c] < 0) continue;   // masked above, weight 0
+        const long long page = spage[c], intra = srow[c];
         float v;
         if constexpr (KV_MODE == 0) {
-            v = __half2float(__ushort_as_half(p.v_pool[srow[c] * HD + t]));
+            const long long pb = nkv_ps * HD * 2;
+            v = __half2float(__ushort_as_half(qsa_cow_base(p.v_pool, p.cow.v_pool, p.cow, page, pb)[intra * HD + t]));
         } else if constexpr (KV_MODE == 1) {
-            const float sc0 = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
-            v = (float) p.v_q[srow[c] * HD + t] * (isfinite(sc0) ? sc0 : 0.0f);   // a pre-clamp inf scale: 0, not NaN
+            const long long code_pb = nkv_ps * HD, scale_pb = nkv_ps * (HD / KV_Q8_GROUP) * 2;
+            const float sc0 = __half2float(__ushort_as_half(qsa_cow_base(p.v_scale, p.cow.v_scale, p.cow, page, scale_pb)[intra * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
+            v = (float) qsa_cow_base(p.v_q, p.cow.v_q, p.cow, page, code_pb)[intra * HD + t] * (isfinite(sc0) ? sc0 : 0.0f);   // a pre-clamp inf scale: 0, not NaN
         } else if constexpr (KV_MODE == 7) {   // k8v5: V from its Q5_1 blocks, rotated
             constexpr int bytes_per_head = (HD / K8V5_BLOCK) * sizeof(block_q5_1_kv);
+            const long long pb = nkv_ps * bytes_per_head;
             const block_q5_1_kv* blk =
-                reinterpret_cast<const block_q5_1_kv*>(p.v_q51 + srow[c] * bytes_per_head) + t / K8V5_BLOCK;
+                reinterpret_cast<const block_q5_1_kv*>(qsa_cow_base(p.v_q51, p.cow.v_q51, p.cow, page, pb) + intra * bytes_per_head) + t / K8V5_BLOCK;
             const float d = __half2float(__ushort_as_half(blk->d)), m = __half2float(__ushort_as_half(blk->m));
             uint32_t qh = 0;
 #pragma unroll
@@ -216,9 +240,10 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
             v = d * (float) code + m;
         } else if constexpr (KV_MODE == 4) {   // NVFP4 (E2M1 + E4M3/16), rotated
             constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
+            const long long pb = nkv_ps * bytes_per_head;
             const int b = t / QK4_0;
             const int rem = t % QK4_0;
-            const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(p.v_q4 + srow[c] * bytes_per_head) + b;
+            const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(qsa_cow_base(p.v_q4, p.cow.v_q4, p.cow, page, pb) + intra * bytes_per_head) + b;
             const float d = kv4_e4m3_value(rem < 16 ? (blk->d & 0xffu) : (blk->d >> 8)) * 16384.0f;
             const int j = rem < 16 ? rem : (rem - 16);
             const uint8_t byte = blk->qs[j];
@@ -226,9 +251,10 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
             v = kv4_e2m1_value14(nibble) * d;
         } else {   // mode 3 (K8V4): V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
             constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
+            const long long pb = nkv_ps * bytes_per_head;
             const int b = t / QK4_0;
             const int rem = t % QK4_0;
-            const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(p.v_q4 + srow[c] * bytes_per_head) + b;
+            const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(qsa_cow_base(p.v_q4, p.cow.v_q4, p.cow, page, pb) + intra * bytes_per_head) + b;
             const float d = __half2float(__ushort_as_half(blk->d));
             const int j = rem < 16 ? rem : (rem - 16);
             const uint8_t byte = blk->qs[j];

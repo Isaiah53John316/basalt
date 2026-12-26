@@ -120,12 +120,18 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
             close();
             return false;
         }
-        // --kv-block-share: a copy-on-write extension range right after the pool, sized for `pages` whole
-        // pages, for shared pages this session must diverge from.  Mapped on first CoW, never reserved memory.
-        // Only when the run shares blocks (set_cow_reserve): without it the range is dead address space.
+        // --kv-block-share: a copy-on-write extension range right after the pool, for shared pages this session
+        // must diverge from.  Mapped on first CoW, never reserved memory.  Only when the run shares blocks
+        // (set_cow_reserve): without it the range is dead address space.
+        // Each page's CoW slot holds that array's WHOLE page plane (page_bytes), and cuMemMap needs a
+        // granule-aligned address, so a slot is round_up(page_bytes, gran) bytes and the range holds `pages` of
+        // them - a slot per page, no overlap, no overrun (the old sizing packed every plane into one page_bytes
+        // slot, so adjacent pages overlapped and the last overran).
         if (!flat_ && g_cow_reserve) {
-            const uint64_t cow_bytes = (a.page_bytes * (uint64_t) pages + gran_ - 1) / gran_ * gran_;
+            const uint64_t slot = (a.page_bytes + gran_ - 1) / gran_ * gran_;
+            const uint64_t cow_bytes = slot * (uint64_t) pages;
             a.cow_base = cow_bytes ? vmm::reserve(cow_bytes) : nullptr;
+            a.cow_slot = slot;
         }
         arrays_.push_back(a);
     }
@@ -193,6 +199,7 @@ void KvArena::close() {
             if (ok) refund(x);
         }
         if (!a.borrowed) vmm::release_range(a.base, a.reserved);   // a borrowed range's address belongs to its owner
+        if (a.cow_base != nullptr && !a.borrowed) vmm::release_range(a.cow_base, a.cow_slot * pages_);
     }
     arrays_.clear();
     budget_.reset();

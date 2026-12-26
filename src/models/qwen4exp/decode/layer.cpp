@@ -415,6 +415,13 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.kv_arena = a;
         st.cow_ext_base = a != nullptr ? a->cow_base(0) : nullptr;   // --kv-block-share: CoW slots live right after the pool
         st.cow_reservoir = a != nullptr ? a->reservoir() : nullptr;
+        // --kv-block-share: the per-plane CoW slot bases and the slot stride, so a rewritten page-table entry
+        // (n_pages + page) resolves to the copied bytes in the kernel (qsa_cow.hpp).  Each pool array has its own
+        // CoW range; the slot stride is granule-aligned and holds the array's whole page plane.
+        if (a != nullptr) {
+            st.cow.n_pages = pages;
+            st.cow.stride = a->cow_slot(0);
+        }
         if (pooled_grouped) {
             st.idx_pooled = (float*) (grp->arena->array((size_t) grp->pooled) + (uint64_t) pooled_tenant * row);
             st.idx_pooled_stride = s.idx_dim * grp->layers;
@@ -428,15 +435,22 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         }
         if (st.kv_hybrid) {
             st.k_q = (int8_t*) pool_array(0); st.k_scale = (uint16_t*) pool_array(1); st.v_q4 = pool_array(2);
+            st.cow.k_q = a ? a->cow_base(0) : nullptr; st.cow.k_scale = a ? a->cow_base(1) : nullptr;
+            st.cow.v_q4 = a ? a->cow_base(2) : nullptr;
         } else if (st.kv_k8v5) {
             st.k_q80 = pool_array(0); st.v_q51 = pool_array(1);
+            st.cow.k_q80 = a ? a->cow_base(0) : nullptr; st.cow.v_q51 = a ? a->cow_base(1) : nullptr;
         } else if (st.kv_q4) {
             st.k_q4 = pool_array(0); st.v_q4 = pool_array(1);
+            st.cow.k_q4 = a ? a->cow_base(0) : nullptr; st.cow.v_q4 = a ? a->cow_base(1) : nullptr;
         } else if (st.kv_int8) {
             st.k_q = (int8_t*) pool_array(0); st.v_q = (int8_t*) pool_array(1);
             st.k_scale = (uint16_t*) pool_array(2); st.v_scale = (uint16_t*) pool_array(3);
+            st.cow.k_q = a ? a->cow_base(0) : nullptr; st.cow.v_q = a ? a->cow_base(1) : nullptr;
+            st.cow.k_scale = a ? a->cow_base(2) : nullptr; st.cow.v_scale = a ? a->cow_base(3) : nullptr;
         } else {
             st.k_pool = (uint16_t*) pool_array(0); st.v_pool = (uint16_t*) pool_array(1);
+            st.cow.k_pool = a ? a->cow_base(0) : nullptr; st.cow.v_pool = a ? a->cow_base(1) : nullptr;
         }
     } else if (g_kv_external && p.mode == 0) {
         // the caller's pools: the pointers stay null until it sets them
@@ -884,6 +898,7 @@ basalt::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
     else if (st.kv_q4) { pools.k_q4 = st.k_q4; pools.v_q4 = st.v_q4; pools.kv_fp4 = st.kv_fp4; }
     else if (st.kv_int8) { pools.k_q = st.k_q; pools.v_q = st.v_q; pools.k_scale = st.k_scale; pools.v_scale = st.v_scale; }
     else { pools.k_pool = st.k_pool; pools.v_pool = st.v_pool; }
+    pools.cow = st.cow;   // --kv-block-share: the kernels resolve a CoW'd page-table entry through these
     return pools;
 }
 

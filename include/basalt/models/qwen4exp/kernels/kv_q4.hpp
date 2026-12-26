@@ -39,7 +39,7 @@ inline void fwht256_inplace_cuda(float* data, int64_t n_rows, void* stream) { fw
 /// and to VRAM only if its block is resident.
 void kv_append_q4_step(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, const int32_t* step,
                        const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
-                       const KvHostPools* host = nullptr, bool fp4 = false);
+                       const KvHostPools* host = nullptr, bool fp4 = false, QsaCow cow = {});
 
 /// The prompt path: T consecutive (rotated) cells from pos0, K/V [T, n_head_kv, 256]; also into `stage` (identity
 /// layout, the one-layer staging pool of a streamed session) when given.

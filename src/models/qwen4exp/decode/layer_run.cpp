@@ -185,61 +185,70 @@ if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n
     if (page >= 0 && page < (int64_t) st.shared_from.size() && st.shared_from[page] != -1 &&
         st.cow_ext_base != nullptr && st.cow_reservoir != nullptr && page < st.n_pages &&
         st.page_table_host[(size_t) page] < st.n_pages) {
-        const unsigned long long h = st.cow_reservoir->take(nullptr);
-        if (h == 0) {
-            err = "kv-block-share: the card gave no page for a copy-on-write KV page";
-            return false;
-        }
         const int64_t stride_k = s.n_head_kv * s.page_size;
         const int32_t src_phys = st.page_table_host[(size_t) page];
-        uint8_t* dst = st.cow_ext_base + (uint64_t) page * stride_k * s.head_dim * 2;
-        // the reservoir page is unmapped: put it under the CoW slot before anything copies into it (the handle is
-        // one granule; the slot's bytes are at most two fp16 pages plus the INT8 scales, far below a granule)
-        const uint64_t map_bytes = std::min<uint64_t>(st.cow_reservoir->granule(),
-                                                      (uint64_t) 2 * stride_k * s.head_dim * 2 +
-                                                          (uint64_t) stride_k * (s.head_dim / KV_Q8_GROUP) * 2);
-        if (!vmm::map_handle(dst, map_bytes, h)) {
-            st.cow_reservoir->give(h);
-            err = "kv-block-share: the copy-on-write page could not be mapped";
+        const uint64_t stride = (uint64_t) st.cow.stride;   // granule-aligned CoW slot stride (one slot per page)
+        // One (CoW slot base, source, bytes) triple per plane of this page.  Each plane lives in its OWN array's
+        // CoW range at its own slot, so each plane takes its own reservoir page: packing them into one slot (the
+        // old layout) made adjacent pages overlap and the last overrun, and put V/scales where the kernels do not
+        // read them.  The slot is granule-aligned, so cuMemMap accepts it.
+        std::vector<const void*> cb, sr;
+        std::vector<size_t> nb;
+        if (st.kv_hybrid) {
+            const size_t q4b = (size_t) stride_k * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+            const size_t sc = (size_t) stride_k * (s.head_dim / KV_Q8_GROUP) * 2;
+            cb = {st.cow.k_q, st.cow.k_scale, st.cow.v_q4};
+            sr = {st.k_q + src_phys * stride_k * s.head_dim, st.k_scale + src_phys * sc, st.v_q4 + src_phys * q4b};
+            nb = {(size_t) stride_k * s.head_dim, sc, q4b};
+        } else if (st.kv_k8v5) {
+            const size_t k80 = (size_t) stride_k * basalt::kernels::kv_k8v5_key_bytes_per_head((int) s.head_dim);
+            const size_t v51 = (size_t) stride_k * basalt::kernels::kv_k8v5_value_bytes_per_head((int) s.head_dim);
+            cb = {st.cow.k_q80, st.cow.v_q51};
+            sr = {st.k_q80 + src_phys * k80, st.v_q51 + src_phys * v51};
+            nb = {k80, v51};
+        } else if (st.kv_q4) {
+            const size_t q4b = (size_t) stride_k * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+            cb = {st.cow.k_q4, st.cow.v_q4};
+            sr = {st.k_q4 + src_phys * q4b, st.v_q4 + src_phys * q4b};
+            nb = {q4b, q4b};
+        } else if (st.kv_int8) {
+            const size_t sc = (size_t) stride_k * (s.head_dim / KV_Q8_GROUP) * 2;
+            cb = {st.cow.k_q, st.cow.v_q, st.cow.k_scale, st.cow.v_scale};
+            sr = {st.k_q + src_phys * stride_k * s.head_dim, st.v_q + src_phys * stride_k * s.head_dim,
+                  st.k_scale + src_phys * sc, st.v_scale + src_phys * sc};
+            nb = {(size_t) stride_k * s.head_dim, (size_t) stride_k * s.head_dim, sc, sc};
+        } else {
+            const size_t fp16b = (size_t) stride_k * s.head_dim * 2;
+            cb = {st.cow.k_pool, st.cow.v_pool};
+            sr = {st.k_pool + src_phys * fp16b, st.v_pool + src_phys * fp16b};
+            nb = {fp16b, fp16b};
+        }
+        std::vector<unsigned long long> taken;
+        bool ok = true;
+        for (size_t i = 0; ok && i < cb.size(); ++i) {
+            const unsigned long long h = st.cow_reservoir->take(nullptr);
+            if (h == 0) {
+                err = "kv-block-share: the card gave no page for a copy-on-write KV page";
+                ok = false;
+                break;
+            }
+            taken.push_back(h);
+            uint8_t* dst = (uint8_t*) cb[i] + (uint64_t) page * stride;
+            if (!vmm::map_handle(dst, stride, h)) {
+                err = "kv-block-share: the copy-on-write page could not be mapped";
+                ok = false;
+                break;
+            }
+            if (cudaMemcpyAsync(dst, sr[i], nb[i], cudaMemcpyDeviceToDevice, (cudaStream_t) stream) != cudaSuccess) {
+                err = "kv-block-share: copying a shared KV page failed";
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) {
+            for (const unsigned long long h : taken) st.cow_reservoir->give(h);
             return false;
         }
-        auto copy = [&](void* d, const void* s_, size_t bytes) {
-            if (cudaMemcpyAsync(d, s_, bytes, cudaMemcpyDeviceToDevice, (cudaStream_t) stream) != cudaSuccess) {
-                st.cow_reservoir->give(h);
-                err = "kv-block-share: copying a shared KV page failed";
-                return false;
-            }
-            return true;
-        };
-        bool ok = true;
-        if (st.kv_hybrid) {
-            ok = copy(dst, st.k_q + src_phys * stride_k * s.head_dim, (size_t) stride_k * s.head_dim) &&
-                 copy(dst + (size_t) stride_k * s.head_dim, st.k_scale + src_phys * stride_k * (s.head_dim / KV_Q8_GROUP) * 2,
-                      (size_t) stride_k * (s.head_dim / KV_Q8_GROUP) * 2) &&
-                 copy(dst + (size_t) stride_k * (s.head_dim + s.head_dim / KV_Q8_GROUP * 2),
-                      st.v_q4 + src_phys * stride_k * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim),
-                      (size_t) stride_k * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim));
-        } else if (st.kv_k8v5) {
-            const size_t k80 = basalt::kernels::kv_k8v5_key_bytes_per_head((int) s.head_dim);
-            const size_t v51 = basalt::kernels::kv_k8v5_value_bytes_per_head((int) s.head_dim);
-            ok = copy(dst, st.k_q80 + src_phys * stride_k * k80, stride_k * k80) &&
-                 copy(dst + stride_k * k80, st.v_q51 + src_phys * stride_k * v51, stride_k * v51);
-        } else if (st.kv_q4) {
-            const size_t q4b = basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
-            ok = copy(dst, st.k_q4 + src_phys * stride_k * q4b, stride_k * q4b) &&
-                 copy(dst + stride_k * q4b, st.v_q4 + src_phys * stride_k * q4b, stride_k * q4b);
-        } else if (st.kv_int8) {
-            const size_t sc = stride_k * (s.head_dim / KV_Q8_GROUP) * 2;
-            ok = copy(dst, st.k_q + src_phys * stride_k * s.head_dim, stride_k * s.head_dim) &&
-                 copy(dst + stride_k * s.head_dim, st.v_q + src_phys * stride_k * s.head_dim, stride_k * s.head_dim) &&
-                 copy(dst + stride_k * s.head_dim * 2, st.k_scale + src_phys * sc, sc) &&
-                 copy(dst + stride_k * s.head_dim * 2 + sc, st.v_scale + src_phys * sc, sc);
-        } else {
-            const size_t fp16b = stride_k * s.head_dim * 2;
-            ok = copy(dst, st.k_pool + src_phys * fp16b, fp16b) &&
-                 copy(dst + fp16b, st.v_pool + src_phys * fp16b, fp16b);
-        }
-        if (!ok) return false;
         const int32_t new_phys = (int32_t) (st.n_pages + page);
         st_mut.page_table_host[(size_t) page] = new_phys;
         if (cudaMemcpyAsync(st.page_table + page, &new_phys, sizeof(new_phys), cudaMemcpyHostToDevice,
@@ -255,8 +264,8 @@ if (st.kv_hybrid) {
     // output - a mix of rotated values - is rotated back after attention. Each append/gather call folds the
     // unused half's lanes onto the used pool (a bit-identical duplicate write), so no kernel variants exist.
     basalt::kernels::fwht256_inplace_cuda(b.vcur, g.n_head_kv, stream);
-    kv_append_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, st.step, b.kcur, b.kcur, s, stream, nullptr);   // mode 0: no host mirror
-    basalt::kernels::kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, st.step, b.vcur, b.vcur, s, stream, nullptr);
+    kv_append_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, st.step, b.kcur, b.kcur, s, stream, nullptr, st.cow);   // mode 0: no host mirror
+    basalt::kernels::kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, st.step, b.vcur, b.vcur, s, stream, nullptr, false, st.cow);
 } else {
 if (st.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0
     basalt::kernels::fwht256_inplace_cuda(b.kcur, g.n_head_kv, stream);
@@ -264,10 +273,10 @@ if (st.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0
 }
 if (st.kv_k8v5) {
     basalt::kernels::kv_append_k8v5_step(st.k_q80, st.v_q51, st.page_table, st.step, b.kcur, b.vcur, s, stream,
-                                         st.host.k_q80, st.host.v_q51);
+                                         st.host.k_q80, st.host.v_q51, st.cow);
 } else if (st.kv_q4) {
-    basalt::kernels::kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host, st.kv_fp4);
-} else if (st.kv_int8) kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);    else kv_append_step(st.k_pool, st.v_pool, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host); } /* not K8V4 */    {        const uint64_t nvk = (uint64_t) g.n_head_kv * g.head_dim;        const uint64_t base = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim + 2 * nvk + 8;        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.k_pool, base, nvk / 2, stream);        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.v_pool, base + nvk / 2, nvk / 2, stream);        dump_slot(dump, g, layer, b.vcur, base + nvk, nvk, stream);        dump_slot(dump, g, layer, b.kcur, base + 2 * nvk, nvk, stream);    }    {        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_pooled_stride, st.idx_block_pos};        try {
+    basalt::kernels::kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host, st.kv_fp4, st.cow);
+} else if (st.kv_int8) kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host, st.cow);    else kv_append_step(st.k_pool, st.v_pool, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host, st.cow); } /* not K8V4 */    {        const uint64_t nvk = (uint64_t) g.n_head_kv * g.head_dim;        const uint64_t base = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim + 2 * nvk + 8;        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.k_pool, base, nvk / 2, stream);        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.v_pool, base + nvk / 2, nvk / 2, stream);        dump_slot(dump, g, layer, b.vcur, base + nvk, nvk, stream);        dump_slot(dump, g, layer, b.kcur, base + 2 * nvk, nvk, stream);    }    {        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_pooled_stride, st.idx_block_pos};        try {
             native_qsa_indexer_append(b.idx_raw, st.step + kStepPos, pos_base,
                 (const float*) w_ikn->data, RMS_EPS, ib, s, st.max_cells, rope_scaling(), stream);
         } catch (const std::exception& error) { err = v.name("native_indexer") + ": " + error.what(); return false; }

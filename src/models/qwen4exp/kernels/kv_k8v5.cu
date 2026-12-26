@@ -47,7 +47,7 @@ __global__ void kv_append_k8v5_kernel(uint8_t* __restrict__ k_q80, uint8_t* __re
                                       uint8_t* __restrict__ hk_q80, uint8_t* __restrict__ hv_q51,
                                       const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                                       const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
-                                      int head_dim, int page_size) {
+                                      int head_dim, int page_size, QsaCow cow) {
     const long long pos = (long long) __ldg(step + kStepPos);
     const int h = blockIdx.x, b = blockIdx.y, lane = threadIdx.x;
     const bool is_v = blockIdx.z == 1;
@@ -55,19 +55,26 @@ __global__ void kv_append_k8v5_kernel(uint8_t* __restrict__ k_q80, uint8_t* __re
     const int page = table[blk];
     const bool write_host = is_v ? (hv_q51 != nullptr) : (hk_q80 != nullptr);
     if (page < 0 && !write_host) return;
-    const long long row = ((long long) page * kv_heads + h) * page_size + (pos % page_size);
     const long long hrow = (blk * kv_heads + h) * page_size + (pos % page_size);
+    // a CoW'd page (entry >= n_pages) writes into its plane's CoW slot, not the pool (qsa_cow.hpp)
+    const long long intra = (long long) h * page_size + (pos % page_size);
     const float x = (is_v ? vcur : kcur)[h * head_dim + b * K8V5_BLOCK + lane];
     if (is_v) {
         uint16_t d, m;
         uint32_t qh;
         const uint8_t byte = kv8_q5_lane(x, d, m, qh);
-        if (page >= 0) store_value(v_q51, row, b, lane, d, m, qh, byte, head_dim);
+        if (page >= 0)
+            store_value(qsa_cow_base(v_q51, cow.v_q51, cow, page,
+                                     (long long) kv_heads * page_size * kv8_value_bytes((uint64_t) head_dim)),
+                        intra, b, lane, d, m, qh, byte, head_dim);
         if (hv_q51 != nullptr) store_value(hv_q51, hrow, b, lane, d, m, qh, byte, head_dim);
     } else {
         uint16_t d;
         const int8_t q = kv8_q8_lane(x, d);
-        if (page >= 0) store_key(k_q80, row, b, lane, d, q, head_dim);
+        if (page >= 0)
+            store_key(qsa_cow_base(k_q80, cow.k_q80, cow, page,
+                                   (long long) kv_heads * page_size * kv8_key_bytes((uint64_t) head_dim)),
+                      intra, b, lane, d, q, head_dim);
         if (hk_q80 != nullptr) store_key(hk_q80, hrow, b, lane, d, q, head_dim);
     }
 }
@@ -159,11 +166,12 @@ __global__ void kv_gather_k8v5_kernel(const uint8_t* __restrict__ k_q80, const u
 
 void kv_append_k8v5_step(uint8_t* k_q80, uint8_t* v_q51, const int32_t* page_table, const int32_t* step,
                          const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
-                         uint8_t* hk_q80, uint8_t* hv_q51) {
+                         uint8_t* hk_q80, uint8_t* hv_q51, QsaCow cow) {
     validate(s, "kv_append_k8v5");
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / K8V5_BLOCK), 2);
     kv_append_k8v5_kernel<<<grid, K8V5_BLOCK, 0, (cudaStream_t) stream>>>(
-        k_q80, v_q51, hk_q80, hv_q51, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
+        k_q80, v_q51, hk_q80, hv_q51, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
+        (int) s.page_size, cow);
     check("kv_append_k8v5 launch");
 }
 

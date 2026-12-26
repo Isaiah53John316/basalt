@@ -84,6 +84,8 @@
 // The RAW tail is fp32 for the same reason and because it is only `idx_block - 1` rows.
 #pragma once
 
+#include "basalt/models/qwen4exp/kernels/qsa_cow.hpp"
+
 #include <cstdint>
 
 namespace basalt::kernels {
@@ -349,6 +351,6 @@ struct KvHostPools;   // kv_stream.hpp
 /// the cell is written there too, and to VRAM only if its block is resident.
 void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step,
                     const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
-                    const KvHostPools* host = nullptr);
+                    const KvHostPools* host = nullptr, QsaCow cow = {});
 
 }  // namespace basalt::kernels

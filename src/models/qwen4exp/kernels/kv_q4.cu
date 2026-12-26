@@ -95,7 +95,7 @@ template <bool FP4>
 __global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
                                     const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                                     const float* __restrict__ kcur, const float* __restrict__ vcur,
-                                    int kv_heads, int head_dim, int page_size, KvHostPools host) {
+                                    int kv_heads, int head_dim, int page_size, KvHostPools host, QsaCow cow) {
     const long long pos = (long long) __ldg(step + kStepPos);
     const int h = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
     const bool is_v = blockIdx.z == 1;
@@ -103,7 +103,12 @@ __global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restr
     uint8_t byte;
     const uint16_t d = FP4 ? fp4_group(x, t, byte) : q4_group(x, t, byte);
     const long long page = (long long) table[pos / page_size];
-    if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
+    // a CoW'd page (entry >= n_pages) writes into its plane's CoW slot, not the pool (qsa_cow.hpp)
+    if (page >= 0) {
+        const long long pb = (long long) kv_heads * page_size * ((head_dim / QK4_0) * (int) sizeof(block_q4_0));
+        q4_store(is_v ? qsa_cow_base(v_q4, cow.v_q4, cow, page, pb) : qsa_cow_base(k_q4, cow.k_q4, cow, page, pb),
+                 (long long) h * page_size + (pos % page_size), b, t, d, byte);
+    }
     if (host.k_q4 != nullptr)
         q4_store(is_v ? host.v_q4 : host.k_q4, ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size), b, t,
                  d, byte);
@@ -243,16 +248,16 @@ void fwht256_cuda(const float* src, float* dst, int64_t n_rows, void* stream) {
 
 void kv_append_q4_step(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, const int32_t* step,
                        const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
-                       const KvHostPools* host, bool fp4) {
+                       const KvHostPools* host, bool fp4, QsaCow cow) {
     need_256(s, "kv_append_q4");
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0), 2);
     const KvHostPools h = host ? *host : KvHostPools{};
     if (fp4)
         kv_append_q4_kernel<true><<<grid, 32, 0, (cudaStream_t) stream>>>(
-            k_q4, v_q4, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, h);
+            k_q4, v_q4, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, h, cow);
     else
         kv_append_q4_kernel<false><<<grid, 32, 0, (cudaStream_t) stream>>>(
-            k_q4, v_q4, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, h);
+            k_q4, v_q4, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, h, cow);
     check("kv_append_q4 launch");
 }
 

@@ -134,6 +134,9 @@ public:
     /// Array `i`'s copy-on-write extension range: contiguous address space right after the array's reserved
     /// range, sized for `pages` whole pages, for shared-page CoW (--kv-block-share).  Null: none.
     uint8_t* cow_base(size_t i) const { return i < arrays_.size() ? arrays_[i].cow_base : nullptr; }
+    /// Bytes from one CoW slot to the next in array `i`'s range: round_up(page_bytes, granularity), so a slot
+    /// holds the array's whole page plane at a granule-aligned address (cuMemMap's requirement).
+    uint64_t cow_slot(size_t i) const { return i < arrays_.size() ? arrays_[i].cow_slot : 0; }
     /// The reservoir handle backing logical page `page` of array `i` (0: the page is not reservoir-backed or not
     /// mapped).  A block-share cache entry retains it so the source page's bytes outlive the source arena.
     unsigned long long res_handle(size_t i, int64_t page) const;
@@ -178,6 +181,7 @@ private:
                                                         // a res extent of `bytes` holds bytes / gran_ of them
         bool res_paged = false;   // its device extents come from the card's reservoir until it holds none again
         uint8_t* cow_base = nullptr;   // --kv-block-share CoW extension range, right after `reserved` (null: none)
+        uint64_t cow_slot = 0;         // bytes per CoW slot in that range: round_up(page_bytes, gran)
         uint64_t mapped() const { return extents.empty() ? 0 : extents.back().off + extents.back().bytes; }
     };
     uint64_t need(const Array& a, int64_t cells) const;
