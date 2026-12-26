@@ -24,7 +24,8 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 
 // the n_used largest of a token's logits and their renormalized exponentials (a block of 256 threads per token):
-// exp is monotonic, so selection runs on the logits and the exponentials are taken only for the selected set
+// exp is monotonic, so selection runs on the logits; z is still reduced over all experts because the reference
+// clamps the renormalized (divided-by-z) sum, so the clamp here is z * eps on the raw selected sum
 __global__ void top_k_kernel(const float* __restrict__ logits, int ld, int n_expert, int n_used, int32_t* __restrict__ idx,
                              float* __restrict__ wgt) {
     __shared__ float red[32];
@@ -43,21 +44,32 @@ __global__ void top_k_kernel(const float* __restrict__ logits, int ld, int n_exp
     m = red[0];
     for (int w = 1; w < nwarps; ++w) m = fmaxf(m, red[w]);
     __syncthreads();
+    float z = 0.0f;
+    for (int i = tid; i < n_expert; i += blockDim.x) z += __expf(l[i] - m);
+    z = warp_sum(z);
+    if (lane == 0) red[warp] = z;
+    __syncthreads();
+    z = 0.0f;
+    for (int w = 0; w < nwarps; ++w) z += red[w];
+    __syncthreads();
     if (tid < 32) {   // n_used rounds of arg-max over the warp's slice of the logits, ties to the lower expert
         float sum = 0.0f;
-        int pick = -1;
+        int picks[kMaxUsed];   // every expert taken so far: a round drops all of them, not just the last one
         for (int k = 0; k < n_used; ++k) {
             float bv = -INFINITY;
             int bi = 0x7FFFFFFF;
-            for (int i = lane; i < n_expert; i += 32)
-                if (i != pick && l[i] > bv) { bv = l[i]; bi = i; }
+            for (int i = lane; i < n_expert; i += 32) {
+                bool drop = false;
+                for (int j = 0; j < k; ++j) drop |= i == picks[j];
+                if (!drop && l[i] > bv) { bv = l[i]; bi = i; }
+            }
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) {
                 const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
                 const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
                 if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
             }
-            pick = __shfl_sync(0xffffffffu, bi, 0);   // every lane drops the expert lane 0 took next round
+            picks[k] = bi;   // the reduction leaves every lane with the same winner
             if (lane == 0) {
                 const float v = __expf(bv - m);
                 top_v[k] = v;
@@ -67,7 +79,7 @@ __global__ void top_k_kernel(const float* __restrict__ logits, int ld, int n_exp
             __syncwarp();
         }
         if (lane == 0) {
-            const float inv = 1.0f / fmaxf(sum, 6.103515625e-5f);
+            const float inv = 1.0f / fmaxf(sum, z * 6.103515625e-5f);   // the reference clamps the sum divided by z
             for (int k = 0; k < n_used; ++k) {
                 idx[(size_t) t * n_used + k] = top_i[k];
                 wgt[(size_t) t * n_used + k] = top_v[k] * inv;
@@ -89,7 +101,7 @@ __global__ void __launch_bounds__(1024) group_kernel(const int32_t* __restrict__
     if (threadIdx.x < n_expert) cur[threadIdx.x] = cnt[threadIdx.x];
     __syncthreads();
     for (int o = 1; o < n_expert; o <<= 1) {
-        const int32_t add = threadIdx.x >= o ? cur[threadIdx.x - o] : 0;
+        const int32_t add = threadIdx.x < n_expert && threadIdx.x >= o ? cur[threadIdx.x - o] : 0;   // the read must not pass cur's end
         __syncthreads();
         if (threadIdx.x < n_expert) cur[threadIdx.x] += add;
     }
