@@ -276,7 +276,6 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             } else {
                 add(st.k_pool, q8 * 2); add(st.v_pool, q8 * 2);
             }
-        }
         // #2/#3: the cap is the budget measured in pages at this format's per-page size, not a fixed 512
         // tokens, and the budget is split over the session's QSA layers so twelve compressed-format layers
         // reach 1024+ tokens without starving an FP16 layer: per-page bytes set how many pages the share holds.
@@ -360,6 +359,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             cache.provenance = prov;
             if (qsa_index == 0 && valid)
                 basalt::log::info("basalt prefix", "first QSA layer: %zu complete pages, %zu reused", valid / s.page_size, reused);
+        }
         }
     }
     if (disk_kv) {
