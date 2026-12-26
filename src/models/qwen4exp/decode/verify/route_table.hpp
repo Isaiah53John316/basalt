@@ -23,6 +23,8 @@ struct RouteTable {
     static constexpr uint32_t kWarmObs = 8, kWarmLinks = 8;
     // The marginal tie-break pull, as a fraction of the layer's marginal mass, weak next to per-row probabilities.
     static constexpr double kMarginalPull = 0.25;
+    // The top candidate must lead the runner-up by this much normalized score, else the router decides.
+    static constexpr double kConfidenceMargin = 0.1;
     // Counts age by this factor on every update, so recent transitions weigh more than stale ones.
     static constexpr double kDecay = 0.99;
 
@@ -74,7 +76,7 @@ struct RouteTable {
     // point at most, broken by the layer's marginal.  Each source row is scored as a normalized probability (its
     // counts over the row total), so frequent source experts do not dominate.  Only experts no GPU holds
     // (res0/res1 < 0, a null row admitting all) are candidates, since only those need a prefetch.  -1 when the
-    // layer is cold or nothing is a candidate.
+    // layer is cold, nothing is a candidate, or the candidates are too close to call.
     int predict(int layer, const int32_t* cur, int nc, const int32_t* res0, const int32_t* res1) const {
         if (!warm(layer) || cur == nullptr || nc <= 0) return -1;
         const int E = n_expert;
@@ -82,8 +84,8 @@ struct RouteTable {
         const uint32_t* f = freq.data() + (size_t) layer * E;
         double marg_total = 0;
         for (int e = 0; e < E; ++e) marg_total += f[e];
-        int best = -1;
-        double best_score = 0;
+        int best = -1, n_cand = 0;
+        double best_score = 0, second_score = 0;
         for (int e = 0; e < E; ++e) {
             if (res0 != nullptr && res0[e] >= 0) continue;
             if (res1 != nullptr && res1[e] >= 0) continue;
@@ -97,11 +99,18 @@ struct RouteTable {
                 if (row_total > 0) score += (double) row[e] / (double) row_total;
             }
             if (marg_total > 0) score += kMarginalPull * (double) f[e] / marg_total;
+            ++n_cand;
             if (best < 0 || score > best_score) {
+                second_score = best_score;
                 best = e;
                 best_score = score;
+            } else if (score > second_score) {
+                second_score = score;
             }
         }
+        // Confidence gate: with several candidates the top must lead the runner-up by a margin, else the router
+        // decides and the table only costs a prefetch when it is sure.
+        if (n_cand > 1 && best_score < second_score + kConfidenceMargin) return -1;
         return best;
     }
 };
