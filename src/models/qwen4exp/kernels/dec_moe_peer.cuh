@@ -28,13 +28,16 @@ union DmPeerShared {
 template<bool Q2, bool MIX, bool TILE, bool EXL = false>
 __global__ void __launch_bounds__(kDmThreads, MIX ? (TILE ? 1 : 2) : ((TILE || EXL) ? 2 : 4)) dm_peer_kernel(DmPeerArgs a) {
     __shared__ DmPeerShared<MIX> su;
-    extern __shared__ __align__(128) uint8_t tsmem[];   // TILE: one item's stages
+    extern __shared__ __align__(128) uint8_t tsmem[];   // TILE: one item's stages; EXL: the staging below
     DmShared& sm = su.d;
     __shared__ uint32_t s_seq;
     __shared__ int32_t s_ok;
     __shared__ float s_part[MIX ? kDmMixMaxT : 1][kDmThreads / 32];
 #ifdef DM_PEER_EXL3
-    __shared__ alignas(16) uint32_t exl_wsmem[8][2][4][32];   // EXL: each warp's cp.async staging for the PAIR1 band products
+    // EXL: each warp's cp.async staging for the PAIR1 band products, in the dynamic region (the TILE variant's
+    // tsmem is unused here): the static union and s_part already reach 41160 bytes, so a static 8192 here would
+    // pass the 49152 static limit by 224.  The host passes kDmPeerExlSmem dynamic bytes for the EXL variants.
+    uint32_t (*exl_wsmem)[2][4][32] = reinterpret_cast<uint32_t (*)[2][4][32]>(tsmem);
 #endif
     const int tid = threadIdx.x;
     const int nb = gridDim.x;

@@ -303,6 +303,10 @@ static const void* dm_peer_fn(bool q2, bool mix = false, bool tile = false, bool
     return q2 ? dm_peer_fn_q1_m0() : dm_peer_fn_q0_m0();
 }
 
+// the EXL3 peer variants' cp.async staging (exl_wsmem in dec_moe_peer.cuh): dynamic shared memory, 8 warps x
+// 2 stages x 4x32 uint32; under the 48 KB default, so no cudaFuncSetAttribute opt-in is needed
+constexpr size_t kDmPeerExlSmem = 8 * 2 * 4 * 32 * sizeof(uint32_t);
+
 // the tile kernels' dynamic shared memory, set on the current device before an occupancy query or a launch
 static bool dm_peer_tile_prepare(const void* fn) {
     return cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, dm_peer_tile_smem()) == cudaSuccess;
@@ -326,7 +330,8 @@ int dec_moe_peer_blocks(bool q2, bool tile, bool mix, bool exl) {
     }
     if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, dev) != cudaSuccess ||
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, fn, kDmThreads, tile ? (size_t) dm_peer_tile_smem() : 0) != cudaSuccess) {
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, fn, kDmThreads,
+                                                      tile ? (size_t) dm_peer_tile_smem() : (exl ? kDmPeerExlSmem : 0)) != cudaSuccess) {
         cudaGetLastError();
         return 0;
     }
@@ -348,7 +353,8 @@ bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool q2,
         return false;
     }
     const cudaError_t e = cudaLaunchCooperativeKernel(fn, dim3((unsigned) blocks), dim3(kDmThreads), params,
-                                                      tile ? (size_t) dm_peer_tile_smem() : 0, (cudaStream_t) stream);
+                                                      tile ? (size_t) dm_peer_tile_smem() : (exl ? kDmPeerExlSmem : 0),
+                                                      (cudaStream_t) stream);
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "dec_moe_peer_launch: %s", cudaGetErrorString(e));
         return false;
