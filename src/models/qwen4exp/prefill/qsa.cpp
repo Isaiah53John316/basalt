@@ -277,11 +277,15 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                 add(st.k_pool, q8 * 2); add(st.v_pool, q8 * 2);
             }
         }
-        // #2: the cap is the budget measured in pages at this format's per-page size, not a fixed 512
-        // tokens, so a long prompt reuses as much of the budget as it holds.
+        // #2/#3: the cap is the budget measured in pages at this format's per-page size, not a fixed 512
+        // tokens, and the budget is split over the session's QSA layers so twelve compressed-format layers
+        // reach 1024+ tokens without starving an FP16 layer: per-page bytes set how many pages the share holds.
         constexpr size_t budget = 16u << 20;
+        int64_t n_qsa = 0;
+        for (int64_t l = ss.layer_lo; l < ss.layer_hi; ++l) n_qsa += core::is_qsa_layer(g, l) ? 1 : 0;
+        const size_t per_layer = budget / (size_t) std::max<int64_t>(1, n_qsa);
         const size_t pages = std::min<size_t>({(size_t) (T / s.page_size), st.page_table_host.size(),
-                                               budget / stride});
+                                               per_layer / stride});
         if (pages) {
             if (m.prefixes.size() <= (size_t) qsa_index) m.prefixes.resize((size_t) qsa_index + 1);
             auto& cache = m.prefixes[(size_t) qsa_index];
