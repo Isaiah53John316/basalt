@@ -253,10 +253,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         // Vision also installs an identity position table for text. Actual image reads supply embd_rows.
         tokens && !owner.embd_rows && !basalt::kernels::cvec().loaded() &&
         s.page_size > 0 && T >= s.page_size) {
-        const size_t pages = std::min<size_t>({(size_t) (T / s.page_size), st.page_table_host.size(),
-                                               512u / (size_t) s.page_size});
-        if (pages) {
-            const size_t rows = (size_t) s.page_size * s.n_head_kv;
+        const size_t rows = (size_t) s.page_size * s.n_head_kv;
+        {
             const size_t q8 = rows * s.head_dim, scale = q8 / basalt::kernels::KV_Q8_GROUP * 2;
             const size_t q4 = rows * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
             struct Plane { uint8_t* base; size_t bytes; };
@@ -278,9 +276,15 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             } else {
                 add(st.k_pool, q8 * 2); add(st.v_pool, q8 * 2);
             }
+        }
+        // #2: the cap is the budget measured in pages at this format's per-page size, not a fixed 512
+        // tokens, so a long prompt reuses as much of the budget as it holds.
+        constexpr size_t budget = 16u << 20;
+        const size_t pages = std::min<size_t>({(size_t) (T / s.page_size), st.page_table_host.size(),
+                                               budget / stride});
+        if (pages) {
             if (m.prefixes.size() <= (size_t) qsa_index) m.prefixes.resize((size_t) qsa_index + 1);
             auto& cache = m.prefixes[(size_t) qsa_index];
-            constexpr size_t budget = 16u << 20;
             // #1: a short first prompt must not cap later reuse, so the block grows with the longest prefix
             // seen.  Bound the growth by the budget: at most what is left of it plus this layer's own block.
             const size_t room = (budget - m.prefix_bytes + (cache.data ? cache.capacity : 0)) / stride;
