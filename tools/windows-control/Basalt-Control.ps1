@@ -185,13 +185,13 @@ Add-Setting 0 'live.pool-workers' 'Expert workers' 'Auto learns separate worker 
 Add-Setting 0 'live.prefill-cpu-share' 'Prefill CPU share' 'Auto balances CPU and GPU time and adjusts prompt chunks during shared decode. A fixed share is 0 to 1.' 'afloat' 0 1 auto
 Add-Setting 0 'live.max-running' 'Concurrent requests' 'Queue extra requests. All slots remain available for prefix reuse.' 'int' 1 256
 Add-Setting 0 'live.max-context' 'Context per request' 'Total tokens for input and output. Minimum 128.' 'int' 128 1048576
-$knobDefaults=@{'moe-cfg'=0;'hc-2cta'=2;'mid-db'=2;'spec-dynamic-width'=0;'prompt-spread'=0;'decode-bus-percent'=0;'expert-predict'=0}
+$knobDefaults=@{'moe-cfg'=0;'hc-2cta'=2;'mid-db'=2;'spec-dynamic-width'=0;'prompt-spread'=0;'decode-bus-percent'=0;'expert-predict'=1}
 Add-Setting 0 'live.moe-cfg' 'MoE tile shape' '0 keeps the default tile shapes. 1-5 pick the 5060 Ti-tuned gate/up and down shapes. Takes effect at the next kernel launch.' 'int' $spec.knobs.'moe-cfg'.min $spec.knobs.'moe-cfg'.max $knobDefaults['moe-cfg']
 Add-Setting 0 'live.hc-2cta' 'Head-compute CTA mode' '0, 1 or 2: the two-CTA head-compute mode. Takes effect at the next kernel launch.' 'int' $spec.knobs.'hc-2cta'.min $spec.knobs.'hc-2cta'.max $knobDefaults['hc-2cta']
 Add-Setting 0 'live.mid-db' 'Mid-chain double buffer' 'Bit 1 double-buffers the 2048-wide int8-row output halves. Takes effect at the next kernel launch.' 'int' $spec.knobs.'mid-db'.min $spec.knobs.'mid-db'.max $knobDefaults['mid-db']
 Add-Setting 0 'live.spec-dynamic-width' 'Adaptive batch drafting' '0 off, 1 on. At 50% acceptance or higher, try wider drafts within the verification and context limits.' 'int' 0 1 0
 Add-Setting 0 'live.prompt-spread' 'Extra text checkpoints' '0 off, 1 on. Save recent turn boundaries for edits. Needs prompt caching and may add prefill time.' 'int' 0 1 0
-Add-Setting 0 'live.expert-predict' 'Next-layer expert prefetch' '0 off, 1 on. Idle workers predict one CPU expert between batch layers. Uses CPU cache or file read-ahead. No extra VRAM.' 'int' 0 1 0
+Add-Setting 0 'live.expert-predict' 'Next-layer expert prefetch' '0 off, 1 on. Idle workers predict one CPU expert between batch layers. Uses CPU cache or file read-ahead. No extra VRAM.' 'int' 0 1 1
 Add-Setting 0 'live.decode-bus-percent' 'Decode GPU miss share (%)' '0 automatic. 1 to 100 targets that share of eligible misses over PCIe during decode. Staging and placement limits apply.' 'int' 0 100 0
 Add-Setting 1 'model.model' 'Local checkpoint' 'Existing .basalt file. No downloads.' 'file'
 Add-Setting 1 'model.alias' 'API model ID' 'Match the ID used in OpenCode.' 'text'
