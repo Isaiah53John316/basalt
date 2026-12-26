@@ -33,6 +33,18 @@ constexpr uint64_t SESSION_STATE_ALIGN = 256;
 
 uint64_t align_up(uint64_t n, uint64_t a) { return (n + a - 1) / a * a; }
 
+// --kv-block-share: mark `st`'s logical pages [0, pages) as shared from the source session, so the first
+// divergent decode write copy-on-writes them (layer_run.cpp's CoW path fires on shared_from[page] != -1).
+// The share is position-aligned - src's page P is mapped read-only at dst's page P - so the source page
+// whose bytes the CoW copy reads is the physical page P * page_mul, the entry page_table_host already holds
+// for an un-COW'd page.  The mark is a superset of the granules actually shared: a page whose planes shared
+// none is still marked, and its CoW copy from the page's own backing is byte-identical, while under-marking
+// would write a read-only granule.  The CoW copy resets the mark to -1 once it has copied the page.
+void mark_shared_pages(QsaState& st, int64_t pages) {
+    const int64_t n = std::min<int64_t>(pages, (int64_t) st.shared_from.size());
+    for (int64_t p = 0; p < n; ++p) st.shared_from[(size_t) p] = (int32_t) (p * st.page_mul);
+}
+
 }  // namespace
 
 /// `NG_HIST` rows of `hc_dim` floats: the PLE conv's history, which is the ONLY PLE state that lives in the
@@ -372,16 +384,30 @@ uint64_t session_kv_share_prefix(SessionState& dst, SessionState& src, int64_t p
         if (!session_kv_usable(src)) (void) session_kv_unmap(src, 0, drop_err);
     };
     if (dst.kv_group != nullptr && src.kv_group != nullptr) {
-        shared += dst.kv_group->share_prefix_from(*src.kv_group, prefix_cells, err);
+        const uint64_t group_shared = dst.kv_group->share_prefix_from(*src.kv_group, prefix_cells, err);
         if (!err.empty()) { rollback(); return 0; }
+        shared += group_shared;
+        // every state that pools into the group now sits on the source's granules over the shared prefix
+        if (group_shared > 0 && dst.qsa_states != nullptr) {
+            const int64_t pc = dst.kv_group->page_cells();
+            const int64_t pages = pc > 0 ? prefix_cells / pc : 0;
+            for (int64_t j = 0; j < dst.qsa_alloc; ++j)
+                if (dst.qsa_states[dst.qsa_ord0 + j].kv_group != nullptr)
+                    mark_shared_pages(dst.qsa_states[dst.qsa_ord0 + j], pages);
+        }
     }
     if (dst.qsa_states != nullptr && src.qsa_states != nullptr && dst.qsa_alloc == src.qsa_alloc) {
         for (int64_t j = 0; j < dst.qsa_alloc; ++j) {
             KvArena* da = dst.qsa_states[dst.qsa_ord0 + j].kv_arena;
             KvArena* sa = src.qsa_states[src.qsa_ord0 + j].kv_arena;
             if (da != nullptr && sa != nullptr) {
-                shared += da->share_prefix_from(*sa, prefix_cells, err);
+                const uint64_t layer_shared = da->share_prefix_from(*sa, prefix_cells, err);
                 if (!err.empty()) { rollback(); return 0; }
+                shared += layer_shared;
+                if (layer_shared > 0) {
+                    const int64_t pc = da->page_cells();
+                    mark_shared_pages(dst.qsa_states[dst.qsa_ord0 + j], pc > 0 ? prefix_cells / pc : 0);
+                }
             }
         }
     }

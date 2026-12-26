@@ -231,9 +231,11 @@ struct QsaState {
     /// CoW and reuse checks): the identity at init (page * `page_mul`), then every CoW override.  The device table
     /// is never dereferenced here; a rewritten entry goes back to the device with a one-int H2D.
     std::vector<int32_t> page_table_host;
-    /// --kv-block-share: the session that computed each logical page's KV (-1: this session's own).  A page
-    /// marked shared is copied-on-write before the first divergent decode write, so the source session's
-    /// bytes are never mutated.
+    /// --kv-block-share: the physical page whose bytes back a logical page while it is shared from another
+    /// session (the source page the CoW copy reads; -1: this session's own, not shared).  Set by
+    /// session_kv_share_prefix when a prefix granule is mapped read-only into this state; a page marked
+    /// shared is copied-on-write before the first divergent decode write, so the source session's bytes are
+    /// never mutated, and the CoW copy resets the mark to -1.
     std::vector<int32_t> shared_from;
     /// The CoW extension range: physical slots n_pages..2*n_pages-1 live here (contiguous with the pool),
     /// for copy-on-write of shared pages.  Null: no CoW (flat KV).
