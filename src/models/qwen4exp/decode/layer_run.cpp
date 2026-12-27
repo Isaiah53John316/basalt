@@ -184,7 +184,7 @@ if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n
     const int64_t page = pos / s.page_size;
     if (page >= 0 && page < (int64_t) st.shared_from.size() && st.shared_from[page] != -1 &&
         st.cow_ext_base != nullptr && st.cow_reservoir != nullptr && page < st.n_pages &&
-        st.page_table_host[(size_t) page] < st.n_pages) {
+        st.page_table_host[(size_t) page] < st.cow.n_pages) {
         const int64_t stride_k = s.n_head_kv * s.page_size;
         const int32_t src_phys = st.page_table_host[(size_t) page];
         const uint64_t stride = (uint64_t) st.cow.stride;   // granule-aligned CoW slot stride (one slot per page)
@@ -249,7 +249,7 @@ if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n
             for (const unsigned long long h : taken) st.cow_reservoir->give(h);
             return false;
         }
-        const int32_t new_phys = (int32_t) (st.n_pages + page);
+        const int32_t new_phys = (int32_t) (st.cow.n_pages + page);
         st_mut.page_table_host[(size_t) page] = new_phys;
         if (cudaMemcpyAsync(st.page_table + page, &new_phys, sizeof(new_phys), cudaMemcpyHostToDevice,
                             (cudaStream_t) stream) != cudaSuccess) {

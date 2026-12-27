@@ -238,8 +238,8 @@ struct QsaState {
     /// shared is copied-on-write before the first divergent decode write, so the source session's bytes are
     /// never mutated, and the CoW copy resets the mark to -1.
     std::vector<int32_t> shared_from;
-    /// The CoW extension range: physical slots n_pages..2*n_pages-1 live here (contiguous with the pool),
-    /// for copy-on-write of shared pages.  Null: no CoW (flat KV).
+    /// The CoW extension range: the CoW threshold (cow.n_pages, i.e. pages * page_mul for a grouped state) plus
+    /// one slot per logical page live here, for copy-on-write of shared pages.  Null: no CoW (flat KV).
     uint8_t* cow_ext_base = nullptr;
     /// The reservoir that can hand out fresh physical pages for CoW.  Null: no CoW.
     struct KvReservoir* cow_reservoir = nullptr;

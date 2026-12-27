@@ -413,7 +413,7 @@ bool KvArena::unmap(int64_t cells, std::string& err) {
             if (!flat_) {
                 if (x.res) {   // the pages go back to the reservoir (to the driver when it is gone); the mappings alone are released
                     ok = vmm::unmap_only(a.base + x.off, x.bytes);
-                    if (ok) {
+                    if (ok && x.owned) {
                         for (uint64_t q = 0; q < x.bytes / gran_; ++q) {
                             if (a.res_handles.empty()) break;
                             const unsigned long long h = a.res_handles.back();
@@ -423,7 +423,9 @@ bool KvArena::unmap(int64_t cells, std::string& err) {
                         }
                     }
                 } else {
-                    ok = vmm::unmap(a.base + x.off, x.bytes, x.handle);
+                    // a shared extent maps the source's handle: release the mapping only, never the handle.
+                    ok = x.owned ? vmm::unmap(a.base + x.off, x.bytes, x.handle)
+                                 : vmm::unmap_only(a.base + x.off, x.bytes);
                 }
                 if (!ok) {
                     recount();
@@ -529,7 +531,8 @@ uint64_t KvArena::share_prefix_from(KvArena& src, int64_t prefix_cells, std::str
                         a.extents.end());
         for (size_t g = 0; g < share_granules; ++g) {
             const Extent& se = sa.extents[g];
-            a.extents.push_back({(uint64_t) g * gran_, gran_, se.res ? sa.res_handles[g] : se.handle, false, se.res});
+            a.extents.push_back({(uint64_t) g * gran_, gran_, se.res ? sa.res_handles[g] : se.handle, false, se.res,
+                                 /*owned=*/false});
         }
         total_shared += share_bytes;
     }

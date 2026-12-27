@@ -432,7 +432,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         // the per-plane CoW slot bases and the slot stride, so a rewritten page-table entry (n_pages + page) resolves
         // to the copied bytes in the kernel (qsa_cow.hpp).  The stride is granule-aligned and holds a plane's whole page.
         if (cow_src != nullptr) {
-            st.cow.n_pages = pages;
+            // The threshold must clear the LARGEST identity entry, and a grouped state's identity entries are
+            // i * page_mul (layer.cpp's identity table), so for a grouped state the threshold is pages * page_mul.
+            // With the unscaled `pages` a grouped state's own identity entries at or past `pages` read as CoW slots
+            // (qsa_cow.hpp) and fault on the mis-decoded address.
+            st.cow.n_pages = grouped ? pages * (int64_t) grp->mul : pages;
             st.cow.stride = cow_stride;
         }
         if (pooled_grouped) {

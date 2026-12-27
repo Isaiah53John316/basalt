@@ -168,7 +168,9 @@ public:
                                    uint64_t& ptr_offset) const;
 
 private:
-    struct Extent { uint64_t off, bytes; unsigned long long handle; bool host = false, res = false; };
+    // `owned`: this arena owns `handle` and must give/release it when the extent goes; a shared prefix extent maps
+    // the SOURCE's handle read-only and must not give or release it (the source owns and releases it).
+    struct Extent { uint64_t off, bytes; unsigned long long handle; bool host = false, res = false, owned = true; };
     std::shared_ptr<KvBudget> budget_;
     uint64_t host_bytes_ = 0;
     void refund(const Extent& x);
