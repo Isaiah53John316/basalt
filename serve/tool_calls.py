@@ -125,11 +125,16 @@ def _param_end_info(text: str, final: bool = False, name: str | None = None, sha
                     kind = ""       # the whole close was text inside the value: look for the next tag
             elif kind == "ok":
                 tail = after[len(FUNC_END):].lstrip()
-                if depth > 0 and not tail.startswith(close):
+                if close != CALL_END and tail.startswith(CALL_END):
+                    # the tag spelled as text, not the token: a quoted call. It ends the value only when the output
+                    # is over and nothing follows it
+                    if fallback < 0 and not (final and tail[len(CALL_END):].replace(close, "", 1).strip()):
+                        fallback = at
+                elif depth > 0 and not tail.startswith(close):
                     # the function's end after a quoted parameter may be quoted as well: the call's own is the one the
                     # call's end follows
                     kind = "odd" if tail and not close.startswith(tail) else "ok" if final else "wait"
-                elif not final and (not tail or close.startswith(tail)):
+                elif not final and (not tail or close.startswith(tail) or CALL_END.startswith(tail)):
                     # the </tool_call> may still be arriving: what follows it decides
                     kind = "wait"
         elif not after or PARAM_START.startswith(after) or FUNC_END.startswith(after):
@@ -150,19 +155,21 @@ def _param_end_info(text: str, final: bool = False, name: str | None = None, sha
     return (-2, False, True) if fallback >= 0 else (-1, False, False)
 
 
-def param_close(text: str, final: bool = False, name: str | None = None, shape: "CallShape | None" = None) -> tuple[int, bool]:
+def param_close(text: str, final: bool = False, name: str | None = None, shape: "CallShape | None" = None,
+                close: str = CALL_END, opener: str = CALL_START) -> tuple[int, bool]:
     """Find the closing tag that ends a parameter's value: the first one the call's structure follows (another
     parameter or the function's end), with quoted calls and a reopened parameter kept inside the value.
     -> (at, keep). at -1: none yet; -2: a candidate awaiting more output. keep: the tag is the value's own last text."""
-    at, keep, _ = _param_end_info(text, final=final, name=name, shape=shape)
+    at, keep, _ = _param_end_info(text, final=final, name=name, shape=shape, close=close, opener=opener)
     return at, keep
 
 
-def param_end(text: str, final: bool = False, name: str | None = None, shape: "CallShape | None" = None) -> int:
+def param_end(text: str, final: bool = False, name: str | None = None, shape: "CallShape | None" = None,
+              close: str = CALL_END, opener: str = CALL_START) -> int:
     """Find a structural parameter close, keeping quoted calls, a reopened parameter and a quoted whole call close
-    inside its value. -1: none yet; -2: candidate awaiting more output. `final` falls back to the plain structural
+    inside its value. -1: none yet; -2: candidate awaiting more output. `final falls back to the plain structural
     close."""
-    return _param_end_info(text, final=final, name=name, shape=shape)[0]
+    return _param_end_info(text, final=final, name=name, shape=shape, close=close, opener=opener)[0]
 
 
 def call_end(text: str, final: bool = False, schemas: dict | None = None) -> int:
@@ -483,9 +490,10 @@ def _tool_properties(tool: dict | None) -> dict:
     return {k: _resolve_mixed_parameter(root, v) for k, v in merged.items()}
 
 
-def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
+def parse_tool_call(body: str, schema: dict | None = None, close: str = CALL_END, opener: str = CALL_START) -> ToolCall:
     """`<function=NAME>...</function>` -> ToolCall. Values are JSON-decoded when the schema says non-string
-    (without a schema: when they parse as JSON objects, arrays, numbers or booleans)."""
+    (without a schema: when they parse as JSON objects, arrays, numbers or booleans). `opener` and `close`: the call's
+    tags as the text spells them."""
     body = body.strip()
     if not body.startswith("<function=") or ">" not in body:
         raise ValueError("malformed tool call: " + body[:80])
@@ -504,8 +512,8 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
         # the body stops before its </tool_call>: put it back, so a quoted whole close inside a value is told from
         # the real one the same way as in the output; non-string schema types cannot contain a reopened tag, so a
         # repeated <parameter=X> ends the first one instead of merging them into a string (#523)
-        end, keep = param_close(rest + "\n" + CALL_END, final=True, name=pname.strip() if keep_reopen else None,
-                                 shape=shape)
+        end, keep = param_close(rest + "\n" + close, final=True, name=pname.strip() if keep_reopen else None,
+                                shape=shape, close=close, opener=opener)
         end = end if end < len(rest) else -1
         value = rest[:end + (len(PARAM_END) if keep and end >= 0 else 0)] if end >= 0 else rest
         rest = rest[end + len(PARAM_END):] if end >= 0 else ""

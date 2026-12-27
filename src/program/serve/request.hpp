@@ -1,6 +1,7 @@
 // src/program/serve/request_base.hpp - one request's state and the phases every model shares.
 #pragma once
 
+#include "prefix_anchor.hpp"
 #include "state.hpp"
 #include <algorithm>
 
@@ -79,7 +80,8 @@ protected:
     basalt::program::ScriptGuard script_guard{};
     bool grammar_dead{};   // the grammar allowed no token: the reply ends as an error
     int64_t grammar_resamples{};
-    basalt::program::PplGate* ppl{};
+    basalt::program::PplGate::Session* ppl{};
+    std::unique_ptr<basalt::program::PplGate::Session> ppl_own{};
     bool bad{};
     std::vector<int32_t> ids32{};
     Clock::time_point r0{};
@@ -122,6 +124,7 @@ protected:
     basalt::core::ConversationStore::Match on_disk{};
     bool from_disk{};
     bool room_admitted_{true};
+    int64_t admit_reused_{-1};   ///< prefix tokens already known reused when admit_room() runs (-1: query held_tokens)
     Clock::time_point restore_t0{};
     int64_t read_from{};
 
@@ -172,11 +175,13 @@ protected:
     std::vector<int64_t> spread_ats{};
     /// Whether the read stops at `to` to save a conversation checkpoint: the root, either edge of the last picture, the turn,
     /// a message boundary (--exp prompt_spread=1), or a stride stop inside a long text part.
+    std::vector<int64_t> shared_at;
+    /// Whether the read stops at `to` to save a conversation checkpoint.
     bool part_checkpoint(int64_t to) const {
         return to == turn_at || to == root_at || to == document_at || to == media_at || to == media_prefix_at ||
-               stride_checkpoint(to) || std::binary_search(spread_ats.begin(), spread_ats.end(), to);
+               stride_checkpoint(to) || std::binary_search(spread_ats.begin(), spread_ats.end(), to) ||
+               std::binary_search(shared_at.begin(), shared_at.end(), to);
     }
-    std::vector<int64_t> shared_at;
     /// The read's stops inside its long text parts (stride_stops), ascending.
     std::vector<int64_t> stride_at{};
     /// The part being read, between two stops that are no strides.
@@ -196,10 +201,14 @@ protected:
     /// The net prompt read: from that RESUME to the read's end, without the restore's time.
     double read_ms{};
     bool starts_with(const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs);
+    /// How a held conversation and its pictures meet this prompt; `shared`: the ids the two share from the start.
+    HeldMeet meets(const std::vector<int32_t>& held, const std::vector<ImgKey>& held_imgs, int64_t& shared) const;
     /// The prompt, with the ids a held conversation wrote standing for the tokens that spell the same bytes.
     void respell_prompt();
     /// Shifts model-specific media placement entries after respell_prompt() resizes the text before the first image.
     virtual void shift_media(int64_t) {}
+    /// respell_prompt() has moved the pictures (`req_imgs`): a request's own list of them follows.
+    virtual void place_media() {}
     Flow restore();
     Flow parse();
     Flow prepare_prompt();
@@ -234,6 +243,8 @@ protected:
     virtual Flow set_sampling() = 0;
     virtual void limit_parts() {}
     virtual void prompt_parts_begin() {}
+    virtual void prompt_sfx_begin() {}
+    virtual void prompt_sfx_end() {}
     virtual Flow read_to(int64_t to) = 0;
     virtual Flow prompt_end() { return Flow::proceed; }
     /// A template whose turn token opens the user's turn: the turn's checkpoint sits before the prompt's last token.

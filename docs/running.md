@@ -7,8 +7,9 @@ Settings: [configuration](configuration/index.md). Diagnostic flags: `bin/basalt
 The page is up at once and the model loads behind it. The model has finished loading when its outline in the top bar turns green. The top bar reads the model name and its state in one line (`· Ready`, `· 42%` while it loads, `· Offline`); choosing a model in the picker loads it, and each model's row there has a power icon to load or unload it and a sleep icon to sleep or wake it; a refused load or unload shows its error in the bar. `/health` and `/metrics`
 show the load: `load.percent` and `load.gib`, the GiB placed so far in one figure over every byte the model loads (a card, a second card, RAM, an n-gram table kept in RAM with `ple-io ram`). With [`--health-loading 503`](configuration/index.md), `/health` answers 503 with `progress`, `message` and `Retry-After` while a load runs, for a proxy in front that takes any 200 as ready. A failed start-up load ends the server. Requests wait during a load and get a 503 if it fails.
 
-A start refused for its settings (a KV floor, the context or the slots do not fit) exits with code 78, and the server does not
-retry it: the same flags would be refused again. Any other failed start of a later load (a load from the picker, a swap, a
+A start refused for its settings (a KV floor, the context or the slots do not fit) exits with code 78. The same applies
+when a required Qwen4-exp native projection is incompatible with the pack's weight index. The server skips retries in
+these cases. Any other failed start of a later load (a load from the picker, a swap, a
 restart after the engine died) is retried after 15 s: once with several models configured, twice with one.
 
 ## External GPU ownership through unloading
@@ -51,8 +52,9 @@ with a 400 that names the length.
 Each slot normally keeps up to three checkpoints (end of the system prompt, last two turns), so requests that share a long system prompt read it once,
 and a turn that follows a client's side request in the same slot (a guess at the next message, sent with the chat so far) resumes
 from the turn before it. The slots share a pool of page-locked RAM. One block is set aside for a save. If the remaining
-blocks hold at most one checkpoint per slot, the server warns at startup. The first checkpoint of each chain
-is evicted last. Together they can fill the pool and leave no room for even the newest turn.
+blocks hold at most one checkpoint per slot, the server warns at startup. The pool normally evicts roots last.
+If that would discard a turn as soon as it is saved, the pool drops the oldest lone root of an idle slot
+instead, if one is available. Returning to that idle conversation may then require a longer read.
 Use fewer slots, or raise `--checkpoint-pool-mib` if the pool limit is binding and host RAM permits.
 
 On one card, `--prompt-cache-every N` (off by default) keeps up to four checkpoints inside a long message at multiples of N.
@@ -83,7 +85,7 @@ images and checkpoints. It becomes the newest park; restoring it uses the older 
 not be bitwise identical to the outgoing state.
 
 The engine tokenizes every prompt and matches it against what each slot holds, its checkpoints and the parked conversations. A reply
-the client sends back unchanged continues them even when the model wrote it in other pieces than the tokenizer cuts (not with images).
+the client sends back unchanged continues them even when the model wrote it in other pieces than the tokenizer cuts.
 
 ### Session affinity
 
@@ -92,10 +94,13 @@ the K/V already there. A text turn that omits the previous reply's thinking stil
 keeps the latest turn checkpoint. Sharing only the system prompt does not suffice.
 The session is the first of these headers that is set, then the request body's `session_id`: `x-llm-flow-id`,
 `x-claude-code-session-id`, `x-session-id`, `x-session-affinity`, `x-grok-conv-id`, `x-grok-session-id`. A request with none picks a
-slot by the longest shared prefix, then the least recently used. A session may hold several slots: a client may send one session id for a
+slot by the longest shared prefix, then the least recently used; an empty slot can take precedence over a short shared prefix. A session may hold several slots: a client may send one session id for a
 session and its parallel subagents (Claude Code's `x-claude-code-session-id`, OpenCode's `X-Session-Id` and `x-session-affinity`, which
 name the parent session), and each conversation keeps the slot its K/V is in. A request that continues none of the session's own slots
 takes an unowned one first, then an empty idle slot before displacing one of its own conversations.
+If a parallel agent would replace a long conversation for only a short shared prefix, it can take a shorter
+slot from an older session first. That session must be entirely idle and have another slot left. Returning
+to its displaced conversation can require a restore or reread.
 
 ### Prompts beside decoding slots
 
@@ -275,7 +280,7 @@ queue and in free RAM above the guard. The writer releases that RAM after the wr
 Qwen4-35B-A3B tokens with int8 KV take about 12 GiB. A queue of 16384 MiB can hold one such snapshot if enough
 RAM and disk space are available. The limit reserves no memory.
 
-Zero disables queueing. A supported session can still write directly under memory pressure as described below.
+Zero disables queueing; a supported session still writes directly over the queue cap unless `image` mode is forced ([configuration](configuration/index.md#conversation-cache)).
 To disable disk caching, set `--conversation-cache-disk-mib 0`. Check the log for the limit that prevented a save.
 
 Qwen3.8-Flash-Next writes a conversation whose whole image free RAM does not admit, or whose image is more than the RAM tier's whole
@@ -337,7 +342,8 @@ With several configured models the hold covers the router, and wake returns to t
 ### One model: `POST /sleep` and `POST /wake` with `{"model": NAME}`
 
 Naming a model sleeps or wakes that model alone, as `--idle-sleep` does it: its VRAM is freed, its process, RAM and
-conversations stay, and its next request wakes it. There is no hold: the other models keep serving, and inference,
+conversations stay, and its next request wakes it. An adapter entry shares its base model's engine: sleeping either sleeps
+both. There is no hold: the other models keep serving, and inference,
 swaps and `/load` go on as usual. Every replica of a pooled model sleeps or wakes. The router runs it between that
 model's requests, never during a swap, an unload, a load or another sleep. The answers are those above: `200` with
 `asleep` or `awake`, `409 busy` while the model has a request running or queued (or another model is swapping or

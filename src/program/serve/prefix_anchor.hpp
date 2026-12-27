@@ -67,6 +67,14 @@ HeldMeet meet_held(const int32_t* prompt, int64_t n, const int32_t* held, int64_
     size_t ioff = 0, joff = 0;
     while (i < h) {
         if (j >= n) return {};
+        // Past a word in other pieces the two go on with the same ids, turn markers without bytes among them, up to the
+        // next such word: compared in one run, or each turn would look up the bytes of the whole conversation.
+        if (ioff == 0 && joff == 0 && held[i] == prompt[j]) {
+            const int64_t same = std::mismatch(held + i, held + i + std::min(h - i, n - j), prompt + j).first - (held + i);
+            i += same;
+            j += same;
+            continue;
+        }
         const std::string_view hb = bytes(held[i]);
         const std::string_view pb = bytes(prompt[j]);
         if (ioff == 0 && joff == 0) {
@@ -81,6 +89,7 @@ HeldMeet meet_held(const int32_t* prompt, int64_t n, const int32_t* held, int64_
         } else if (hb.empty() || pb.empty()) {
             return {};
         }
+        if (hb.empty() || pb.empty()) return {};   // an id without bytes meets only itself
         const size_t take = std::min(hb.size() - ioff, pb.size() - joff);
         if (hb.compare(ioff, take, pb.data() + joff, take) != 0) return {};
         ioff += take;
@@ -145,6 +154,24 @@ inline bool respell_introduces_pad(const int32_t* held, int64_t shared, const He
     for (int64_t i = shared; i < meet.held; ++i)
         if (is_media_pad((int64_t) held[i], image_pad, video_pad)) return true;
     return false;
+}
+
+/// Whether the pictures a held conversation read are the first of a prompt's, in their order. Their places may differ:
+/// a reply in other pieces moves what comes after it.
+template <class Image>
+bool leads_pictures(const std::vector<Image>& held, const std::vector<Image>& prompt) {
+    return held.size() <= prompt.size() &&
+           std::equal(held.begin(), held.end(), prompt.begin(), [](const Image& a, const Image& b) { return a.hash == b.hash; });
+}
+
+/// Whether the media pad tokens of a respelled held prefix are pictures of both: as many as in the prompt's tokens it
+/// stands for, and none when the held conversation read no picture (`pictures`).
+inline bool respell_keeps_pads(const int32_t* prompt, const int32_t* held, const HeldMeet& meet, bool pictures,
+                               int64_t image_pad, int64_t video_pad) {
+    if (!meet.respelled() || (image_pad < 0 && video_pad < 0)) return true;
+    const auto pad = [&](int32_t id) { return is_media_pad(id, image_pad, video_pad); };
+    const auto of_held = std::count_if(held, held + meet.held, pad);
+    return (pictures || of_held == 0) && of_held == std::count_if(prompt, prompt + meet.resume, pad);
 }
 
 /// Whether the held ids from `k` on spell the bytes of the prompt's tokens from `k` on: the model wrote the start of

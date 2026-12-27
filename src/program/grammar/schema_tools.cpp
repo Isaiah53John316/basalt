@@ -71,6 +71,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
     }
     SchemaConverter c;
     if (!form.json_args) c.set_excluded_string_tag(form.text_end);
+    c.set_max_permute(opt.max_permute);
     std::string text_rule, text_rule_strict, object_text_rule, object_text_rule_strict;
     std::vector<std::string> fns, fn_names;
     for (size_t ti = 0; ti < tools.items.size(); ++ti) {

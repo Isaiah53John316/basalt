@@ -1,5 +1,6 @@
 // src/program/serve/request_prefill.cpp - request read_prompt operations.
 #include "basalt/core/live_policy.hpp"
+#include "err_line.hpp"
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
@@ -166,6 +167,12 @@ Flow Request::read_prompt() {
     std::vector<int64_t> part_bounds = stops;
     part_bounds.insert(part_bounds.end(), spread_ats.begin(), spread_ats.end());
     std::sort(part_bounds.begin(), part_bounds.end());
+    {
+        struct SfxSyncGuard {
+            Request& self;
+            explicit SfxSyncGuard(Request& r) : self(r) { self.prompt_sfx_begin(); }
+            ~SfxSyncGuard() { self.prompt_sfx_end(); }
+        } sfx_guard{*this};
     for (const int64_t to : part_bounds) {
         if (to <= at) continue;
         if (!stride_checkpoint(at)) {
@@ -187,6 +194,7 @@ Flow Request::read_prompt() {
     }
     mark_first_phase(FirstTokenTiming::Other);
     if (const Flow flow = prompt_end(); flow != Flow::proceed) return flow;
+    }
     mark_first_phase(FirstTokenTiming::PromptEnd);
     if (!cancelled && req_decode_only) {
         if (runtime_.o.prompt_cache > 0 && n > 1) {

@@ -55,7 +55,7 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME kernels_header_tests COMMAND kernels_header_tests)
 endif()
 
-add_library(kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu/pool.cpp src/kernels/cpu/pool_tune.cpp
+add_library(kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu/pool.cpp
             src/kernels/cpu/pool_groups.cpp src/kernels/cpu/pool_native.cpp
             src/kernels/cpu/cpu_quota.cpp src/kernels/cpu/expert_layout.cpp src/kernels/cpu/q2_avx2.cpp
             src/kernels/cpu/q2_avx2_vnni.cpp)
@@ -189,9 +189,9 @@ if(MSVC)
 endif()
 target_link_libraries(mmq PUBLIC ggml_quants core ${_gpu_runtime_target})
 # multi-GPU: a second card's share of a prompt chunk's routed experts, on the MMQ products
-add_library(peer_share STATIC src/prefill/peer_share.cpp)
+add_library(peer_share STATIC src/prefill/peer_share.cpp src/prefill/peer_share_bufs.cpp)
 target_include_directories(peer_share PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
-target_link_libraries(peer_share PUBLIC mmq kernels ${_gpu_runtime_target})
+target_link_libraries(peer_share PUBLIC mmq kernels core ${_gpu_runtime_target})
 if(BASALT_MODEL_QWEN4EXP)
 target_link_libraries(model_qwen4exp_prefill PUBLIC mmq peer_share prefill_i8 prefill_q8)
 # the FP4 block-scaled tensor-core products (need the a-variant of the architecture)
@@ -270,7 +270,7 @@ if(BUILD_TESTING)
   set_tests_properties(qwen4_mx8_prefill_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 endif()
 # a prompt chunk's products against int8 planes (per-128 block scales) on the int8 tensor cores (W8A8)
-add_library(prefill_i8 STATIC src/prefill/i8_gemm.cu)
+add_library(prefill_i8 STATIC src/prefill/i8_gemm.cu src/prefill/i8_planes_gemm.cu)
 set_target_properties(prefill_i8 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(prefill_i8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_i8 PUBLIC core ${_gpu_runtime_target})
