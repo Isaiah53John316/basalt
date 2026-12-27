@@ -1,4 +1,5 @@
 // src/models/qwen4exp/decode/kv_arena.cpp - the elastic KV pools.  Read the header first.
+#include "basalt/core/device.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
@@ -235,9 +236,10 @@ uint64_t KvArena::need(const Array& a, int64_t cells) const {
 }
 
 bool KvArena::usable() const {
-    // An array whose reserved range is gone has uncertain backing; every array open() keeps has a base.
+    // An array whose reserved range is gone, or whose mappings a failed share/privatization released, has uncertain
+    // backing; every array open() keeps has a base and is not dead.
     for (const Array& a : arrays_)
-        if (a.base == nullptr) return false;
+        if (a.base == nullptr || a.dead) return false;
     return true;
 }
 
@@ -333,8 +335,7 @@ bool KvArena::map(int64_t cells, std::string& err) {
             const bool from_res = !flat_ && !host && reservoir_ && reservoir_->active() && (a.extents.empty() || a.res_paged);
             if (from_res) {
                 bool oom = false;
-                unsigned long long first_h = 0;
-                uint64_t done = at;   // the granules of [at, end) mapped so far
+                const size_t pushed = a.extents.size();   // the extents rolled back if a granule fails to map
                 for (uint64_t g = at; g < end; g += gran_) {
                     const unsigned long long p = reservoir_->take(&oom);
                     if (p == 0 || !vmm::map_handle(a.base + g, gran_, p)) {
@@ -342,8 +343,9 @@ bool KvArena::map(int64_t cells, std::string& err) {
                             (void) vmm::unmap_only(a.base + g, gran_);
                             reservoir_->give(p);
                         }
-                        for (uint64_t g2 = at; g2 < done; g2 += gran_) (void) vmm::unmap_only(a.base + g2, gran_);
-                        for (uint64_t q = 0; q < (done - at) / gran_; ++q) {
+                        a.extents.resize(pushed);
+                        for (uint64_t g2 = at; g2 < g; g2 += gran_) (void) vmm::unmap_only(a.base + g2, gran_);
+                        for (uint64_t q = 0; q < (g - at) / gran_; ++q) {
                             if (a.res_handles.empty()) break;
                             const unsigned long long h = a.res_handles.back();
                             a.res_handles.pop_back();
@@ -355,17 +357,14 @@ bool KvArena::map(int64_t cells, std::string& err) {
                                   : "the card's KV page could not be mapped";
                         return false;
                     }
-                    if (first_h == 0) first_h = p;
+                    // One extent per granule: prefix sharing maps complete granules and needs each source granule to
+                    // carry its own handle, and unmap and privatize cut and swap at granule boundaries.
+                    a.extents.push_back({g, gran_, p, false, true});
                     a.res_handles.push_back(p);
-                    done = g + gran_;
                 }
-                // one extent for the whole grid line, as the mappings without a reservoir make; its pages are
-                // the granule handles just appended to res_handles
-                a.extents.push_back({at, end - at, first_h, false, true});
                 a.res_paged = true;
-            } else {
-                const unsigned long long h = flat_ ? 1ull : host ? vmm::map_host(a.base + at, end - at)
-                                                                 : vmm::map(a.base + at, end - at);
+            } else if (flat_ || host) {
+                const unsigned long long h = flat_ ? 1ull : vmm::map_host(a.base + at, end - at);
                 if (h == 0) {
                     (void) cudaGetLastError();
                     recount();
@@ -381,6 +380,23 @@ bool KvArena::map(int64_t cells, std::string& err) {
                     return false;
                 }
                 a.extents.push_back({at, end - at, h, host});
+            } else {
+                const size_t pushed = a.extents.size();
+                for (uint64_t g = at; g < end; g += gran_) {
+                    const unsigned long long h = vmm::map(a.base + g, gran_);
+                    if (h == 0) {
+                        a.extents.resize(pushed);
+                        for (uint64_t g2 = at; g2 < g; g2 += gran_) (void) vmm::unmap_only(a.base + g2, gran_);
+                        (void) cudaGetLastError();
+                        recount();
+                        size_t fb = 0, tb = 0;
+                        (void) basalt::core::gpu_mem_info(&fb, &tb);
+                        err = std::string(kKvNoVram) + " (" + std::to_string(fb >> 20) + " MiB free, " +
+                              std::to_string((end - at) >> 20) + " MiB wanted)";
+                        return false;
+                    }
+                    a.extents.push_back({g, gran_, h, false});
+                }
             }
             if (host) {
                 budget_->host += end - at;
@@ -489,9 +505,10 @@ uint64_t KvArena::reclaimable_bytes(int64_t cells) const {
     uint64_t b = 0;
     for (const Array& a : arrays_) {
         const uint64_t want = need(a, cells);
-        // the same walk as `unmap`: this design releases each extent's own handle, so every byte past the cut is
-        // reclaimable (no granule is shared with another arena, so none is held back).
-        for (auto it = a.extents.rbegin(); it != a.extents.rend() && it->off >= want; ++it) b += it->bytes;
+        // the same walk as `unmap`: from the back, while a mapping starts at or above the cut.  A shared granule's
+        // page stays with its other owner, so only the owned extents' bytes are actually freed.
+        for (auto it = a.extents.rbegin(); it != a.extents.rend() && it->off >= want; ++it)
+            if (it->owned) b += it->bytes;
     }
     return b;
 }
@@ -516,7 +533,6 @@ uint64_t KvArena::share_prefix_from(KvArena& src, int64_t prefix_cells, std::str
             continue;
         const uint64_t immutable_bytes = (uint64_t) immutable_pages * a.page_bytes;
         const uint64_t share_bytes = immutable_bytes / gran_ * gran_;
-        if (share_bytes == 0) continue;
         const size_t share_granules = (size_t) (share_bytes / gran_);
         // Sharing maps complete physical granules.  An extent that spans several granules carries one handle for all
         // of them and cannot be shared granule by granule, so a prefix whose source extents are not one granule each
@@ -526,23 +542,64 @@ uint64_t KvArena::share_prefix_from(KvArena& src, int64_t prefix_cells, std::str
         for (size_t g = 0; g < share_granules; ++g)
             if (sa.extents[g].off != (uint64_t) g * gran_ || sa.extents[g].bytes != gran_) { granule_sized = false; break; }
         if (!granule_sized) continue;
+        // The new share replaces this arena's whole backing layout: release every extent it holds - the stale shared
+        // granules from an earlier share (owned=false; left in place they would over-report the shared span and block
+        // the cell copy's tail writes), the owned granules inside the new shared span, and the owned tail beyond it,
+        // which the caller re-backs with map() after the share.  Each releases its mapping and gives its page back (or
+        // lets go of its reference); the extents and their reservoir handles are rebuilt empty and aligned.  A
+        // zero-granule share still drops the stale shared prefix, leaving the arena backed by nothing it shared.
+        if (!a.extents.empty()) {
+            size_t h = 0;
+            for (Extent& x : a.extents) {
+                const uint64_t nh = x.res ? x.bytes / gran_ : 0;
+                if (x.res) {
+                    (void) vmm::unmap_only(a.base + x.off, x.bytes);
+                    for (uint64_t q = 0; q < nh && h < a.res_handles.size(); ++q) {
+                        const unsigned long long oh = a.res_handles[h++];
+                        if (x.owned) {
+                            if (reservoir_) reservoir_->give(oh);
+                            else (void) vmm::release(oh);
+                        } else if (reservoir_) {
+                            reservoir_->unretain(oh);   // a shared extent only lets go of its reference
+                        }
+                    }
+                } else if (x.owned) {
+                    (void) vmm::unmap(a.base + x.off, x.bytes, x.handle);   // it owns its handle: mapping and handle go together
+                } else {
+                    (void) vmm::unmap_only(a.base + x.off, x.bytes);        // shared: the source owns the handle
+                }
+                if (x.owned) refund(x);
+            }
+            a.extents.clear();
+            a.res_handles.clear();
+            a.res_paged = false;
+        }
+        if (share_bytes == 0) continue;
         std::string why;
         uint64_t retained = 0;
         for (size_t g = 0; g < share_granules; ++g) {
             const Extent& se = sa.extents[g];
             const unsigned long long h = se.res ? sa.res_handles[g] : se.handle;
-            if (!vmm::map_handle(a.base + (uint64_t) g * gran_, gran_, h, /*read_only=*/true)) {
+            if (!vmm::map_only(a.base + (uint64_t) g * gran_, gran_, h)) {
                 why = "cannot map a shared KV prefix page";
                 break;
             }
             // The shared granule keeps the source's page alive: this arena holds a reference until it releases the
-            // mapping, so the source's eviction cannot free the granule under this arena's read-only map.
+            // mapping, so the source's eviction cannot free the granule under this arena's read-only map.  The source
+            // marks the granule shared too, so it reports the sharing and keeps writing the granule in place.
             if (se.res && reservoir_) {
                 reservoir_->retain(h);
                 a.res_handles.push_back(h);
                 ++retained;
+                a.res_paged = true;
             }
+            sa.extents[g].shared = true;
         }
+        // One access change over the whole shared span makes it read-only, the way core::ElasticArray::share_prefix_from
+        // does it.  Marking each granule read-only on its own leaves a long run of small access regions, and the
+        // copy-on-write granule's device-to-device copy faults on some of them.
+        if (why.empty() && !vmm::set_access(a.base, share_bytes, true))
+            why = "cannot mark shared KV prefix pages read-only";
         if (!why.empty()) {
             while (retained > 0) {   // undo the references taken before the failure
                 reservoir_->unretain(a.res_handles.back());
@@ -551,13 +608,10 @@ uint64_t KvArena::share_prefix_from(KvArena& src, int64_t prefix_cells, std::str
             }
             if (!src.usable()) src.release_all_mappings();
             release_all_mappings();
+            for (Array& da : arrays_) da.dead = true;
             err = "sharing KV prefix pages failed: " + why;
             return 0;
         }
-        // Replace this arena's backing over the shared prefix with the shared granules.
-        a.extents.erase(std::remove_if(a.extents.begin(), a.extents.end(),
-                                       [&](const Extent& x) { return x.off < share_bytes; }),
-                        a.extents.end());
         for (size_t g = 0; g < share_granules; ++g) {
             const Extent& se = sa.extents[g];
             a.extents.push_back({(uint64_t) g * gran_, gran_, se.res ? sa.res_handles[g] : se.handle, false, se.res,
@@ -576,44 +630,201 @@ bool KvArena::privatize_from(int64_t cells, std::string& err, uint64_t keep_free
         return false;
     }
     if (flat_ || ring_ || page_cells_ <= 0) return true;
-    // This arena's extents carry no read-only flag, so no granule is a shared read-only prefix granule and there is
-    // nothing to copy-on-write.  (core::ElasticArray tracks a read_only_end; the Array here does not.)
-    (void) cells;
-    (void) keep_free;
-    (void) err;
+    if (!has_read_only()) return true;
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        err = "cannot synchronize device before privatizing shared prefix pages";
+        return false;
+    }
+    // The granules that need a private page: the read-only ones overlapping [cells, max_cells).  A shared-but-owned
+    // granule (this arena is the source) stays writable in place, so it is never privatized.
+    uint64_t need_pages = 0;
+    for (const Array& a : arrays_) {
+        const uint64_t from = (uint64_t) (cells / page_cells_) * a.page_bytes;
+        for (const Extent& x : a.extents)
+            if (!x.owned && x.off + x.bytes > from) ++need_pages;
+    }
+    if (need_pages > 0 && keep_free > 0) {
+        const uint64_t free_pages = reservoir_ && reservoir_->active() ? reservoir_->free_pages() : 0;
+        const uint64_t fresh = need_pages > free_pages ? (need_pages - free_pages) * gran_ : 0;
+        if (fresh > 0) {
+            uint64_t free_b = 0, total_b = 0;
+            std::string why;
+            if (!device_memory(-1, free_b, total_b, why)) {
+                err = "cannot read the free device memory: " + why;
+                return false;
+            }
+            if (keep_free > free_b || fresh > free_b - keep_free) {
+                err = "the VRAM reserve of " + std::to_string(keep_free >> 20) + " MiB stays free";
+                return false;
+            }
+        }
+    }
+    uint8_t* tmp_va = nullptr;
+    struct TmpGuard {
+        uint8_t*& va;
+        uint64_t bytes;
+        ~TmpGuard() { if (va) vmm::release_range(va, bytes); }
+    } tmp_guard{tmp_va, gran_};
+    bool failed = false;
+    for (Array& a : arrays_) {
+        if (failed) break;
+        const uint64_t from = (uint64_t) (cells / page_cells_) * a.page_bytes;
+        size_t h_at = 0;   // the reservoir handles of the extents before the current one
+        for (size_t ei = 0; ei < a.extents.size(); ++ei) {
+            Extent& x = a.extents[ei];
+            const bool is_res = x.res;
+            const uint64_t nh = is_res ? x.bytes / gran_ : 0;
+            if (x.owned || x.off + x.bytes <= from) {
+                h_at += nh;
+                continue;
+            }
+            // A private page for this granule: the card's reservoir when one backs this arena, else the driver.
+            bool oom = false;
+            const bool from_res = reservoir_ && reservoir_->active();
+            unsigned long long np = from_res ? reservoir_->take(&oom) : vmm::create(gran_, &oom);
+            if (np == 0) {
+                err = oom ? std::string(kKvNoVram) + " (the card gave no page for the copy-on-write granule)"
+                          : "cannot create copy-on-write page";
+                failed = true;
+                break;
+            }
+            // Copy the granule through a scratch mapping: the shared granule is read-only and the private page is not
+            // yet mapped at its address.  The whole granule is copied, including live cells before an unaligned rewind.
+            if (!tmp_va && (tmp_va = vmm::reserve(gran_)) == nullptr) {
+                if (from_res) reservoir_->give(np);
+                else (void) vmm::release(np);
+                err = "cannot reserve scratch virtual range for copy-on-write page";
+                failed = true;
+                break;
+            }
+            if (!vmm::map_only(tmp_va, gran_, np)) {
+                if (from_res) reservoir_->give(np);
+                else (void) vmm::release(np);
+                err = "cannot map copy-on-write page into scratch range";
+                failed = true;
+                break;
+            }
+            // Copy the whole granule straight from the read-only shared mapping into the scratch page (the same
+            // device-to-device copy core::ElasticArray::privatize_from makes); the private page is not yet mapped at
+            // the granule's address, so the scratch range is the only place the bytes can land before the swap.
+            const bool sa_ok = vmm::set_access(tmp_va, gran_, false, &oom);
+            const cudaError_t ce = cudaMemcpyAsync(tmp_va, a.base + x.off, (size_t) gran_, cudaMemcpyDeviceToDevice, 0);
+            const bool copied = sa_ok && ce == cudaSuccess && cudaStreamSynchronize(0) == cudaSuccess;
+            if (!vmm::unmap_only(tmp_va, gran_)) {
+                if (from_res) reservoir_->give(np);
+                else (void) vmm::release(np);
+                tmp_va = nullptr;   // the scratch range may still be mapped; the guard must not free it
+                err = "cannot retire copy-on-write scratch page";
+                failed = true;
+                break;
+            }
+            if (!copied) {
+                if (from_res) reservoir_->give(np);
+                else (void) vmm::release(np);
+                err = oom ? "out of device memory for copy-on-write page" : "cannot initialize copy-on-write page";
+                failed = true;
+                break;
+            }
+            // Swap the mapping: release the shared granule's mapping and let go of its reference, then map the
+            // private page in its place and mark the extent owned.
+            if (!vmm::unmap_only(a.base + x.off, gran_)) {
+                if (from_res) reservoir_->give(np);
+                else (void) vmm::release(np);
+                err = "cannot unmap shared prefix page";
+                failed = true;
+                break;
+            }
+            if (is_res && h_at < a.res_handles.size()) {
+                const unsigned long long old_h = a.res_handles[h_at];
+                a.res_handles[h_at] = np;
+                if (reservoir_) reservoir_->unretain(old_h);
+            }
+            if (!vmm::map_handle(a.base + x.off, gran_, np)) {
+                if (from_res) reservoir_->give(np);
+                else (void) vmm::release(np);
+                err = "cannot remap copy-on-write page";
+                failed = true;
+                break;
+            }
+            x.handle = np;
+            x.owned = true;
+            x.res = from_res;
+            x.shared = false;
+            if (budget_) budget_->device += gran_;
+            h_at += nh;
+        }
+    }
+    if (failed) {
+        release_all_mappings();
+        for (Array& da : arrays_) da.dead = true;
+        return false;
+    }
     return true;
 }
 
 uint64_t KvArena::privatize_bytes(int64_t cells) const {
     if (flat_ || ring_ || page_cells_ <= 0) return 0;
-    // No granule is read-only-shared (see privatize_from), so nothing would be allocated.
-    (void) cells;
-    return 0;
+    uint64_t b = 0;
+    for (const Array& a : arrays_) {
+        const uint64_t from = (uint64_t) (cells / page_cells_) * a.page_bytes;
+        for (const Extent& x : a.extents)
+            if (!x.owned && x.off + x.bytes > from) b += x.bytes;
+    }
+    return b;
 }
 
 bool KvArena::has_read_only() const {
     if (flat_) return false;
-    // No extent carries a read-only flag, so no array holds a read-only shared prefix granule.
+    for (const Array& a : arrays_)
+        for (const Extent& x : a.extents)
+            if (!x.owned || x.shared) return true;
     return false;
 }
 
 bool KvArena::needs_privatize(int64_t cells) const {
     if (flat_ || ring_ || page_cells_ <= 0) return false;
-    // No granule is read-only-shared (see privatize_from), so nothing overlaps [cells, max_cells).
-    (void) cells;
+    for (const Array& a : arrays_) {
+        const uint64_t from = (uint64_t) (cells / page_cells_) * a.page_bytes;
+        for (const Extent& x : a.extents)
+            if (!x.owned && x.off + x.bytes > from) return true;
+    }
     return false;
 }
 
 uint64_t KvArena::shared_bytes() const {
     if (flat_) return 0;
-    // No granule is shared with another arena (the Array tracks no shared state), so none is counted.
-    return 0;
+    uint64_t b = 0;
+    for (const Array& a : arrays_) {
+        size_t h_at = 0;
+        for (const Extent& x : a.extents) {
+            const uint64_t nh = x.res ? x.bytes / gran_ : 0;
+            bool shared_now = false;
+            if (!x.owned) shared_now = true;
+            else if (x.shared) {
+                // A source's granule is shared while another arena still holds a reference to its page.
+                if (x.res) {
+                    if (reservoir_)
+                        for (uint64_t q = 0; q < nh; ++q)
+                            if (reservoir_->refs(a.res_handles[h_at + q]) > 1) { shared_now = true; break; }
+                } else shared_now = true;
+            }
+            if (shared_now) b += x.bytes;
+            h_at += nh;
+        }
+    }
+    return b;
 }
 
 int64_t KvArena::shared_cells() const {
     if (flat_ || ring_ || arrays_.empty() || page_cells_ <= 0) return 0;
-    // No granule is read-only-shared, so no cells are covered by a shared prefix.
-    return 0;
+    int64_t pages = pages_;
+    for (const Array& a : arrays_) {
+        uint64_t shared = 0;
+        for (const Extent& x : a.extents)
+            if (!x.owned) shared = std::max<uint64_t>(shared, x.off + x.bytes);
+        pages = std::min<int64_t>(pages, (int64_t) (shared / a.page_bytes));
+    }
+    return std::max<int64_t>(pages, 0) * page_cells_;
 }
 
 uint64_t KvArena::unique_mapped_bytes(std::unordered_set<unsigned long long>& seen) const {

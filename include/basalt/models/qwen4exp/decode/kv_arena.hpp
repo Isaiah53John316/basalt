@@ -169,8 +169,11 @@ public:
 
 private:
     // `owned`: this arena owns `handle` and must give/release it when the extent goes; a shared prefix extent maps
-    // the SOURCE's handle read-only and must not give or release it (the source owns and releases it).
-    struct Extent { uint64_t off, bytes; unsigned long long handle; bool host = false, res = false, owned = true; };
+    // the SOURCE's handle read-only and must not give or release it (the source owns and releases it).  `shared`:
+    // this granule's page is shared with another arena (set on the source's granules when they are shared, so the
+    // source reports them too); a shared-but-owned granule stays writable - the source writes it in place and every
+    // sharer reads the new bytes.
+    struct Extent { uint64_t off, bytes; unsigned long long handle; bool host = false, res = false, owned = true, shared = false; };
     std::shared_ptr<KvBudget> budget_;
     uint64_t host_bytes_ = 0;
     void refund(const Extent& x);
@@ -185,6 +188,7 @@ private:
         std::vector<unsigned long long> res_handles;   // the reservoir pages behind the res extents, in order:
                                                         // a res extent of `bytes` holds bytes / gran_ of them
         bool res_paged = false;   // its device extents come from the card's reservoir until it holds none again
+        bool dead = false;        // a failed share or privatization released the mappings and poisoned the arena
         uint8_t* cow_base = nullptr;   // --kv-block-share CoW extension range, right after `reserved` (null: none)
         uint64_t cow_slot = 0;         // bytes per CoW slot in that range: round_up(page_bytes, gran)
         uint64_t cow_range = 0;        // the whole CoW range reserved (cow_slot * pages * cow_tenants), for close()

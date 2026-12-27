@@ -74,12 +74,6 @@ unsigned long long __wrap__ZN6basalt4core3vmm8map_hostEPhmPb(uint8_t* va, uint64
 #endif
 
 int main() {
-    // SKIP: KvArena copy-on-write prefix sharing is not yet implemented.  KvArena::Array carries no
-    // read_only_end / use_count / read-only extent flag, so share_prefix_from degrades to "no sharing" and
-    // privatize_from / has_read_only / needs_privatize / shared_bytes are no-ops; every assertion below fails.
-    // Re-enable (drop this early return) once Array tracks shared read-only granules.  See src/.../kv_arena.cpp.
-    std::puts("kv_arena_cow_test: skipped (KvArena CoW prefix sharing not yet implemented; Array lacks read-only/use-count tracking)");
-    return 77;
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0 || !basalt::core::vmm::supported()) {
         cudaGetLastError();
@@ -123,6 +117,7 @@ int main() {
         check(dst.needs_privatize(pos), "needs_privatize is true inside shared prefix");
         check(dst.privatize_bytes(pos) > 0, "privatize_bytes reports non-zero COW allocation");
         if (!dst.privatize_from(pos, err)) {
+            std::printf("privatize_from(%lld) failed: %s\n", (long long) pos, err.c_str());
             check(false, "privatize_from non-page-aligned position");
             return 1;
         }

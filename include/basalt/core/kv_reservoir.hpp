@@ -136,6 +136,11 @@ public:
         if (h == 0 || !src_.unretain) return;
         src_.unretain(h);
     }
+    /// How many owners hold a page (0: no such page, or the page source counts no references).
+    unsigned refs(unsigned long long h) const {
+        if (h == 0 || !src_.refs) return 0;
+        return src_.refs(h);
+    }
     /// The free pages of the floor: what take() hands out without creating.
     uint64_t free_pages() const {
         const std::lock_guard<std::mutex> lk(mu_);
