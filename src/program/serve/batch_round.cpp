@@ -694,6 +694,22 @@ bool Runtime::batch_round() {
 
     std::vector<std::vector<size_t>> groups =
         bandits ? gpolicy.groups(rows, batch_cap, basalt::kernels::kWindowSegsMax) : batch_groups(rows, batch_cap);
+    // A grammar-constrained slot (a tool call, a json schema) runs solo: batching its window with other slots crossed
+    // per-slot content under concurrency - the tool-call args came back from another slot's rows. Each grammar slot
+    // gets its own group; the non-grammar slots of a group stay batched together.
+    {
+        std::vector<std::vector<size_t>> split;
+        split.reserve(groups.size());
+        for (const std::vector<size_t>& g : groups) {
+            std::vector<size_t> rest;
+            for (const size_t i : g) {
+                if (bs[(size_t) act[i]].guard) split.push_back({i});
+                else rest.push_back(i);
+            }
+            if (!rest.empty()) split.push_back(rest);
+        }
+        groups = std::move(split);
+    }
     static const bool local_groups = [] {
         const char* v = std::getenv("BASALT_EXP_KV_LOCALITY");
         return v && v[0] == '1' && !v[1];
