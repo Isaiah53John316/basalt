@@ -73,12 +73,18 @@ PageSource vmm_page_source() {
             auto it = held->pages.find(h);
             if (it != held->pages.end() && --it->second.refs == 0) held->pages.erase(it);
         };
+        s.refs = [held](unsigned long long h) -> unsigned {
+            const std::lock_guard<std::mutex> lk(held->mu);
+            auto it = held->pages.find(h);
+            return it == held->pages.end() ? 0u : it->second.refs;
+        };
         return s;
     }
     s.create = [](uint64_t bytes, bool* oom) { return vmm::create(bytes, oom); };
     s.release = [](unsigned long long h) { vmm::release(h); };
     s.retain = [](unsigned long long) { return 1u; };   // flat pages have one owner; no sharing to count
     s.unretain = [](unsigned long long) {};
+    s.refs = [](unsigned long long) { return 1u; };
     return s;
 }
 

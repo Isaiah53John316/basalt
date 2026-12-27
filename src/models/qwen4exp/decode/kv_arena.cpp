@@ -190,12 +190,18 @@ void KvArena::close() {
                         if (a.res_handles.empty()) break;
                         const unsigned long long h = a.res_handles.back();
                         a.res_handles.pop_back();
-                        if (reservoir_) reservoir_->give(h);
-                        else (void) vmm::release(h);
+                        if (x.owned) {
+                            if (reservoir_) reservoir_->give(h);
+                            else (void) vmm::release(h);
+                        } else if (reservoir_) {
+                            reservoir_->unretain(h);   // a shared extent only lets go of its reference
+                        }
                     }
                 }
             } else {
-                ok = vmm::unmap(a.base + x.off, x.bytes, x.handle);
+                // a shared extent maps the source's handle: release the mapping only, never the handle.
+                ok = x.owned ? vmm::unmap(a.base + x.off, x.bytes, x.handle)
+                             : vmm::unmap_only(a.base + x.off, x.bytes);
             }
             if (ok) refund(x);
         }
@@ -267,12 +273,18 @@ void KvArena::release_all_mappings() {
                             if (a.res_handles.empty()) break;
                             const unsigned long long h = a.res_handles.back();
                             a.res_handles.pop_back();
-                            if (reservoir_) reservoir_->give(h);
-                            else (void) vmm::release(h);
+                            if (x.owned) {
+                                if (reservoir_) reservoir_->give(h);
+                                else (void) vmm::release(h);
+                            } else if (reservoir_) {
+                                reservoir_->unretain(h);   // a shared extent only lets go of its reference
+                            }
                         }
                     }
                 } else {
-                    ok = vmm::unmap(a.base + x.off, x.bytes, x.handle);
+                    // a shared extent maps the source's handle: release the mapping only, never the handle.
+                    ok = x.owned ? vmm::unmap(a.base + x.off, x.bytes, x.handle)
+                                 : vmm::unmap_only(a.base + x.off, x.bytes);
                 }
                 if (ok) refund(x);
             }
@@ -413,13 +425,17 @@ bool KvArena::unmap(int64_t cells, std::string& err) {
             if (!flat_) {
                 if (x.res) {   // the pages go back to the reservoir (to the driver when it is gone); the mappings alone are released
                     ok = vmm::unmap_only(a.base + x.off, x.bytes);
-                    if (ok && x.owned) {
+                    if (ok) {
                         for (uint64_t q = 0; q < x.bytes / gran_; ++q) {
                             if (a.res_handles.empty()) break;
                             const unsigned long long h = a.res_handles.back();
                             a.res_handles.pop_back();
-                            if (reservoir_) reservoir_->give(h);
-                            else (void) vmm::release(h);
+                            if (x.owned) {
+                                if (reservoir_) reservoir_->give(h);
+                                else (void) vmm::release(h);
+                            } else if (reservoir_) {
+                                reservoir_->unretain(h);   // a shared extent only lets go of its reference
+                            }
                         }
                     }
                 } else {
@@ -511,6 +527,7 @@ uint64_t KvArena::share_prefix_from(KvArena& src, int64_t prefix_cells, std::str
             if (sa.extents[g].off != (uint64_t) g * gran_ || sa.extents[g].bytes != gran_) { granule_sized = false; break; }
         if (!granule_sized) continue;
         std::string why;
+        uint64_t retained = 0;
         for (size_t g = 0; g < share_granules; ++g) {
             const Extent& se = sa.extents[g];
             const unsigned long long h = se.res ? sa.res_handles[g] : se.handle;
@@ -518,8 +535,20 @@ uint64_t KvArena::share_prefix_from(KvArena& src, int64_t prefix_cells, std::str
                 why = "cannot map a shared KV prefix page";
                 break;
             }
+            // The shared granule keeps the source's page alive: this arena holds a reference until it releases the
+            // mapping, so the source's eviction cannot free the granule under this arena's read-only map.
+            if (se.res && reservoir_) {
+                reservoir_->retain(h);
+                a.res_handles.push_back(h);
+                ++retained;
+            }
         }
         if (!why.empty()) {
+            while (retained > 0) {   // undo the references taken before the failure
+                reservoir_->unretain(a.res_handles.back());
+                a.res_handles.pop_back();
+                --retained;
+            }
             if (!src.usable()) src.release_all_mappings();
             release_all_mappings();
             err = "sharing KV prefix pages failed: " + why;
@@ -624,8 +653,15 @@ uint64_t KvArena::shared_prefix_for_ptr(const KvArena& other, const void* ptr, c
         const auto obase = reinterpret_cast<uintptr_t>(oa.base);
         if (op < obase || op >= obase + oa.reserved || (uint64_t) (op - obase) != off) return 0;
         ptr_offset = off;
-        // The shared physical prefix is bounded by the two reserved ranges (the Array tracks no per-granule sharing).
-        return std::min(a.reserved, oa.reserved);
+        // The shared physical prefix is the destination's read-only granules: its extents marked owned=false, laid
+        // down contiguously from offset 0 by share_prefix_from.  The reserved ranges only bound it; the extents carry
+        // the actual shared span, so a cell copy skips just the shared pages and still copies the unshared tail
+        // (returning the whole reserved range instead made the copy skip the tail too, leaving the previous slot
+        // occupant's bytes there).
+        uint64_t shared = 0;
+        for (const Extent& x : oa.extents)
+            if (!x.owned) shared = std::max<uint64_t>(shared, x.off + x.bytes);
+        return std::min(shared, std::min(a.reserved, oa.reserved));
     }
     return 0;
 }

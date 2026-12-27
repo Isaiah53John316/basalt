@@ -34,6 +34,8 @@ struct PageSource {
     /// sessions) are released to the driver only when their last owner lets go.
     std::function<unsigned(long long)> retain;
     std::function<void(unsigned long long)> unretain;
+    /// How many owners hold a page (0: no such page).  A shared page stays off the free list while refs > 1.
+    std::function<unsigned(long long)> refs;
 };
 /// The current device's virtual memory management as a page source (kv_reservoir.cpp).
 PageSource vmm_page_source();
@@ -111,11 +113,12 @@ public:
         ++owned_;
         return h;
     }
-    /// A page back, unmapped from every session: kept while the floor is not whole, released otherwise.
+    /// A page back, unmapped from every session: kept while the floor is not whole, released otherwise.  A page
+    /// other sessions still hold (refs > 1) never goes back on the free list - it is released with its last owner.
     void give(unsigned long long h) {
         if (h == 0) return;
         const std::lock_guard<std::mutex> lk(mu_);
-        if (owned_ <= floor_) {
+        if (owned_ <= floor_ && (!src_.refs || src_.refs(h) <= 1)) {
             free_.push_back(h);
             return;
         }
