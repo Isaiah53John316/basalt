@@ -20,7 +20,7 @@ namespace basalt::core {
 class FoldBook {
 public:
     static constexpr int kMaxSeg = 64;   // segments a window (kMaxBatchSlots)
-    static constexpr int kMaxK = 8;      // pending rows a slot (kFoldMaxK)
+    static constexpr int kMaxK = 16;     // pending rows a slot (kFoldMaxK)
     enum class Pend : uint8_t { None, Staged, Pending, Inflight, Restoring, Indet, Released };
     enum class Tk : uint8_t { None, Launched, Confirmed, Consumed, Dead };
     struct Owner {

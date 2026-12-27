@@ -410,11 +410,12 @@ bool Verifier::fold_stage(const int* slots, const int* lens, int S, std::string&
     if (!fold_check_ok(err)) return false;
     std::string why;
     if (!f.book.usable(slots, S, why)) { err = "gdn fold: " + why; return false; }
-    // the fold's recurrence and the shadow's rows take a segment of kFoldMaxK rows at most
+    // the fold's recurrence and the shadow's rows take a segment of kSegMaxT rows at most (the split kernels' width);
+    // the pending rows a slot replays are a separate cap, kFoldMaxK
     for (int sg = 0; sg < S; ++sg) {
         f.seg_len[sg] = lens != nullptr ? lens[sg] : 1;
-        if (f.seg_len[sg] < 1 || f.seg_len[sg] > kFoldMaxK) {
-            err = "gdn fold: a segment of " + std::to_string(f.seg_len[sg]) + " rows (at most " + std::to_string(kFoldMaxK) + ")";
+        if (f.seg_len[sg] < 1 || f.seg_len[sg] > kSegMaxT) {
+            err = "gdn fold: a segment of " + std::to_string(f.seg_len[sg]) + " rows (at most " + std::to_string(kSegMaxT) + ")";
             return false;
         }
     }
