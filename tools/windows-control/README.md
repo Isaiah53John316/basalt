@@ -42,7 +42,7 @@ Create basalt_tuning.json in the same directory. The draft aggressiveness field 
 }
 ```
 
-The three kernel knobs — `moe-cfg` (0 to 5), `hc-2cta` (0 to 2) and `mid-db` (0 to 3) — are optional too; an absent one leaves the `--exp` gate or the kernel's default in charge. They take effect at the next kernel launch, not at the reload boundary.
+The kernel knobs — `moe-cfg` (0 to 5), `hc-2cta` (0 to 2) and `mid-db` (0 to 3) — and the tier, bus and gate knobs — `prompt-spread`, `spec-dynamic-width` and `expert-predict` (0 or 1), `decode-bus-percent` (0 to 100), `adapt-decay` (0 to 1), `adapt-every` (1 to 64), `adapt-swaps` (1 to 512, clamped to the startup value), `decode-cpu-share` (0 to 1), `cum-scale` (0.05 to 8), `prompt-floor-rows` (1 to 8192), `floor-bind` (0 or 1), `expert-profile-save` (a path) and `expert-profile-save-every` (0 to 10080 minutes) — are optional too; an absent one leaves the `--exp` gate, the startup option or the kernel's default in charge. The kernel knobs take effect at the next kernel launch; the rest at the next drained boundary.
 
 ## Draft aggressiveness
 

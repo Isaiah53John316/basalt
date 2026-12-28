@@ -211,7 +211,7 @@ To inspect the engine command before a run, use `bin/basalt-bench --config basal
 - `attn_f16qk=1` computes FP16 partial dot products and sums the tiles in FP32. This changes precision.
 - `spec_dynamic_width=1` adapts batched drafts within the slot window. The live override is `spec-dynamic-width`.
 - `prompt_spread=1` adds recent text checkpoints. The live override is `prompt-spread`.
-- The live `decode-bus-percent` overrides `--decode-cpu-share`. Zero restores measured selection and 1–100 requests a percentage over PCIe.
+- The live `decode-bus-percent` overrides `--decode-cpu-share`. Zero restores measured selection and 1–100 requests a percentage over PCIe. The live `decode-cpu-share` (0 to 1) overrides `--decode-cpu-share` when the bus percent is absent; 0 keeps the measured selection.
 - Qwen4 batch decode accepts live `"expert-predict": 1` or startup `--exp expert_predict=1`. Live 0 disables it. If absent, the startup setting applies (default off). The single-GPU device-planned path uses idle CPU workers to score the next router on at most eight published activation rows. It warms one eligible CPU expert (up to 4 MiB) or advises file read-ahead. Real routing and placement always decide execution. The existing single-window warm-up is independent. Unsupported paths skip the hint.
 - The engine log reports cumulative batch attempts, predicted candidates, matches among the next layer's actual CPU routes, fully read blobs and file hints. A match does not imply a completed read or a speedup.
 - The engine rejects nonzero `dec_bs` while its block-scaled finiteness bug remains. `expert_evict`,

@@ -32,6 +32,8 @@ on copy timing. `--reproducible` and `--adapt-swaps 0` make the prompt return th
 | `adapt-decay` | 0.85 (0.7 with `gpu-mode split`) | Lower follows topic changes sooner. Higher keeps a long-run placement. |
 | `expert-profile-save` | off | Saves the placement; a continuing workload starts on it, a different one starts wrong. |
 
+The tuning file overrides `adapt-every`, `adapt-swaps` and `adapt-decay` live (the same key names); a change takes effect at the next drained boundary. `adapt-swaps` clamps to the startup value, because the RAM copy's free places are sized for the startup round. `expert-profile-save` and `expert-profile-save-every` swap live too, but enabling the saver from off needs a restart: the routing heat counts are allocated at load.
+
 `hit=` in the `done` line counts only the main card's VRAM lookups, so a higher `hit` is not always faster. Compare `tg`.
 
 ## Cadence

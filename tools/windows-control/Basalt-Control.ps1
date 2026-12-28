@@ -185,7 +185,7 @@ Add-Setting 0 'live.pool-workers' 'Expert workers' 'Auto learns separate worker 
 Add-Setting 0 'live.prefill-cpu-share' 'Prefill CPU share' 'Auto balances CPU and GPU time and adjusts prompt chunks during shared decode. A fixed share is 0 to 1.' 'afloat' 0 1 auto
 Add-Setting 0 'live.max-running' 'Concurrent requests' 'Queue extra requests. All slots remain available for prefix reuse.' 'int' 1 256
 Add-Setting 0 'live.max-context' 'Context per request' 'Total tokens for input and output. Minimum 128.' 'int' 128 1048576
-$knobDefaults=@{'moe-cfg'=0;'hc-2cta'=2;'mid-db'=2;'spec-dynamic-width'=0;'prompt-spread'=0;'decode-bus-percent'=0;'expert-predict'=1}
+$knobDefaults=@{'moe-cfg'=0;'hc-2cta'=2;'mid-db'=2;'spec-dynamic-width'=0;'prompt-spread'=0;'decode-bus-percent'=0;'expert-predict'=1;'adapt-decay'=0.85;'adapt-every'=1;'adapt-swaps'=96;'decode-cpu-share'=0;'cum-scale'=1;'prompt-floor-rows'=1024;'floor-bind'=0;'expert-profile-save-every'=10}
 Add-Setting 0 'live.moe-cfg' 'MoE tile shape' '0 keeps the default tile shapes. 1-5 pick the 5060 Ti-tuned gate/up and down shapes. Takes effect at the next kernel launch.' 'int' $spec.knobs.'moe-cfg'.min $spec.knobs.'moe-cfg'.max $knobDefaults['moe-cfg']
 Add-Setting 0 'live.hc-2cta' 'Head-compute CTA mode' '0, 1 or 2: the two-CTA head-compute mode. Takes effect at the next kernel launch.' 'int' $spec.knobs.'hc-2cta'.min $spec.knobs.'hc-2cta'.max $knobDefaults['hc-2cta']
 Add-Setting 0 'live.mid-db' 'Mid-chain double buffer' 'Bit 1 double-buffers the 2048-wide int8-row output halves. Takes effect at the next kernel launch.' 'int' $spec.knobs.'mid-db'.min $spec.knobs.'mid-db'.max $knobDefaults['mid-db']
@@ -193,6 +193,15 @@ Add-Setting 0 'live.spec-dynamic-width' 'Adaptive batch drafting' '0 off, 1 on. 
 Add-Setting 0 'live.prompt-spread' 'Extra text checkpoints' '0 off, 1 on. Save recent turn boundaries for edits. Needs prompt caching and may add prefill time.' 'int' 0 1 0
 Add-Setting 0 'live.expert-predict' 'Next-layer expert prefetch' '0 off, 1 on. Idle workers predict one CPU expert between batch layers. Uses CPU cache or file read-ahead. No extra VRAM.' 'int' 0 1 1
 Add-Setting 0 'live.decode-bus-percent' 'Decode GPU miss share (%)' '0 automatic. 1 to 100 targets that share of eligible misses over PCIe during decode. Staging and placement limits apply.' 'int' 0 100 0
+Add-Setting 0 'live.adapt-decay' 'Adaptive tier decay' '0 to 1. The routing counts are multiplied by this after each adaptive round; lower follows topic changes sooner.' 'float' $spec.knobs.'adapt-decay'.min $spec.knobs.'adapt-decay'.max $knobDefaults['adapt-decay']
+Add-Setting 0 'live.adapt-every' 'Adaptive round cadence' 'One adaptive round every N decode windows. 1 rounds every window.' 'int' $spec.knobs.'adapt-every'.min $spec.knobs.'adapt-every'.max $knobDefaults['adapt-every']
+Add-Setting 0 'live.adapt-swaps' 'Adaptive swaps per round' 'Up to N experts swapped in per round. Clamped to the startup --adapt-swaps: the RAM spare arena is sized for it.' 'int' $spec.knobs.'adapt-swaps'.min $spec.knobs.'adapt-swaps'.max $knobDefaults['adapt-swaps']
+Add-Setting 0 'live.decode-cpu-share' 'Decode CPU share' '0 automatic. 0 to 1 fixes that share of eligible decode misses on the CPU side instead of the bus.' 'float' $spec.knobs.'decode-cpu-share'.min $spec.knobs.'decode-cpu-share'.max $knobDefaults['decode-cpu-share']
+Add-Setting 0 'live.cum-scale' 'Draft cumulative scale' 'Scales the draft cumulative confidence. 1 keeps the default.' 'float' $spec.knobs.'cum-scale'.min $spec.knobs.'cum-scale'.max $knobDefaults['cum-scale']
+Add-Setting 0 'live.prompt-floor-rows' 'Prompt floor rows' 'The adaptive prompt budget floor in rows, 1 to 8192.' 'int' $spec.knobs.'prompt-floor-rows'.min $spec.knobs.'prompt-floor-rows'.max $knobDefaults['prompt-floor-rows']
+Add-Setting 0 'live.floor-bind' 'Prompt floor binds' '0 off, 1 on. Let the floor bind below 1024 rows.' 'int' 0 1 $knobDefaults['floor-bind']
+Add-Setting 0 'live.expert-profile-save' 'Profile save path' 'Where the learned expert placement is saved between requests and at exit. Empty leaves the startup --expert-profile-save in charge.' 'path' 1 512
+Add-Setting 0 'live.expert-profile-save-every' 'Profile save interval' 'Minimum minutes between periodic saves. 0 saves on exit only.' 'float' $spec.knobs.'expert-profile-save-every'.min $spec.knobs.'expert-profile-save-every'.max $knobDefaults['expert-profile-save-every']
 Add-Setting 1 'model.model' 'Local checkpoint' 'Existing .basalt file. No downloads.' 'file'
 Add-Setting 1 'model.alias' 'API model ID' 'Match the ID used in OpenCode.' 'text'
 Add-Setting 1 'model.drafter' 'Draft method' 'dflash2 or mtp. Live draft, worker and CPU share controls require dflash2.' 'enum' 'dflash2|mtp'
@@ -303,6 +312,11 @@ function Read-Field($key) {
         if(!$v -or $v -match '\s'){throw "Use a model ID without spaces."}
         return $v
     }
+    if($kind -eq 'path'){
+        if(!$v){return $null}
+        if($v.Length -gt $hi){throw "$title must be at most $hi characters."}
+        return $v
+    }
     if($kind -in 'enum','vision'){
         if($v -notin $lo.Split('|')){throw "Choose $title from $lo"}
         return $v.ToLowerInvariant()
@@ -383,6 +397,7 @@ function Get-Changes([bool]$isLive) {
             $d=$knobDefaults[$k]
             if($null -eq $orig.PSObject.Properties[$k] -and $limits.$k -eq $d){ $limits.PSObject.Properties.Remove($k) }
         }
+        foreach($p in @($limits.PSObject.Properties)){ if($null -eq $p.Value){ $limits.PSObject.Properties.Remove($p.Name) } }
         return ($limits|ConvertTo-Json -Depth 12)
     }
     Save-Experiments $cfg
@@ -463,8 +478,22 @@ if($Preview){
     try{[void](Get-Changes $true)}catch{$blocked=$true}
     if(!$blocked){throw 'Invalid bus share accepted'}
     $boxes['live.decode-bus-percent'].Text='35'
+    $boxes['live.adapt-every'].Text='0'
+    $blocked=$false
+    try{[void](Get-Changes $true)}catch{$blocked=$true}
+    if(!$blocked){throw 'Invalid cadence accepted'}
+    $boxes['live.adapt-every'].Text='2'
+    $boxes['live.adapt-decay'].Text='0.9'
+    $boxes['live.adapt-swaps'].Text='64'
+    $boxes['live.decode-cpu-share'].Text='0.3'
+    $boxes['live.cum-scale'].Text='1.2'
+    $boxes['live.prompt-floor-rows'].Text='2048'
+    $boxes['live.floor-bind'].Text='1'
+    $boxes['live.expert-profile-save'].Text='D:\prof\live.json'
+    $boxes['live.expert-profile-save-every'].Text='5'
     $test=Get-Changes $true | ConvertFrom-Json
     if($test.'expert-predict' -ne 1 -or $test.'spec-dynamic-width' -ne 1 -or $test.'prompt-spread' -ne 1 -or $test.'decode-bus-percent' -ne 35){throw 'Policy controls did not round trip'}
+    if($test.'adapt-decay' -ne 0.9 -or $test.'adapt-every' -ne 2 -or $test.'adapt-swaps' -ne 64 -or $test.'decode-cpu-share' -ne 0.3 -or $test.'cum-scale' -ne 1.2 -or $test.'prompt-floor-rows' -ne 2048 -or $test.'floor-bind' -ne 1 -or $test.'expert-profile-save' -ne 'D:\prof\live.json' -or $test.'expert-profile-save-every' -ne 5){throw 'Tier and profile controls did not round trip'}
     if($test.'draft-aggressiveness' -ne 73 -or $test.spec -ne 3 -or $test.'pool-workers' -ne 8 -or $test.'prefill-cpu-share' -ne 0.25 -or $test.'max-running' -ne 2 -or $test.'max-context' -ne 131072 -or $test.'moe-cfg' -ne 4 -or $test.'hc-2cta' -ne 1 -or $test.'mid-db' -ne 3){throw 'Numeric fields did not round trip'}
     $boxes['engine.route-prior'].Text='0.05'
     $boxes['engine.route-tail-skip'].Text='7'
