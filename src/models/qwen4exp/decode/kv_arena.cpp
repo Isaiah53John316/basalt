@@ -523,6 +523,15 @@ uint64_t KvArena::share_prefix_from(KvArena& src, int64_t prefix_cells, std::str
     if (this == &src || flat_ || src.flat_ || ring_ || src.ring_ || arrays_.size() != src.arrays_.size() ||
         page_cells_ <= 0 || page_cells_ != src.page_cells_ || gran_ == 0 || gran_ != src.gran_ || prefix_cells <= 0)
         return 0;
+    // The full drop below unmaps every granule this arena holds and gives its pages back; a queued window's KV copy
+    // (or any in-flight work, including a prompt read mapping beside the serving thread) may still read them, so let
+    // the device drain first - as unmap, close, release_all_mappings and privatize_from all do.  Unmapping under a
+    // queued copy leaves the driver reading a granule that is reserved-but-unmapped, an access violation at a
+    // granule-aligned address.
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        err = "cannot synchronize device before sharing KV prefix pages";
+        return 0;
+    }
     const int64_t immutable_pages = std::min<int64_t>(pages_, prefix_cells / page_cells_);
     uint64_t total_shared = 0;
     for (size_t i = 0; i < arrays_.size(); ++i) {
