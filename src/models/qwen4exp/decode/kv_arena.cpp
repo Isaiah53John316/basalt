@@ -66,6 +66,21 @@ std::vector<KvReservoir*>& card_reservoirs() {
 bool g_cow_reserve = false;
 }  // namespace
 
+// A shared granule's physical page, refcounted by every extent that maps it (the source and each sharer), so the
+// source's eviction cannot free the granule under a destination's read-only map.  The last holder releases the
+// handle.  This is the no-reservoir counterpart of the reservoir's retain/unretain; core::ElasticArray::Page
+// is the same idea.  Only non-reservoir shared granules carry one (a reservoir-backed granule is kept alive by the
+// reservoir's reference).
+struct KvArena::Page {
+    unsigned long long handle;
+    explicit Page(unsigned long long h) : handle(h) {}
+    ~Page() {
+        if (handle) (void) vmm::release(handle);
+    }
+    Page(const Page&) = delete;
+    Page& operator=(const Page&) = delete;
+};
+
 void KvArena::set_cow_reserve(bool on) { g_cow_reserve = on; }
 
 void KvArena::set_card_reservoir(int device, KvReservoir* reservoir) {
@@ -200,9 +215,10 @@ void KvArena::close() {
                     }
                 }
             } else {
-                // a shared extent maps the source's handle: release the mapping only, never the handle.
-                ok = x.owned ? vmm::unmap(a.base + x.off, x.bytes, x.handle)
-                             : vmm::unmap_only(a.base + x.off, x.bytes);
+                // a shared extent maps the source's handle: release the mapping only, never the handle.  An owned
+                // extent whose page a shared_ptr<Page> holds lets the Page go with the mapping instead of the handle.
+                ok = (x.owned && !x.page) ? vmm::unmap(a.base + x.off, x.bytes, x.handle)
+                                          : vmm::unmap_only(a.base + x.off, x.bytes);
             }
             if (ok) refund(x);
         }
@@ -284,9 +300,10 @@ void KvArena::release_all_mappings() {
                         }
                     }
                 } else {
-                    // a shared extent maps the source's handle: release the mapping only, never the handle.
-                    ok = x.owned ? vmm::unmap(a.base + x.off, x.bytes, x.handle)
-                                 : vmm::unmap_only(a.base + x.off, x.bytes);
+                    // a shared extent maps the source's handle: release the mapping only, never the handle.  An owned
+                    // extent whose page a shared_ptr<Page> holds lets the Page go with the mapping instead.
+                    ok = (x.owned && !x.page) ? vmm::unmap(a.base + x.off, x.bytes, x.handle)
+                                              : vmm::unmap_only(a.base + x.off, x.bytes);
                 }
                 if (ok) refund(x);
             }
@@ -455,9 +472,10 @@ bool KvArena::unmap(int64_t cells, std::string& err) {
                         }
                     }
                 } else {
-                    // a shared extent maps the source's handle: release the mapping only, never the handle.
-                    ok = x.owned ? vmm::unmap(a.base + x.off, x.bytes, x.handle)
-                                 : vmm::unmap_only(a.base + x.off, x.bytes);
+                    // a shared extent maps the source's handle: release the mapping only, never the handle.  An owned
+                    // extent whose page a shared_ptr<Page> holds lets the Page go with the mapping instead.
+                    ok = (x.owned && !x.page) ? vmm::unmap(a.base + x.off, x.bytes, x.handle)
+                                              : vmm::unmap_only(a.base + x.off, x.bytes);
                 }
                 if (!ok) {
                     recount();
@@ -572,10 +590,10 @@ uint64_t KvArena::share_prefix_from(KvArena& src, int64_t prefix_cells, std::str
                             reservoir_->unretain(oh);   // a shared extent only lets go of its reference
                         }
                     }
-                } else if (x.owned) {
+                } else if (x.owned && !x.page) {
                     (void) vmm::unmap(a.base + x.off, x.bytes, x.handle);   // it owns its handle: mapping and handle go together
                 } else {
-                    (void) vmm::unmap_only(a.base + x.off, x.bytes);        // shared: the source owns the handle
+                    (void) vmm::unmap_only(a.base + x.off, x.bytes);        // shared or Page-held: the mapping goes, the handle stays
                 }
                 if (x.owned) refund(x);
             }
@@ -584,6 +602,9 @@ uint64_t KvArena::share_prefix_from(KvArena& src, int64_t prefix_cells, std::str
             a.res_paged = false;
         }
         if (share_bytes == 0) continue;
+        // A reservoir-backed source granule can only be referenced by an arena that has the card's reservoir; one
+        // without it would map the page with nothing keeping it alive, so it does not share that source at all.
+        if (sa.extents[0].res && reservoir_ == nullptr) continue;
         std::string why;
         uint64_t retained = 0;
         for (size_t g = 0; g < share_granules; ++g) {
@@ -593,16 +614,16 @@ uint64_t KvArena::share_prefix_from(KvArena& src, int64_t prefix_cells, std::str
                 why = "cannot map a shared KV prefix page";
                 break;
             }
-            // The shared granule keeps the source's page alive: this arena holds a reference until it releases the
-            // mapping, so the source's eviction cannot free the granule under this arena's read-only map.  The source
-            // marks the granule shared too, so it reports the sharing and keeps writing the granule in place.
+            // A reservoir-backed granule is kept alive by the reservoir's reference, taken here.  A non-reservoir
+            // granule is kept alive by the shared_ptr<Page> the success loop below puts on the source's and this
+            // arena's extents; the source is marked shared there too, so it reports the sharing and keeps writing
+            // the granule in place.
             if (se.res && reservoir_) {
                 reservoir_->retain(h);
                 a.res_handles.push_back(h);
                 ++retained;
                 a.res_paged = true;
             }
-            sa.extents[g].shared = true;
         }
         // One access change over the whole shared span makes it read-only, the way core::ElasticArray::share_prefix_from
         // does it.  Marking each granule read-only on its own leaves a long run of small access regions, and the
@@ -623,8 +644,20 @@ uint64_t KvArena::share_prefix_from(KvArena& src, int64_t prefix_cells, std::str
         }
         for (size_t g = 0; g < share_granules; ++g) {
             const Extent& se = sa.extents[g];
-            a.extents.push_back({(uint64_t) g * gran_, gran_, se.res ? sa.res_handles[g] : se.handle, false, se.res,
-                                 /*owned=*/false});
+            const bool use_res = se.res && reservoir_;
+            const unsigned long long h = use_res ? sa.res_handles[g] : se.handle;
+            std::shared_ptr<Page> page;
+            if (!use_res) {
+                // The source's granule keeps one Page for as long as it stays shared: a re-share reuses it rather than
+                // replacing it.  Replacing would drop the source's own reference - and with the previous sharers gone
+                // (their extents dropped by the full drop above) that is the last one, freeing the granule under the
+                // source's still-live mapping and leaving the new Page to release the same handle a second time.
+                if (sa.extents[g].page == nullptr) sa.extents[g].page = std::make_shared<Page>(h);
+                page = sa.extents[g].page;
+            }
+            sa.extents[g].shared = true;
+            a.extents.push_back({(uint64_t) g * gran_, gran_, h, false, use_res, /*owned=*/false, /*shared=*/false,
+                                 page});
         }
         total_shared += share_bytes;
     }
@@ -759,6 +792,7 @@ bool KvArena::privatize_from(int64_t cells, std::string& err, uint64_t keep_free
             x.owned = true;
             x.res = from_res;
             x.shared = false;
+            x.page.reset();   // the granule is private now: drop the reference that kept the source's page alive
             if (budget_) budget_->device += gran_;
             h_at += nh;
         }

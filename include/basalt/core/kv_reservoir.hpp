@@ -122,8 +122,11 @@ public:
             free_.push_back(h);
             return;
         }
+        // Only the last owner's give destroys the page; a shared page that survives (refs > 1) is still owned, so
+        // owned_ must not drop for it (that undercounted owned_pages/owned_bytes and could wrap owned_ at zero).
+        const unsigned r = src_.refs ? src_.refs(h) : 1u;
         src_.release(h);
-        --owned_;
+        if (r == 1u) --owned_;
     }
     /// Another reference on an existing page (KV block sharing between sessions): the page's physical
     /// allocation outlives every owner.  0 when the reservoir holds no such page.

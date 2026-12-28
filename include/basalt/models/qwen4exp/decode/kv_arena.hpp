@@ -172,8 +172,13 @@ private:
     // the SOURCE's handle read-only and must not give or release it (the source owns and releases it).  `shared`:
     // this granule's page is shared with another arena (set on the source's granules when they are shared, so the
     // source reports them too); a shared-but-owned granule stays writable - the source writes it in place and every
-    // sharer reads the new bytes.
-    struct Extent { uint64_t off, bytes; unsigned long long handle; bool host = false, res = false, owned = true, shared = false; };
+    // sharer reads the new bytes.  `page`: for a shared granule whose page is not reservoir-backed, the reference
+    // that keeps the source's physical page alive while any arena still maps it - the source and every sharer hold
+    // it and the last to let go releases the handle, the no-reservoir counterpart of the reservoir's retain (a
+    // reservoir-backed granule is kept alive by the reservoir's reference instead, so its extent carries no page).
+    struct Page;
+    struct Extent { uint64_t off, bytes; unsigned long long handle; bool host = false, res = false, owned = true, shared = false;
+                    std::shared_ptr<Page> page; };
     std::shared_ptr<KvBudget> budget_;
     uint64_t host_bytes_ = 0;
     void refund(const Extent& x);
