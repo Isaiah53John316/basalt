@@ -3,6 +3,7 @@
 #include "basalt/core/live_policy.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/expert_cache.hpp"
 #include "basalt/core/decode_host_timing.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -84,7 +85,38 @@ void Engine::tune_boundary(bool decode, int running) {
                 policy.width.store(next.width);
                 policy.predict.store(next.predict);
                 policy.bus_percent.store(next.bus_percent);
+                // The profile saver's path and interval swap here, between requests. A path the model
+                // rejects keeps the prior one; the rest of the snapshot still applies.
+                if (!next.profile_save.empty()) {
+                    std::string perr;
+                    if (!basalt::core::check_profile_save_path(next.profile_save, o.model, perr))
+                        basalt::log::warn("basalt live", "expert-profile-save %s rejected: %s; keeping the prior path",
+                                          next.profile_save.c_str(), perr.c_str());
+                    else {
+                        std::lock_guard<std::mutex> g(policy.lock);
+                        policy.profile_save = next.profile_save;
+                    }
+                }
+                if (next.profile_min >= 0) {
+                    std::lock_guard<std::mutex> g(policy.lock);
+                    policy.profile_min = next.profile_min;
+                }
+                std::string eff_path;
+                double eff_min = 0;
+                {
+                    std::lock_guard<std::mutex> g(policy.lock);
+                    eff_path = policy.profile_save.empty() ? o.expert_profile_save : policy.profile_save;
+                    eff_min = policy.profile_min >= 0 ? policy.profile_min : o.expert_profile_save_min;
+                }
                 // The applied snapshot, for the server's status readback: null where a key is auto or absent.
+                const auto json_str = [](const std::string& s) {
+                    std::string out = "\"";
+                    for (const char c : s) {
+                        if (c == '"' || c == '\\') out += '\\';
+                        out += c;
+                    }
+                    return out + "\"";
+                };
                 {
                     std::ofstream applied(o.live_tuning_file + ".applied", std::ios::trunc);
                     applied << "{\"spec\":" << (next.spec ? std::to_string(next.spec) : "null")
@@ -104,7 +136,9 @@ void Engine::tune_boundary(bool decode, int running) {
                             << ",\"decode-cpu-share\":" << (next.cpu_share >= 0 ? std::to_string(next.cpu_share) : "null")
                             << ",\"cum-scale\":" << (next.cum_scale >= 0 ? std::to_string(next.cum_scale) : "null")
                             << ",\"prompt-floor-rows\":" << (next.floor_rows >= 0 ? std::to_string(next.floor_rows) : "null")
-                            << ",\"floor-bind\":" << (next.floor_bind >= 0 ? std::to_string(next.floor_bind) : "null") << "}\n";
+                            << ",\"floor-bind\":" << (next.floor_bind >= 0 ? std::to_string(next.floor_bind) : "null")
+                            << ",\"expert-profile-save\":" << (eff_path.empty() ? "null" : json_str(eff_path).c_str())
+                            << ",\"expert-profile-save-every\":" << (eff_path.empty() ? "null" : std::to_string(eff_min)) << "}\n";
                     applied.flush();
                     if (applied.fail())
                         basalt::log::warn("basalt live", "the applied snapshot could not be written beside %s",
@@ -125,6 +159,9 @@ void Engine::tune_boundary(bool decode, int running) {
                     next.cum_scale >= 0 ? std::to_string(next.cum_scale).c_str() : "off",
                     next.floor_rows >= 0 ? std::to_string(next.floor_rows).c_str() : "off",
                     next.floor_bind >= 0 ? std::to_string(next.floor_bind).c_str() : "off");
+                basalt::log::info("basalt live", "expert-profile-save=%s expert-profile-save-every=%s",
+                    eff_path.empty() ? "off" : eff_path.c_str(),
+                    eff_path.empty() ? "off" : std::to_string(eff_min).c_str());
             }
         }
     }

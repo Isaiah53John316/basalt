@@ -6,6 +6,7 @@ import time
 import unittest
 
 from serve import ROOT
+from serve.engine.live_spec import KNOB_PATH
 from serve.engine.process import LiveLimits, ProcessEngine
 
 # The contract the engine and the panel share, data/live_tuning.json; the boundary cases below are
@@ -13,6 +14,13 @@ from serve.engine.process import LiveLimits, ProcessEngine
 SPEC = json.loads((ROOT / "data" / "live_tuning.json").read_text(encoding="utf-8"))
 AGG = SPEC["draft_aggressiveness"]
 KNOBS = SPEC["knobs"]
+
+
+def knob_value(key, knob, over=False):
+    """A valid value for a knob, or one past its bound when `over`."""
+    if key in KNOB_PATH:
+        return "p" * (knob["max"] + (1 if over else 0))
+    return knob["max"] + (1 if over else 0)
 
 
 class LiveAdmissionTests(unittest.TestCase):
@@ -83,10 +91,10 @@ class LiveAdmissionTests(unittest.TestCase):
             self.assertEqual(live.read(), (1, 131072))
             self.assertTrue(live.invalid)
         for key, knob in KNOBS.items():
-            self.put({**self.data, key: knob["max"]})
+            self.put({**self.data, key: knob_value(key, knob)})
             self.assertEqual(live.read(), (1, 131072))
             self.assertFalse(live.invalid)
-            self.put({**self.data, key: knob["max"] + 1})
+            self.put({**self.data, key: knob_value(key, knob, over=True)})
             self.assertEqual(live.read(), (1, 131072))
             self.assertTrue(live.invalid)
 
@@ -103,10 +111,26 @@ class LiveAdmissionTests(unittest.TestCase):
             self.assertEqual(live.read(), (1, 131072))
             self.assertTrue(live.invalid)
 
+    def test_path_knob(self):
+        live = self.engine.live_limits
+        self.put({**self.data, "expert-profile-save": "D:\\prof\\live.json"})
+        self.assertEqual(live.read(), (1, 131072))
+        self.assertFalse(live.invalid)
+        for value in ("", 5, True, "p" * 513):
+            self.put({**self.data, "expert-profile-save": value})
+            self.assertEqual(live.read(), (1, 131072))
+            self.assertTrue(live.invalid)
+        self.put({**self.data, "expert-profile-save-every": 0})
+        self.assertEqual(live.read(), (1, 131072))
+        self.assertFalse(live.invalid)
+        self.put({**self.data, "expert-profile-save-every": 10081})
+        self.assertEqual(live.read(), (1, 131072))
+        self.assertTrue(live.invalid)
+
     def test_all_panel_controls_together(self):
         live = self.engine.live_limits
         panel = {**self.data, "draft-aggressiveness": AGG["max"],
-                 **{key: knob["max"] for key, knob in KNOBS.items()}}
+                 **{key: knob_value(key, knob) for key, knob in KNOBS.items()}}
         self.put(panel)
         self.assertEqual(live.read(), (1, 131072))
         self.assertFalse(live.invalid)

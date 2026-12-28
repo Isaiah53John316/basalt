@@ -373,7 +373,7 @@ void Engine::at_exit() {
                 basalt::log::warn("basalt serve", "PLE row cache not saved: %s", cerr.c_str());
         }
     }
-    save_profile("exit");   // QUIT, or the server closed stdin
+    save_profile("exit", effective_profile_save());   // QUIT, or the server closed stdin
 }
 
 // what the server's Monitor tab shows (the server skips unknown lines until READY): the engine's own INFO words

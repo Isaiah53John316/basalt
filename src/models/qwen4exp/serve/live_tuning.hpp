@@ -30,6 +30,10 @@ struct LiveSettings {
     // time: the RAM spare arena is sized for the startup round.
     double adapt_decay = -1, cpu_share = -1, cum_scale = -1;
     int adapt_every = -1, adapt_swaps = -1, floor_rows = -1, floor_bind = -1;
+    // The profile saver's path and interval: empty / negative means absent, so the startup
+    // option answers. The path is validated against the model at apply time.
+    std::string profile_save;
+    double profile_min = -1;
     static bool parse(std::string_view text, int max_spec, int pool, int slots, int64_t ctx, LiveSettings& out) {
         if (text.substr(0, 3) == "\xef\xbb\xbf") text.remove_prefix(3);
         program::json::Scan q{text};
@@ -47,7 +51,8 @@ struct LiveSettings {
                             name == "adapt-decay" ? 8192 : name == "adapt-every" ? 16384 :
                             name == "adapt-swaps" ? 32768 : name == "decode-cpu-share" ? 65536 :
                             name == "cum-scale" ? 131072 : name == "prompt-floor-rows" ? 262144 :
-                            name == "floor-bind" ? 524288 : 0;
+                            name == "floor-bind" ? 524288 : name == "expert-profile-save" ? 1048576 :
+                            name == "expert-profile-save-every" ? 2097152 : 0;
             if (!key || (key & seen)) return false;
             seen |= key;
             q.ws();
@@ -61,6 +66,12 @@ struct LiveSettings {
                 continue;
             }
             if (key != 32 && key < 64 && text.substr(q.i, 6) == "\"auto\"") { q.i += 6; continue; }
+            if (key == 1048576) {   // the profile save path: a non-empty string within the length bound
+                std::string v;
+                if (!q.str(v) || v.empty() || v.size() > (size_t) kLiveExpertProfileSaveMax) return false;
+                tmp.profile_save = std::move(v);
+                continue;
+            }
             const char* p = text.data() + q.i;
             const char* end = text.data() + text.size();
             if (p == end || *p < '0' || *p > '9' || (*p == '0' && p + 1 != end && p[1] >= '0' && p[1] <= '9')) return false;
@@ -69,9 +80,9 @@ struct LiveSettings {
                 if (r.ec != std::errc{} || tmp.aggression < kLiveAggressionMin || tmp.aggression > kLiveAggressionMax)
                     return false;
                 q.i += (size_t) (r.ptr - p);
-            } else if (key == 4 || key == 8192 || key == 65536 || key == 131072) {
-                // The fractional knobs: prefill-cpu-share, adapt-decay, decode-cpu-share and cum-scale.
-                // An integer spelling is valid; a trailing dot is not.
+            } else if (key == 4 || key == 8192 || key == 65536 || key == 131072 || key == 2097152) {
+                // The fractional knobs: prefill-cpu-share, adapt-decay, decode-cpu-share, cum-scale and
+                // the profile save interval. An integer spelling is valid; a trailing dot is not.
                 double v = 0;
                 auto r = std::from_chars(p, end, v);
                 if (r.ec != std::errc{} || r.ptr[-1] == '.') return false;
@@ -84,6 +95,9 @@ struct LiveSettings {
                 } else if (key == 65536) {
                     if (!(v >= kLiveDecodeCpuShareMin && v <= kLiveDecodeCpuShareMax)) return false;
                     tmp.cpu_share = v;
+                } else if (key == 2097152) {
+                    if (!(v >= kLiveExpertProfileSaveEveryMin && v <= kLiveExpertProfileSaveEveryMax)) return false;
+                    tmp.profile_min = v;
                 } else {
                     if (!(v >= kLiveCumScaleMin && v <= kLiveCumScaleMax)) return false;
                     tmp.cum_scale = v;

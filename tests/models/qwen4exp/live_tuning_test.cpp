@@ -1,6 +1,7 @@
 #include "models/qwen4exp/serve/live_tuning.hpp"
 #include "models/qwen4exp/prefill/balance.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/live_policy.hpp"
 #include <cstdio>
 
 using namespace basalt::models::qwen4exp::serve;
@@ -91,6 +92,39 @@ int main() {
                           "\"decode-cpu-share\":1.1", "\"cum-scale\":0.04", "\"cum-scale\":8.5",
                           "\"prompt-floor-rows\":0", "\"prompt-floor-rows\":8193", "\"floor-bind\":2"})
         CHECK(!parse(prefix + "50," + v + "}"));
+    // the profile saver's path and interval: the path is a non-empty string within the length
+    // bound, the interval fractional minutes (0 = on exit only). The document is built without
+    // backslash literals: the JSON value escapes the path's backslashes, and the scanner unescapes.
+    const std::string prof_path = std::string("D:") + (char) 92 + "prof" + (char) 92 + "a.json";
+    std::string prof_json;
+    for (const char c : prof_path) {
+        if (c == (char) 92) prof_json += std::string(2, (char) 92);
+        else prof_json += c;
+    }
+    CHECK(parse(prefix + "50,\"expert-profile-save\":\"" + prof_json + "\",\"expert-profile-save-every\":5}") &&
+          s.profile_save == prof_path && s.profile_min == 5);
+    CHECK(parse(prefix + "50}") && s.profile_save.empty() && s.profile_min < 0);
+    for (const char* v : {"\"expert-profile-save\":\"\"", "\"expert-profile-save\":5",
+                          "\"expert-profile-save\":true", "\"expert-profile-save-every\":10081",
+                          "\"expert-profile-save-every\":-1", "\"expert-profile-save-every\":\"auto\"",
+                          "\"expert-profile-save-every\":1."})
+        CHECK(!parse(prefix + "50," + v + "}"));
+    {
+        std::string long_path(513, 'a');
+        CHECK(!parse(prefix + "50,\"expert-profile-save\":\"" + long_path + "\"}"));
+        long_path.pop_back();
+        CHECK(parse(prefix + "50,\"expert-profile-save\":\"" + long_path + "\"}") && s.profile_save.size() == 512);
+    }
+    // the saver's live slot swaps the path and interval under its lock
+    {
+        auto& p = basalt::core::live_policy();
+        std::lock_guard<std::mutex> g(p.lock);
+        p.profile_save = "x.json";
+        p.profile_min = 3;
+        CHECK(p.profile_save == "x.json" && p.profile_min == 3);
+        p.profile_save.clear();
+        p.profile_min = -1;
+    }
     LiveDraft draft;
     for (int i=0; i<64; ++i) draft.observe(16, 3, 1);
     CHECK(draft.cap == 3);

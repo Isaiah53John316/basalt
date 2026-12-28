@@ -593,7 +593,11 @@ private:
     bool xq_round();
     bool xq_advance(bool wait);
     bool xq_drain();
-    void save_profile(const char* why);
+    void save_profile(const char* why, const std::string& path);
+    // The live tuning file may swap the saver's path and interval between requests; these
+    // resolve the effective values (the live override when set, else the startup option).
+    std::string effective_profile_save() const;
+    double effective_profile_min() const;
     void make_view(basalt::core::SessionState& v, int b, size_t stage = 0);
     basalt::core::SessionState& tp_slot_state(int b);
     void make_tp_view(basalt::core::SessionState& v, int b);

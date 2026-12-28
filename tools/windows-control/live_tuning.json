@@ -16,6 +16,8 @@
     "decode-cpu-share": {"type": "float", "min": 0, "max": 1},
     "cum-scale": {"type": "float", "min": 0.05, "max": 8},
     "prompt-floor-rows": {"min": 1, "max": 8192},
-    "floor-bind": {"min": 0, "max": 1}
+    "floor-bind": {"min": 0, "max": 1},
+    "expert-profile-save": {"type": "path", "min": 1, "max": 512},
+    "expert-profile-save-every": {"type": "float", "min": 0, "max": 10080}
   }
 }

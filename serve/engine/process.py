@@ -107,7 +107,7 @@ from serve.engine.process_prefix import EnginePrefixes
 from serve.engine.process_batch import SLOT_MARGIN  # noqa: F401
 from serve.engine.process_solo import EngineSolo
 from serve.engine.live_spec import (AGG_DEFAULT, AGG_MAX, AGG_MIN, KNOB_FLOAT, KNOB_MAX,
-                                    KNOB_MIN, MAX_BYTES, POLL_S)
+                                    KNOB_MIN, KNOB_PATH, MAX_BYTES, POLL_S)
 
 
 def _launch_error_path(engine_bin, cwd, env=None) -> str:
@@ -195,7 +195,10 @@ class LiveLimits:
                     if key not in data:
                         continue
                     value = data[key]
-                    if key in KNOB_FLOAT:
+                    if key in KNOB_PATH:
+                        if type(value) is not str or not 1 <= len(value) <= hi:
+                            raise ValueError
+                    elif key in KNOB_FLOAT:
                         if type(value) not in (int, float) or not KNOB_MIN[key] <= value <= hi:
                             raise ValueError
                     elif type(value) is not int or not KNOB_MIN[key] <= value <= hi:

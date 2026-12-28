@@ -35,4 +35,8 @@ inline constexpr int kLivePromptFloorRowsMin = 1;
 inline constexpr int kLivePromptFloorRowsMax = 8192;
 inline constexpr int kLiveFloorBindMin = 0;
 inline constexpr int kLiveFloorBindMax = 1;
+inline constexpr int kLiveExpertProfileSaveMin = 1;
+inline constexpr int kLiveExpertProfileSaveMax = 512;
+inline constexpr int kLiveExpertProfileSaveEveryMin = 0;
+inline constexpr int kLiveExpertProfileSaveEveryMax = 10080;
 }  // namespace basalt::models::qwen4exp::serve
