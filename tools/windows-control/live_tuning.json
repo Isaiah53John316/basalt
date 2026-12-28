@@ -9,6 +9,13 @@
     "prompt-spread": {"min": 0, "max": 1},
     "spec-dynamic-width": {"min": 0, "max": 1},
     "expert-predict": {"min": 0, "max": 1},
-    "decode-bus-percent": {"min": 0, "max": 100}
+    "decode-bus-percent": {"min": 0, "max": 100},
+    "adapt-decay": {"type": "float", "min": 0, "max": 1},
+    "adapt-every": {"min": 1, "max": 64},
+    "adapt-swaps": {"min": 1, "max": 512},
+    "decode-cpu-share": {"type": "float", "min": 0, "max": 1},
+    "cum-scale": {"type": "float", "min": 0.05, "max": 8},
+    "prompt-floor-rows": {"min": 1, "max": 8192},
+    "floor-bind": {"min": 0, "max": 1}
   }
 }

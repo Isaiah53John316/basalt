@@ -16,3 +16,6 @@ MAX_BYTES = _SPEC["max_bytes"]
 _AGG = _SPEC["draft_aggressiveness"]
 AGG_MIN, AGG_MAX, AGG_DEFAULT = _AGG["min"], _AGG["max"], _AGG["default"]
 KNOB_MAX = {key: knob["max"] for key, knob in _SPEC["knobs"].items()}
+KNOB_MIN = {key: knob["min"] for key, knob in _SPEC["knobs"].items()}
+# "float" knobs take an integer or a fractional value; the rest are integers only.
+KNOB_FLOAT = {key for key, knob in _SPEC["knobs"].items() if knob.get("type") == "float"}

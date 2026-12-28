@@ -68,6 +68,17 @@ void Engine::tune_boundary(bool decode, int running) {
                 basalt::core::exp_live_set("moe_cfg", next.moe_cfg >= 0 ? next.moe_cfg : nan);
                 basalt::core::exp_live_set("hc_2cta", next.hc_2cta >= 0 ? next.hc_2cta : nan);
                 basalt::core::exp_live_set("mid_db", next.mid_db >= 0 ? next.mid_db : nan);
+                // The adaptive tier, the decode bus share and the trial gates follow the same rule.
+                // adapt-swaps clamps to the startup value: the RAM spare arena is sized for the
+                // startup round, so a larger live value would have no free places to evict into.
+                const int swaps = next.adapt_swaps >= 0 ? std::min(next.adapt_swaps, o.adapt_swaps) : -1;
+                basalt::core::exp_live_set("adapt_decay", next.adapt_decay >= 0 ? next.adapt_decay : nan);
+                basalt::core::exp_live_set("adapt_every", next.adapt_every >= 0 ? next.adapt_every : nan);
+                basalt::core::exp_live_set("adapt_swaps", swaps >= 0 ? swaps : nan);
+                basalt::core::exp_live_set("decode_cpu_share", next.cpu_share >= 0 ? next.cpu_share : nan);
+                basalt::core::exp_live_set("cum_scale", next.cum_scale >= 0 ? next.cum_scale : nan);
+                basalt::core::exp_live_set("prompt_floor_rows", next.floor_rows >= 0 ? next.floor_rows : nan);
+                basalt::core::exp_live_set("floor_bind", next.floor_bind >= 0 ? next.floor_bind : nan);
                 auto& policy = basalt::core::live_policy();
                 policy.spread.store(next.spread);
                 policy.width.store(next.width);
@@ -86,7 +97,14 @@ void Engine::tune_boundary(bool decode, int running) {
                             << ",\"decode-bus-percent\":" << (next.bus_percent >= 0 ? std::to_string(next.bus_percent) : "null")
                             << ",\"spec-dynamic-width\":" << (next.width >= 0 ? std::to_string(next.width) : "null")
                             << ",\"prompt-spread\":" << (next.spread >= 0 ? std::to_string(next.spread) : "null")
-                            << ",\"mid-db\":" << (next.mid_db >= 0 ? std::to_string(next.mid_db) : "null") << "}\n";
+                            << ",\"mid-db\":" << (next.mid_db >= 0 ? std::to_string(next.mid_db) : "null")
+                            << ",\"adapt-decay\":" << (next.adapt_decay >= 0 ? std::to_string(next.adapt_decay) : "null")
+                            << ",\"adapt-every\":" << (next.adapt_every >= 0 ? std::to_string(next.adapt_every) : "null")
+                            << ",\"adapt-swaps\":" << (swaps >= 0 ? std::to_string(swaps) : "null")
+                            << ",\"decode-cpu-share\":" << (next.cpu_share >= 0 ? std::to_string(next.cpu_share) : "null")
+                            << ",\"cum-scale\":" << (next.cum_scale >= 0 ? std::to_string(next.cum_scale) : "null")
+                            << ",\"prompt-floor-rows\":" << (next.floor_rows >= 0 ? std::to_string(next.floor_rows) : "null")
+                            << ",\"floor-bind\":" << (next.floor_bind >= 0 ? std::to_string(next.floor_bind) : "null") << "}\n";
                     applied.flush();
                     if (applied.fail())
                         basalt::log::warn("basalt live", "the applied snapshot could not be written beside %s",
@@ -99,6 +117,14 @@ void Engine::tune_boundary(bool decode, int running) {
                     next.moe_cfg >= 0 ? std::to_string(next.moe_cfg).c_str() : "off",
                     next.hc_2cta >= 0 ? std::to_string(next.hc_2cta).c_str() : "off",
                     next.mid_db >= 0 ? std::to_string(next.mid_db).c_str() : "off");
+                basalt::log::info("basalt live", "adapt-decay=%s adapt-every=%s adapt-swaps=%s decode-cpu-share=%s cum-scale=%s prompt-floor-rows=%s floor-bind=%s",
+                    next.adapt_decay >= 0 ? std::to_string(next.adapt_decay).c_str() : "off",
+                    next.adapt_every >= 0 ? std::to_string(next.adapt_every).c_str() : "off",
+                    swaps >= 0 ? std::to_string(swaps).c_str() : "off",
+                    next.cpu_share >= 0 ? std::to_string(next.cpu_share).c_str() : "off",
+                    next.cum_scale >= 0 ? std::to_string(next.cum_scale).c_str() : "off",
+                    next.floor_rows >= 0 ? std::to_string(next.floor_rows).c_str() : "off",
+                    next.floor_bind >= 0 ? std::to_string(next.floor_bind).c_str() : "off");
             }
         }
     }
@@ -216,6 +242,7 @@ bool Engine::round_begin(int running, std::string& e) {
         const Clock::time_point ta = Clock::now();
         bool ok = true, acted = false;
         ++ba_win;
+        const int every = (int) basalt::core::exp_flag("adapt_every", o.adapt_every);
         // each step lands at its window count, whether or not the copies are done (the window waits for them): which
         // experts the GPU computes and which the CPU does round differently, so a swap landing when a copy happens to
         // finish would change a row's bits from run to run
@@ -246,7 +273,7 @@ bool Engine::round_begin(int running, std::string& e) {
                     }
                 }
                 acted = true;
-            } else if (ba_win % o.adapt_every == 0) {
+            } else if (every > 0 && ba_win % every == 0) {
                 const int64_t np0 = xq_noplace;
                 ok = xq_round();
                 ba_swaps += (int64_t) xq.size();
@@ -268,10 +295,11 @@ bool Engine::round_begin(int running, std::string& e) {
                          (long long) (ba_ahead - ba_ahead_l));
             ba_swaps_l = ba_swaps; ba_rounds_l = ba_rounds; ba_h_l = h; ba_m_l = m; ba_ahead_l = ba_ahead;
         }
-    } else if (multi_gpu && !drive.d.usage.empty() && o.adapt_every > 0) {
+    } else if (multi_gpu && !drive.d.usage.empty()) {
         // a layer split: the plain round; each swap stays inside its layer's own stage cache
+        const int every = (int) basalt::core::exp_flag("adapt_every", o.adapt_every);
         const Clock::time_point ta = Clock::now();
-        if (++ba_win % o.adapt_every == 0 && pending.empty()) {
+        if (every > 0 && ++ba_win % every == 0 && pending.empty()) {
             if (!adapt()) { e = "an adaptive refill failed"; return false; }
             if (!pending.empty()) {
                 res_upload();   // the evicted experts leave every device's table before the next window

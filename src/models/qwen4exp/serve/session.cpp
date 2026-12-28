@@ -134,13 +134,15 @@ int Session::solo_series_rows(const SeriesHistory& h) const {
     // A shared round breaks the solo run. A short tail cannot amortize another graph.
     const bool peer = e_.peer.valid();
     if ((!peer || h.solo_windows != h.windows) && !series::ready(h.solo_windows, h.offered, h.accepted)) return 0;
-    if (e_.batch_adapt && e_.o.adapt_every > 0) {
+    const int every = (int) basalt::core::exp_flag("adapt_every", e_.o.adapt_every);
+    if (e_.batch_adapt && every > 0) {
         // Count only earlier requests for a peer. Widening partway through the initial tier
         // placement leaves fewer ranking rounds for the next request. A single card instead
         // learns each request's own working set over its consecutive solo windows.
-        const int64_t rounds = peer ? prior_rounds_ : h.solo_windows / e_.o.adapt_every;
+        const int64_t rounds = peer ? prior_rounds_ : h.solo_windows / every;
         const int64_t off_gpu = e_.g.n_layers * e_.g.n_expert - e_.gpu_slots();
-        if (!series::cache_ready(rounds, off_gpu, e_.o.adapt_swaps)) return 0;
+        if (!series::cache_ready(rounds, off_gpu, (int) basalt::core::exp_flag("adapt_swaps", e_.o.adapt_swaps)))
+            return 0;
     }
     return e_.ver.series_rows();
 }

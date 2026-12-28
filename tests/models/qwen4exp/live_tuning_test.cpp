@@ -32,6 +32,13 @@ int main() {
     CHECK(kLiveMoeCfgMin == 0 && kLiveMoeCfgMax == 5);
     CHECK(kLiveHc2ctaMin == 0 && kLiveHc2ctaMax == 2);
     CHECK(kLiveMidDbMin == 0 && kLiveMidDbMax == 3);
+    CHECK(kLiveAdaptDecayMin == 0 && kLiveAdaptDecayMax == 1);
+    CHECK(kLiveAdaptEveryMin == 1 && kLiveAdaptEveryMax == 64);
+    CHECK(kLiveAdaptSwapsMin == 1 && kLiveAdaptSwapsMax == 512);
+    CHECK(kLiveDecodeCpuShareMin == 0 && kLiveDecodeCpuShareMax == 1);
+    CHECK(kLiveCumScaleMin == 0.05f && kLiveCumScaleMax == 8);
+    CHECK(kLivePromptFloorRowsMin == 1 && kLivePromptFloorRowsMax == 8192);
+    CHECK(kLiveFloorBindMin == 0 && kLiveFloorBindMax == 1);
     LiveSettings s;
     auto parse = [&](const std::string& v) { return LiveSettings::parse(v, 16, 12, 6, 262144, s); };
     CHECK(parse(R"({"spec":"auto","pool-workers":"auto","prefill-cpu-share":"auto","max-running":6,"max-context":262144})"));
@@ -71,6 +78,19 @@ int main() {
     CHECK(!parse(R"({"spec":8,"pool-workers":12,"prefill-cpu-share":1.1,"max-running":6,"max-context":128})"));
     CHECK(!parse("{"));
     CHECK(s.spec == 1 && s.workers == 8 && s.share == .25);
+    // the tier, bus and gate knobs: optional, each in its own range; the fractional ones take an
+    // integer spelling too, and a trailing dot is never valid
+    CHECK(parse(prefix + R"(50,"adapt-decay":0.85,"adapt-every":2,"adapt-swaps":192,"decode-cpu-share":0.4,"cum-scale":1.5,"prompt-floor-rows":2048,"floor-bind":1})") &&
+          s.adapt_decay == 0.85 && s.adapt_every == 2 && s.adapt_swaps == 192 &&
+          s.cpu_share == 0.4 && s.cum_scale == 1.5 && s.floor_rows == 2048 && s.floor_bind == 1);
+    CHECK(parse(prefix + R"(50,"adapt-decay":1,"cum-scale":8})") && s.adapt_decay == 1 && s.cum_scale == 8);
+    CHECK(parse(prefix + "50}") && s.adapt_decay < 0 && s.adapt_every == -1 && s.adapt_swaps == -1 &&
+          s.cpu_share < 0 && s.cum_scale < 0 && s.floor_rows == -1 && s.floor_bind == -1);
+    for (const char* v : {"\"adapt-decay\":1.5", "\"adapt-decay\":-0.1", "\"adapt-decay\":\"auto\"", "\"adapt-decay\":1.",
+                          "\"adapt-every\":0", "\"adapt-every\":65", "\"adapt-swaps\":0", "\"adapt-swaps\":513",
+                          "\"decode-cpu-share\":1.1", "\"cum-scale\":0.04", "\"cum-scale\":8.5",
+                          "\"prompt-floor-rows\":0", "\"prompt-floor-rows\":8193", "\"floor-bind\":2"})
+        CHECK(!parse(prefix + "50," + v + "}"));
     LiveDraft draft;
     for (int i=0; i<64; ++i) draft.observe(16, 3, 1);
     CHECK(draft.cap == 3);
@@ -133,5 +153,25 @@ int main() {
     CHECK(b.choose(256, .5) < .5 && b.choose(8192, .5) == .5);
     for (int i=0; i<5; ++i) b.observe(60);
     CHECK(b.choose(256, .5) >= .49);
+    // the new gates have live forms: an override wins over the startup value, NaN clears it back
+    CHECK(basalt::core::exp_live_slot("adapt_decay") && basalt::core::exp_live_slot("adapt_every") &&
+          basalt::core::exp_live_slot("adapt_swaps") && basalt::core::exp_live_slot("decode_cpu_share") &&
+          basalt::core::exp_live_slot("cum_scale") && basalt::core::exp_live_slot("prompt_floor_rows") &&
+          basalt::core::exp_live_slot("floor_bind"));
+    CHECK(basalt::core::exp_flag("adapt_decay", 0.7) == 0.7);
+    basalt::core::exp_live_set("adapt_decay", 0.9);
+    CHECK(basalt::core::exp_flag("adapt_decay", 0.7) == 0.9);
+    basalt::core::exp_live_set("adapt_decay", std::numeric_limits<double>::quiet_NaN());
+    CHECK(basalt::core::exp_flag("adapt_decay", 0.7) == 0.7);
+    // the prompt budget's trial gates are read per call: a live floor binds the window at once
+    basalt::core::exp_live_set("prompt_floor_rows", 7000);
+    PromptBudget live_floor;
+    CHECK(live_floor.window(5) == 7000);   // the computed 2048 is lifted to the floor
+    basalt::core::exp_live_set("prompt_floor_rows", 1024);
+    CHECK(live_floor.window(5) == 2048);
+    basalt::core::exp_live_set("floor_bind", 1);
+    CHECK(live_floor.window(5) == 1024);   // one quarter instead of two
+    basalt::core::exp_live_set("floor_bind", std::numeric_limits<double>::quiet_NaN());
+    CHECK(live_floor.window(5) == 2048);
     std::puts("live_tuning_test OK");
 }

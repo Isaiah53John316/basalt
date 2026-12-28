@@ -25,6 +25,11 @@ struct LiveSettings {
     double share = -1;           // negative means auto
     int moe_cfg = -1, hc_2cta = -1, mid_db = -1;   // negative means absent: the --exp gate or the default answers
     int spread = -1, width = -1, bus_percent = -1, predict = -1;
+    // The adaptive tier, the decode bus share and the draft/prompt gates: negative (or empty) means absent,
+    // so the --exp gate or the startup option answers. adapt_swaps is clamped to the startup value at apply
+    // time: the RAM spare arena is sized for the startup round.
+    double adapt_decay = -1, cpu_share = -1, cum_scale = -1;
+    int adapt_every = -1, adapt_swaps = -1, floor_rows = -1, floor_bind = -1;
     static bool parse(std::string_view text, int max_spec, int pool, int slots, int64_t ctx, LiveSettings& out) {
         if (text.substr(0, 3) == "\xef\xbb\xbf") text.remove_prefix(3);
         program::json::Scan q{text};
@@ -38,7 +43,11 @@ struct LiveSettings {
                             name == "max-running" ? 8 : name == "max-context" ? 16 : name == "draft-aggressiveness" ? 32 :
                             name == "moe-cfg" ? 64 : name == "hc-2cta" ? 128 : name == "mid-db" ? 256 :
                             name == "prompt-spread" ? 512 : name == "spec-dynamic-width" ? 1024 :
-                            name == "decode-bus-percent" ? 2048 : name == "expert-predict" ? 4096 : 0;
+                            name == "decode-bus-percent" ? 2048 : name == "expert-predict" ? 4096 :
+                            name == "adapt-decay" ? 8192 : name == "adapt-every" ? 16384 :
+                            name == "adapt-swaps" ? 32768 : name == "decode-cpu-share" ? 65536 :
+                            name == "cum-scale" ? 131072 : name == "prompt-floor-rows" ? 262144 :
+                            name == "floor-bind" ? 524288 : 0;
             if (!key || (key & seen)) return false;
             seen |= key;
             q.ws();
@@ -60,9 +69,25 @@ struct LiveSettings {
                 if (r.ec != std::errc{} || tmp.aggression < kLiveAggressionMin || tmp.aggression > kLiveAggressionMax)
                     return false;
                 q.i += (size_t) (r.ptr - p);
-            } else if (key == 4) {
-                auto r = std::from_chars(p, end, tmp.share);
-                if (r.ec != std::errc{} || !(tmp.share >= 0 && tmp.share <= 1) || r.ptr[-1] == '.') return false;
+            } else if (key == 4 || key == 8192 || key == 65536 || key == 131072) {
+                // The fractional knobs: prefill-cpu-share, adapt-decay, decode-cpu-share and cum-scale.
+                // An integer spelling is valid; a trailing dot is not.
+                double v = 0;
+                auto r = std::from_chars(p, end, v);
+                if (r.ec != std::errc{} || r.ptr[-1] == '.') return false;
+                if (key == 4) {
+                    if (!(v >= 0 && v <= 1)) return false;
+                    tmp.share = v;
+                } else if (key == 8192) {
+                    if (!(v >= kLiveAdaptDecayMin && v <= kLiveAdaptDecayMax)) return false;
+                    tmp.adapt_decay = v;
+                } else if (key == 65536) {
+                    if (!(v >= kLiveDecodeCpuShareMin && v <= kLiveDecodeCpuShareMax)) return false;
+                    tmp.cpu_share = v;
+                } else {
+                    if (!(v >= kLiveCumScaleMin && v <= kLiveCumScaleMax)) return false;
+                    tmp.cum_scale = v;
+                }
                 q.i += (size_t) (r.ptr - p);
             } else if (key >= 64) {
                 int v = 0;
@@ -79,6 +104,10 @@ struct LiveSettings {
                       key == 512 ? assign(tmp.spread, kLivePromptSpreadMin, kLivePromptSpreadMax) :
                       key == 1024 ? assign(tmp.width, kLiveSpecDynamicWidthMin, kLiveSpecDynamicWidthMax) :
                       key == 4096 ? assign(tmp.predict, kLiveExpertPredictMin, kLiveExpertPredictMax) :
+                      key == 16384 ? assign(tmp.adapt_every, kLiveAdaptEveryMin, kLiveAdaptEveryMax) :
+                      key == 32768 ? assign(tmp.adapt_swaps, kLiveAdaptSwapsMin, kLiveAdaptSwapsMax) :
+                      key == 262144 ? assign(tmp.floor_rows, kLivePromptFloorRowsMin, kLivePromptFloorRowsMax) :
+                      key == 524288 ? assign(tmp.floor_bind, kLiveFloorBindMin, kLiveFloorBindMax) :
                       assign(tmp.bus_percent, kLiveDecodeBusPercentMin, kLiveDecodeBusPercentMax))) return false;
                 q.i += (size_t) (r.ptr - p);
             } else {
@@ -210,16 +239,15 @@ struct PromptBudget {
         return !reproducible && (adapt || kv_mib > 0);
     }
     // Trial gate: the adaptive floor. window() and observe() both read it so a
-    // lower floor's samples are learned from, not dropped.
+    // lower floor's samples are learned from, not dropped. Read per call: the live
+    // tuning file may change it between windows.
     static int floor_rows() {
-        static const int floor = std::clamp((int) basalt::core::exp_flag("prompt_floor_rows", 1024), 1, 8192);
-        return floor;
+        return std::clamp((int) basalt::core::exp_flag("prompt_floor_rows", 1024), 1, 8192);
     }
     // Trial gate: let the floor bind below 1024. observe() learns from samples down to
     // the floor and window() may divide by a single quarter, instead of the fixed 2..4.
     static bool floor_bind() {
-        static const bool on = basalt::core::exp_flag("floor_bind", 0) != 0;
-        return on;
+        return basalt::core::exp_flag("floor_bind", 0) != 0;
     }
     int rows = 12288;
     bool cold = true;

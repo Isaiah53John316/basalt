@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/prompt_read.cpp - how Flash-Next lends the prompt path its buffers: slots of the expert cache, or
 // memory of its own, and gives them back.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -144,7 +145,8 @@ bool Engine::begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist) {
     // takes the async return too, but every window then waits for the return's full publication before it
     // routes (batch.cpp, solo.cpp), so no window sees a temporarily missing expert.
     LoanReturn& job = loan_return_;
-    if (!loan_return_ready_ || !loan_part_complete_ || o.reproducible || o.adapt_swaps == 0 ||
+    if (!loan_return_ready_ || !loan_part_complete_ || o.reproducible ||
+        (int) basalt::core::exp_flag("adapt_swaps", o.adapt_swaps) == 0 ||
         o.no_pool || o.diag_fixed_experts ||
         turns || !stages.empty() || peer.valid() || !xpeers.empty() || !ver.loan_cpu_misses() ||
         d_res == nullptr || p.cache != &xcache || p.own != nullptr || p.lent.empty() ||

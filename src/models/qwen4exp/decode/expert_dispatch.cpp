@@ -1,5 +1,6 @@
 // src/models/qwen4exp/decode/expert_dispatch.cpp - the pool's side of a layer: which routed experts go where.
 #include "basalt/core/live_policy.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/expert_source.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
@@ -190,7 +191,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             // bus_by_rows' own share math by passing cpu_us = F and bus_us = 1 - F, so share = F/(F + 1 - F) = F
             // exactly; 0 keeps the measured cpu_us/(cpu_us+bus_us) selection untouched.
             const int percent = basalt::core::live_policy().bus_percent.load();
-            const double fixed_share = percent < 0 ? d.decode_cpu_share : percent / 100.0;
+            // The live decode-cpu-share overrides the startup --decode-cpu-share when the bus percent
+            // does not; 0 (the default) keeps the measured cpu_us/(cpu_us+bus_us) selection.
+            const double live_share = basalt::core::exp_flag("decode_cpu_share", -1.0);
+            const double fixed_share = percent < 0 ? (live_share >= 0 ? live_share : d.decode_cpu_share)
+                                                   : percent / 100.0;
             const double cpu_for_share = fixed_share > 0.0 ? fixed_share : d.cpu_us_expert;
             const double bus_for_share = fixed_share > 0.0 ? std::max(1e-6, 1.0 - fixed_share) : bus_us;
             ExpertTier::bus_by_rows(mrows, mcopy, nm, cpu_for_share, bus_for_share, fixed_share == 0.0 && d.pcie_num >= 256, kGroupMaxEntries,

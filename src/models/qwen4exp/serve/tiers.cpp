@@ -205,9 +205,10 @@ bool Engine::rank_swaps(const SwapRankInput& input, bool across, size_t base, si
 // drafts; xq_round takes it if its arguments and the tables it read are unchanged by then.
 void Engine::rank_ahead() {
     ahead_ready_ = false;
-    if (!batch_adapt || xq_stage != 0 || (ba_win + 1) % o.adapt_every != 0) return;
+    const int every = (int) basalt::core::exp_flag("adapt_every", o.adapt_every);
+    if (!batch_adapt || xq_stage != 0 || every <= 0 || (ba_win + 1) % every != 0) return;
     const SwapRankInput input = rank_input();
-    const size_t base = (size_t) o.adapt_swaps;
+    const size_t base = (size_t) basalt::core::exp_flag("adapt_swaps", o.adapt_swaps);
     ahead_across_ = xq_across;
     ahead_base_ = base;
     ahead_cap_ = xq_saturated ? base * (size_t) kSatBoost : base;
@@ -220,7 +221,7 @@ void Engine::rank_ahead() {
 bool Engine::adapt() {
     const bool timing = basalt::core::diagnostics().decode_timing;
     if (!pending.empty()) return true;   // the previous swaps are still in flight
-    const size_t cap = (size_t) o.adapt_swaps;
+    const size_t cap = (size_t) basalt::core::exp_flag("adapt_swaps", o.adapt_swaps);
     rank_swaps(rank_input(), false, cap, cap, 0, ranked_swaps_);
     auto& swaps = ranked_swaps_;
     std::vector<int> staged_on;   // the devices whose adapt streams hold copies back (-1: CUDA0)
@@ -325,7 +326,8 @@ bool Engine::adapt() {
             return false;
         }
     }
-    for (float& v : drive.d.usage) v *= o.adapt_decay;
+    const float decay = (float) basalt::core::exp_flag("adapt_decay", o.adapt_decay);
+    for (float& v : drive.d.usage) v *= decay;
     return true;
 }
 
@@ -344,7 +346,7 @@ bool Engine::xq_round() {
     xq_settle();
     const bool timing = basalt::core::diagnostics().decode_timing;
     // The base share goes first, then the peer, then the extra swaps of a saturated round.
-    const size_t base = (size_t) o.adapt_swaps;
+    const size_t base = (size_t) basalt::core::exp_flag("adapt_swaps", o.adapt_swaps);
     const size_t cap = xq_saturated ? base * (size_t) kSatBoost : base;
     const size_t saturation = base * (size_t) kSatRatio;
     const SwapRankInput input = rank_input();
@@ -464,7 +466,8 @@ bool Engine::xq_round() {
         }
         xq_stage = 1;
     }
-    for (float& v : drive.d.usage) v *= fast_decay;
+    const float decay = (float) basalt::core::exp_flag("adapt_decay", fast_decay);
+    for (float& v : drive.d.usage) v *= decay;
     return true;
 }
 

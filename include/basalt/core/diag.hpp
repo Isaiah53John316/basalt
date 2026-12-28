@@ -38,6 +38,15 @@ struct ExpLive {
     std::atomic<double> moe_cfg{std::numeric_limits<double>::quiet_NaN()};
     std::atomic<double> hc_2cta{std::numeric_limits<double>::quiet_NaN()};
     std::atomic<double> mid_db{std::numeric_limits<double>::quiet_NaN()};
+    // The adaptive tier's round size, cadence and decay, the decode bus share, the draft
+    // cumulative scale and the prompt budget's trial gates: all read per round or window.
+    std::atomic<double> adapt_decay{std::numeric_limits<double>::quiet_NaN()};
+    std::atomic<double> adapt_every{std::numeric_limits<double>::quiet_NaN()};
+    std::atomic<double> adapt_swaps{std::numeric_limits<double>::quiet_NaN()};
+    std::atomic<double> decode_cpu_share{std::numeric_limits<double>::quiet_NaN()};
+    std::atomic<double> cum_scale{std::numeric_limits<double>::quiet_NaN()};
+    std::atomic<double> prompt_floor_rows{std::numeric_limits<double>::quiet_NaN()};
+    std::atomic<double> floor_bind{std::numeric_limits<double>::quiet_NaN()};
 };
 
 inline ExpLive& exp_live() {
@@ -50,6 +59,13 @@ inline std::atomic<double>* exp_live_slot(const char* name) {
     if (!std::strcmp(name, "moe_cfg")) return &exp_live().moe_cfg;
     if (!std::strcmp(name, "hc_2cta")) return &exp_live().hc_2cta;
     if (!std::strcmp(name, "mid_db")) return &exp_live().mid_db;
+    if (!std::strcmp(name, "adapt_decay")) return &exp_live().adapt_decay;
+    if (!std::strcmp(name, "adapt_every")) return &exp_live().adapt_every;
+    if (!std::strcmp(name, "adapt_swaps")) return &exp_live().adapt_swaps;
+    if (!std::strcmp(name, "decode_cpu_share")) return &exp_live().decode_cpu_share;
+    if (!std::strcmp(name, "cum_scale")) return &exp_live().cum_scale;
+    if (!std::strcmp(name, "prompt_floor_rows")) return &exp_live().prompt_floor_rows;
+    if (!std::strcmp(name, "floor_bind")) return &exp_live().floor_bind;
     return nullptr;
 }
 

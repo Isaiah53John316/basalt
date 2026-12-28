@@ -90,6 +90,19 @@ class LiveAdmissionTests(unittest.TestCase):
             self.assertEqual(live.read(), (1, 131072))
             self.assertTrue(live.invalid)
 
+    def test_fractional_knobs(self):
+        live = self.engine.live_limits
+        for key in ("adapt-decay", "decode-cpu-share", "cum-scale"):
+            self.put({**self.data, key: 0.5})
+            self.assertEqual(live.read(), (1, 131072))
+            self.assertFalse(live.invalid)
+        for key, value in (("adapt-decay", 1.5), ("adapt-decay", -0.1), ("cum-scale", 0.04),
+                           ("cum-scale", 8.5), ("decode-cpu-share", 1.1), ("adapt-decay", True),
+                           ("adapt-decay", "auto"), ("adapt-decay", "0.85")):
+            self.put({**self.data, key: value})
+            self.assertEqual(live.read(), (1, 131072))
+            self.assertTrue(live.invalid)
+
     def test_all_panel_controls_together(self):
         live = self.engine.live_limits
         panel = {**self.data, "draft-aggressiveness": AGG["max"],
