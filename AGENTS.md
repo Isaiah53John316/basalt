@@ -14,4 +14,4 @@ machine) on Linux and Windows. A model runs on one Blackwell GPU, optionally wit
 - **No amends, no force-pushes.** Always make new commits.
 - **PR merges.** Use rebase and merge so commit messages keep their titles (prefer rebase and merge for larger commits; squash is fine for smaller commits).
 - **Don't push or publish anywhere** (GitHub, HF, any remote) without the user's approval.
-- **Don't write tools nobody asked for.**
+- **If you write new tools do not add them to commit unless user approves.**
