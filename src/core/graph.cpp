@@ -2,10 +2,10 @@
 #include "basalt/core/graph.hpp"
 #include "basalt/core/graph_stats.hpp"
 #include "basalt/core/window_clock.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include "basalt/platform/compiler.hpp"
 
-#include <chrono>
 #include <cstdio>
 
 namespace basalt::core {

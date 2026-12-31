@@ -3,6 +3,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/decode/series.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
 #include "slot_read.hpp"
@@ -154,6 +155,12 @@ int Session::prompt_fold_window() const {
                ? std::min(e_.S, basalt::kernels::kSegMaxT)
                : 1;
 }
+bool Session::fold_read_tail(const int32_t* tokens, int rows) {
+    if (rows < 1 || rows >= prompt_fold_window() || rows >= max_window() || !e_.solo_allowed() ||
+        e_.multi_gpu || e_.tp.active || e_.adapter_of(b_) >= 0) return false;
+    e_.dflash2.note_prompt(tokens, rows);
+    return true;
+}
 int64_t Session::batch_context() const { return e_.slot_cap[(size_t) b_]; }
 basalt::model::BatchShared& Session::batch_shared() { return e_.slot_shared; }
 cudaStream_t Session::batch_stream() const { return e_.ver.stream(); }
@@ -261,6 +268,7 @@ Result Session::decode_window(const basalt::model::DecodeRequest& r) {
     // a lone running slot takes the verifier's solo windows (captured graphs, no segment tables): faster than a batch window of one
     e_.solo_err_.clear();
     solo_win_ = e_.solo() || e_.solo_enter(b_, r.pos);
+    if (!e_.solo_err_.empty()) return {Status::Error, e_.solo_err_};
     if (solo_win_ || r.pos == 0) clear_drawn();
     if (!e_.solo_err_.empty()) return {Status::Error, e_.solo_err_};
     if (solo_win_) {
@@ -660,7 +668,20 @@ int Session::own_window(const float* chance, int n) const {
     // put at the best conversation and prose rates (+2% and +3.5%) with structured output level.
     constexpr float kBlockKeep = 0.7f;
     const float th = solo_now() ? cum.th() : batch_scale_ * cum.th();
-    const float threshold = (e_.dm_on ? 0.65f : 1.0f) * ((e_.df_on || e_.dm_on) ? kBlockKeep : 1.0f) * th * draft_row_price();
+    // On a short, resident window with a second choice, widen the primary
+    // only while its joint confidence pays for the next verification row.
+    if (solo_now() && e_.df_on && shape_index() == kA3bShape && e_.dflash2.has_alternates() &&
+        !e_.multi_gpu && !e_.solo_sp_.draw_drafts &&
+        e_.ver.can_fork(3, e_.solo_pos_ + e_.solo_kept_)) {
+        float joint = 1.0f;
+        while (T < cap && T - 1 < n) {
+            joint *= chance[T - 1];
+            if (joint < .24f + .035f * (T - 1)) break;
+            ++T;
+        }
+        return T;
+    }
+    const float threshold = (e_.dm_on ? 0.65f : 1.0f) * ((e_.df_on || e_.dm_on) ? kBlockKeep : 1.0f) * th;
     while (T < cap && T - 1 < n && basalt::core::draft_keep(cum.table, chance, T - 1, threshold)) ++T;
     return T;
 }
@@ -691,7 +712,6 @@ Result Session::resample_row(int row, const uint32_t* allow_mask, const float* b
     e_.chain(chain_).out[r0_ + row] = token;
     return {};
 }
-
 
 Result Session::set_logit_bias(const float* bias) {
     if (bias == nullptr && !draws_.bias_on()) return {};
@@ -971,7 +991,7 @@ int Session::prefill_alone_rows() const {
     if (experts <= 0 || (int64_t) e_.host_res.size() != experts || !experts_home(e_.host_res, 0, experts)) return 0;
     // Yield only while the single-card prompt can keep its full-sized inner chunk in memory of its own.
     const int64_t chunk = e_.read_cap();
-    if (chunk <= 0 || e_.own_chunk_shortfall(chunk) != std::optional<uint64_t>(0)) return 0;
+    if (chunk <= 0 || e_.own_chunk_shortfall(chunk, chunk) != std::optional<uint64_t>(0)) return 0;
     return kAloneRows;
 }
 
@@ -998,7 +1018,9 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
     const auto start = timed ? Timer::now() : Timer::time_point{};
     clear_drawn();
     std::string err;
-    if (r.beside && e_.ver.fold_on()) return {Status::Error, "gdn fold: a prompt read beside the windows"};   // reads run between rounds
+    if (r.beside && e_.ver.fold_on()) return {Status::Error, "gdn fold: a prompt read beside the windows"};
+    if (r.beside) return prefill_beside(r);
+    if (std::string why; r.between && !beside_ok(why)) e_.note_beside(why);
     // any read that is not beside a round settles the last window's commit first: on a layer split the later stages commit at
     // the settle, and a commit that lands after a read writes the old window into the slot's state (at position 0 it zeroes it)
     if (!r.beside) {
@@ -1077,6 +1099,8 @@ double Session::take_prefill_turn_gap_ms() {
 }
 
 void Session::end_prompt() {
+    read_from_ = INT64_MAX;
+    read_pictures_ = false;
     prior_rounds_ = e_.ba_rounds;
     if (!reading_) return;
     reading_ = false;
@@ -1091,6 +1115,8 @@ void Session::end_prompt() {
     if (!hist.empty() && e_.slots_running_ <= 1)
         seed_usage_from_prompt(e_.drive.d.usage, hist, hist_tokens, e_.host_res, e_.loan_return_.state.protected_experts,
                                e_.g.n_expert, e_.peer);
+    if (e_.o.batch > 1 && !e_.finish_loan_return(true, err))
+        basalt::log::warn("basalt serve", "the prompt's expert loan: %s", err.c_str());
 }
 
 Result Session::round_begin(int running) {
@@ -1100,42 +1126,5 @@ Result Session::round_begin(int running) {
     return {};
 }
 
-basalt::core::DecodeHostTiming::AdaptStats Session::decode_adapt_stats() const {
-    return {e_.adapt_in_bytes.load(std::memory_order_relaxed), e_.adapt_out_bytes.load(std::memory_order_relaxed),
-            e_.adapt_worker_ns.load(std::memory_order_relaxed)};
-}
-
-// ---- the engine's facts
-
-Result Session::set_low_memory(bool low, int64_t& expert_slots) {
-    std::string err;
-    if (!e_.sleep_cache(low, expert_slots, err)) return {Status::Error, err};
-    return {};
-}
-
-Result Session::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
-    std::string err;
-    if (!e_.vram_reserve(mib, expert_slots, err)) return {Status::Error, err};
-    return {};
-}
-
-Session::ExpertCounts Session::expert_counts() const {
-    const basalt::program::serve::LookupCounts c = e_.lookup_counts_now();
-    ExpertCounts o;
-    o.hits = c.hits;
-    o.lookups = c.lookups;
-    o.offloaded = c.offloaded;
-    o.files = c.files;
-    o.peer = c.peer;
-    return o;
-}
-
-std::vector<Session::CardExperts> Session::experts_by_card() const { return e_.cards_experts(); }
-
-bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
-    return e_.expert_map(total, homes, routed);
-}
-
-std::string Session::info_words() const { return e_.info_words(); }
 
 }  // namespace basalt::models::qwen4exp::serve

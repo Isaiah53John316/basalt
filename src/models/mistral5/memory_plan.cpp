@@ -3,6 +3,7 @@
 // functions the start calls) and the tier's placement (model::plan_tier) from the tier's own reserve. With gpu-mode tensor,
 // each card's share of plan_tp2's split (model_tp2.cpp) and the expert store's slots (tp_split_slots).
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/residency.hpp"
 #include "models/mistral5/routed_split.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
@@ -27,7 +28,7 @@ namespace {
 // free memory once the start is ready, against the plan's sums: the CUDA runtime's own memory, the prompt path's cuBLAS handle,
 // the kernel modules the first windows load, the page tables of the registered RAM. The same on a 16 GB and a 32 GB card, at
 // every context and for both KV formats.
-constexpr uint64_t kRuntimeBytes = 338ull << 20;
+constexpr uint64_t kRuntimeBytes = 274ull << 20;
 // Of those, what the engine's context takes before the tier opens, which the plan's own context does not show: the free
 // memory the tier is sized from is this much below the plan's reading minus the weights (the start's refusal at the least
 // placement moves with it).
@@ -35,8 +36,6 @@ constexpr uint64_t kContextBytes = 4ull << 20;
 // In gpu-mode peer, measured the same way: the main card holds this much less beside its tier (the prompt path takes less of
 // it), and each second card this much more beside its slots (the exchange's buffers and kernel modules).
 constexpr uint64_t kPeerMainLess = 27ull << 20, kPeerCardBytes = 99ull << 20;
-
-uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 
 // The 256-byte-aligned pieces of plan()'s single dense weight arena. `missing` names the first tensor the pack lacks.
 struct Dense {
@@ -216,8 +215,8 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         slot = std::max(slot, (e.blob_bytes + 255) / 256 * 256);
     }
     const uint64_t lendable =
-        (want > kDefaultContext && req.expert_cache <= 0 && !req.resident_budget &&
-         !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
+        (want > kDefaultContext &&
+         automatic_vram_placement(req.expert_cache, req.diag_tier_frozen, req.diag_tier_vram, req.diag_tier_ram))
             ? cell_bytes(lg, kv, mtp) * (uint64_t) (want - kDefaultContext)
             : 0;
     const uint64_t side = tp_cache_side_bytes(floor, ram_total, layers, g.n_expert, vr * g.n_used);

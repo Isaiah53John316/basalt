@@ -4,6 +4,7 @@
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/diag_names.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -74,18 +75,18 @@ int check_type(const moe::Experts& ex, const moe::TilePlan& tp, const float* d_x
                uint16_t* th, float* ty, int n, const char* tag) {
     int bad = 0;
     // references: the flag-off path, one request per input
-    basalt::core::diagnostics().exp["dec_bs"] = 0;
+    basalt::core::diagnostic_names().exp["dec_bs"] = 0;
     const std::vector<float> refA = run_decode(ex, tp, d_xA, xh, th, ty, n, 0.0f);
     const std::vector<float> refB = run_decode(ex, tp, d_xB, xh, th, ty, n, 0.0f);
 
     // the bs path: request A, then request B at the SAME shape back-to-back,
     // each compared to its own reference.  A sentinel destination catches an unwritten element.
-    basalt::core::diagnostics().exp["dec_bs"] = 1;
+    basalt::core::diagnostic_names().exp["dec_bs"] = 1;
     const std::vector<float> bsA = run_decode(ex, tp, d_xA, xh, th, ty, n, 777.0f);
     const std::vector<float> bsB = run_decode(ex, tp, d_xB, xh, th, ty, n, 777.0f);
     const auto again = run_decode(ex, tp, d_xA, xh, th, ty, n, -777.0f);
     if (again != bsA) { std::printf("A changed after B (%s)\n", tag); ++bad; }
-    basalt::core::diagnostics().exp["dec_bs"] = 0;
+    basalt::core::diagnostic_names().exp["dec_bs"] = 0;
     size_t nmA = 0, nmB = 0;
     const double dA = cmp(bsA, refA, nmA);
     const double dB = cmp(bsB, refB, nmB);

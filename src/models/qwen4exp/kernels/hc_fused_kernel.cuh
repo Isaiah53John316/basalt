@@ -250,7 +250,29 @@ constexpr KernelFn kKernels[2][2][MAXT] = {
      {hc_fused_kernel<1, true, true>, hc_fused_kernel<2, true, true>, hc_fused_kernel<3, true, true>, hc_fused_kernel<4, true, true>,
       hc_fused_kernel<5, true, true>, hc_fused_kernel<6, true, true>, hc_fused_kernel<7, true, true>, hc_fused_kernel<8, true, true>}}};
 
-unsigned long long* g_dbg = nullptr;
+template <int T, bool DBG>
+KernelFn read_kernel_of(bool i8) { return i8 ? hc_fused_kernel<T, DBG, true> : hc_fused_kernel<T, DBG, false>; }
+// a window's kernel by its rows and form (the 8-bit copies, the int8-row form)
+template <bool DBG>
+KernelFn read_kernel_by(int T, bool i8) {
+    static_assert(MAXT == 8, "a case per window width");
+    switch (T) {
+#define X(T) case T: return read_kernel_of<T, DBG>(i8);
+        X(1) X(2) X(3) X(4) X(5) X(6) X(7)
+#undef X
+        default: return read_kernel_of<MAXT, DBG>(i8);
+    }
+}
+// dbg: the bench's stamping instances (stamps.hpp)
+template <bool STAMPS = kKernelStamps>
+KernelFn read_kernel(bool dbg, bool i8, int T) {
+    if constexpr (STAMPS) {
+        if (dbg) return read_kernel_by<true>(T, i8);
+    }
+    return read_kernel_by<false>(T, i8);
+}
+
+unsigned long long* g_dbg = nullptr;   // set in a build with the stamping instances only
 int g_slot = 0;
 #endif
 }  // namespace

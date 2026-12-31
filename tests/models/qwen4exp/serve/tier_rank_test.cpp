@@ -1,9 +1,10 @@
 #include "models/qwen4exp/serve/tier_rank.hpp"
 
+#include "basalt/platform/clock.hpp"
+
 #include <algorithm>
 #include <limits>
 #include <bit>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <random>

@@ -35,6 +35,10 @@ int model(Context& context) {
                 select_shape(g);
                 g.native_dense = o.native_dense;
                 g.hc_bf16 = o.hc_bf16;
+                g.dense_stq = o.dense_stq;
+                g.dense_stq_max_in = o.dense_stq_max_in;
+                g.dense_stq_max_out = o.dense_stq_max_out;
+                g.dense_stq_max_ff = o.dense_stq_max_ff;
                 K = g.n_expert_used;
                 if (o.route.tail_skip > 0 && o.route.tail_skip >= K) {
                     basalt::log::error("basalt generate", "this pack needs --route-tail-skip 1..%d", (int) K - 1);

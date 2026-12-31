@@ -1,4 +1,5 @@
-// include/basalt/models/qwen4exp/decode/fold_book.hpp - the GDN fold's books (--exp gdn_fold): per physical slot, the
+// include/basalt/models/qwen4exp/decode/fold_book.hpp - the GDN fold's books (--exp gdn_fold, Verifier::fold_rule): per
+// physical slot, the
 // pending rows its recurrence state lacks and where they are in their life, and the verifier's one outstanding batch
 // window as a ticket a keep must name.  Host state only, no device calls: the verifier calls it at each step of a
 // window, a commit, a settle, a restore and a zero, and refuses what it refuses.
@@ -20,7 +21,7 @@ namespace basalt::core {
 class FoldBook {
 public:
     static constexpr int kMaxSeg = 64;   // segments a window (kMaxBatchSlots)
-    static constexpr int kMaxK = 16;     // pending rows a slot (kFoldMaxK)
+    static constexpr int kMaxK = 16;     // pending rows a slot (kFoldMaxK): 16 for wide drafts (spec 16)
     enum class Pend : uint8_t { None, Staged, Pending, Inflight, Restoring, Indet, Released };
     enum class Tk : uint8_t { None, Launched, Confirmed, Consumed, Dead };
     struct Owner {

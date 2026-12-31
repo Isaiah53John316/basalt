@@ -4,6 +4,7 @@
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/diag_names.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -130,7 +131,7 @@ int dec_bs_parity() {
     CK(cudaDeviceSynchronize());
     std::vector<float> y_def = down_(ty, (size_t) n * K * H);
 
-    basalt::core::diagnostics().exp["dec_bs"] = 1;
+    basalt::core::diagnostic_names().exp["dec_bs"] = 1;
     CK(cudaMemsetAsync(xh, 0, (size_t) n * H * 2, nullptr));
     CK(cudaMemsetAsync(th, 0, (size_t) n * K * F * 2, nullptr));
     CK(cudaMemsetAsync(ty, 0, (size_t) n * K * H * 4, nullptr));
@@ -142,7 +143,7 @@ int dec_bs_parity() {
     if (!accurate(y_def, y_bs)) ++fails;
 
     // MXFP8 weights (type 46): the same dec_bs-vs-default comparison on the 132-byte/128-value block layout.
-    basalt::core::diagnostics().exp["dec_bs"] = 0;
+    basalt::core::diagnostic_names().exp["dec_bs"] = 0;
     constexpr size_t kGuRowB8 = (size_t) (H / 128) * 132;
     constexpr size_t kDownRowB8 = (size_t) (F / 128) * 132;
     constexpr size_t kBlob8 = 2 * (size_t) F * kGuRowB8 + (size_t) H * kDownRowB8;
@@ -164,7 +165,7 @@ int dec_bs_parity() {
     moe::down_tile(ex8, tp, th, ty, nullptr);
     CK(cudaDeviceSynchronize());
     std::vector<float> y_def8 = down_(ty, (size_t) n * K * H);
-    basalt::core::diagnostics().exp["dec_bs"] = 1;
+    basalt::core::diagnostic_names().exp["dec_bs"] = 1;
     CK(cudaMemsetAsync(xh, 0, (size_t) n * H * 2, nullptr));
     CK(cudaMemsetAsync(th, 0, (size_t) n * K * F * 2, nullptr));
     CK(cudaMemsetAsync(ty, 0, (size_t) n * K * H * 4, nullptr));

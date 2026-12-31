@@ -19,6 +19,8 @@ double Engine::effective_profile_min() const {
 }
 
 void Session::between_requests() {
+    const std::string stages = e_.ver.profile_report();
+    if (!stages.empty()) basalt::log::raw("basalt serve GPU stages (ms/window):%s\n", stages.c_str());
     const std::string path = e_.effective_profile_save();
     if (path.empty()) return;
     if (!profile_save_due(!e_.heat.empty(), e_.effective_profile_min(), e_.profile_saved_at, Clock::now())) return;

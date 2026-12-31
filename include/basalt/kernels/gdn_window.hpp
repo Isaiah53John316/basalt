@@ -108,7 +108,7 @@ void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state
 /// p + fold_off: k [kFoldMaxK][h_k * 128], v [kFoldMaxK][h_v * 128], gate [kFoldMaxK][h_v], beta [kFoldMaxK][h_v], as the
 /// commit reads them from a window's h, gate and beta.  Indexed as `rows`: entry i is the segment whose first row is
 /// rows[i]; entries of rows that are no segment's first row are not read.
-constexpr int kFoldMaxK = 16;
+constexpr int kFoldMaxK = 16;   // 16 for wide drafts (spec 16); the fold's pending rows a slot replays
 struct GdnFoldSeg {
     const float* p = nullptr;
     int32_t k = 0;

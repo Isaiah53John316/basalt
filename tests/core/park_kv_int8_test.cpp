@@ -9,6 +9,7 @@
 // multi-cell/multi-head extent cover the layer bounds; the save/restore copies run through the device buffers.
 // Needs a CUDA device (exits 77 without one).
 #include "basalt/core/diag.hpp"
+#include "basalt/core/diag_names.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
@@ -181,12 +182,12 @@ int main() {
     const std::vector<float> origK = read_plane(src.k_pool, n_values);
     const std::vector<float> origV = read_plane(src.v_pool, n_values);
 
-    basalt::core::diagnostics().exp["park_kv_int8"] = 1;
+    basalt::core::diagnostic_names().exp["park_kv_int8"] = 1;
     ConversationKv image;
     std::string err;
     const bool saved = conversation_kv_save(image, src.st, src.g, upto, false, err, 0, nullptr, nullptr, false);
     ck(saved, ("save: " + err).c_str());
-    basalt::core::diagnostics().exp["park_kv_int8"] = 0;
+    basalt::core::diagnostic_names().exp["park_kv_int8"] = 0;
 
     // the compressed payload's shape: both planes one byte per value, their scales four bytes per group
     ck(image.format == 64, "compressed format mark");
@@ -236,11 +237,11 @@ int main() {
         const std::vector<int8_t> wantV = read_codes(rsrc.v_q, r_values);
         const std::vector<uint8_t> wantKS = read_bytes(rsrc.k_scale, Int8RotState::kScaleBytes);
         const std::vector<uint8_t> wantVS = read_bytes(rsrc.v_scale, Int8RotState::kScaleBytes);
-        basalt::core::diagnostics().exp["park_kv_int8"] = 1;
+        basalt::core::diagnostic_names().exp["park_kv_int8"] = 1;
         ConversationKv rimage;
         const bool rsaved =
             conversation_kv_save(rimage, rsrc.st, rsrc.g, Int8RotState::kCells, false, err, 0, nullptr, nullptr, false);
-        basalt::core::diagnostics().exp["park_kv_int8"] = 0;
+        basalt::core::diagnostic_names().exp["park_kv_int8"] = 0;
         ck(rsaved, ("rotated INT8 save: " + err).c_str());
         ck(rimage.format == 17, "rotated INT8 park is not compressed (format 17, no park bit)");
         ck(rimage.k.size() == (size_t) r_values && rimage.v.size() == (size_t) r_values,

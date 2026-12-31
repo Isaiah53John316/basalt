@@ -1,7 +1,8 @@
 // The flags Flash-Next takes on top of the common ones.
 #include "models/qwen4exp/adapter.hpp"
 
-#include "basalt/core/diag.hpp"
+#include "basalt/core/diag_names.hpp"
+#include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
@@ -19,8 +20,17 @@
 namespace basalt::models::qwen4exp {
 namespace {
 constexpr float kRelaxedDraftingDefault = 0.5f;
-constexpr int kTopK = 10;                // the routed experts per token
+constexpr int kTopK = 10;                // the routed experts per token when no pack says (Flash-Next's)
 constexpr float kRoutePriorBare = 0.5f;  // --route-prior alone: on the log probability
+
+// The routed experts per token of the model o names: 10 on Flash-Next, 8 on Qwen4-35B-A3B.
+int routed_top_k(const Options& o) {
+    core::ModelFile file;
+    std::string err;   // a pack that does not open is refused by the start, with its reason
+    const core::Json* kv = !o.model.empty() && file.open(o.model, err) && file.load_meta(err) ? file.meta().get("gguf_kv") : nullptr;
+    const core::Json* used = kv ? kv->get("qwen4exp.expert_used_count") : nullptr;
+    return used ? (int) used->num() : kTopK;
+}
 }  // namespace
 
 bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs& args, Options& o, int& code) {
@@ -125,7 +135,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
             at = end + 1;
             const size_t eq = kv.find('=');
             if (eq == std::string::npos || eq == 0) { basalt::log::error("basalt generate", "--exp needs NAME=VALUE"); { code = 2; return true; } }
-            if (kv.substr(0, eq) == "dmtp_case") diag.exp_case = kv.substr(eq + 1);   // a path, not a number
+            if (kv.substr(0, eq) == "dmtp_case") basalt::core::diagnostic_names().exp_case = kv.substr(eq + 1);   // a path, not a number
             else {
                 const char* vs = kv.c_str() + eq + 1;
                 char* se = nullptr;
@@ -134,7 +144,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
                     basalt::log::error("basalt generate", "--exp %s needs a finite number", kv.substr(0, eq).c_str());
                     { code = 2; return true; }
                 }
-                diag.exp[kv.substr(0, eq)] = v;
+                basalt::core::diagnostic_names().exp[kv.substr(0, eq)] = v;
             }
         }
         break;
@@ -169,7 +179,7 @@ std::optional<int> finish_flags(Options& o) {
         std::snprintf(effect, sizeof effect, "--relaxed-drafting %g accepts draft tokens the model would not pick", (double) o.relaxed_drafting);
         o.lossy.push_back({"--relaxed-drafting", effect});
     }
-    return model::finish_route_flags(o, kTopK, kRoutePriorBare, "basalt");
+    return model::finish_route_flags(o, o.route.tail_skip != 0 ? routed_top_k(o) : kTopK, kRoutePriorBare, "basalt");
 }
 
 }  // namespace basalt::models::qwen4exp

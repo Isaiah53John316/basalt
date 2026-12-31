@@ -7,6 +7,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/program/image_loan.hpp"
 #include "pool_floor_room.hpp"
+#include "prompt_read.hpp"
 #include "regrow_refill.hpp"
 #include "session.hpp"
 #include "slot_back.hpp"
@@ -154,10 +155,13 @@ Result Engine::privatize_slot(int b, int64_t pos, bool trim_tail) {
         const uint64_t need = basalt::core::session_kv_privatize_bytes(u, pos);
         const int64_t fresh = std::max<int64_t>(0, (int64_t) need - pool_floor_free((int) k));
         if (fresh > 0 && kv_floor > 0 &&
-            !graph_room_side(kv_side((int) k), (uint64_t) fresh, e, "copy-on-write KV prefix", &u, pool_headroom()))
+            !graph_room_side(kv_side((int) k), (uint64_t) fresh, e, "copy-on-write KV prefix", &u, pool_headroom())) {
+            if (k > 0) regrow_due_ = true;
             return {kv_short ? Status::Refused : Status::Error, e};
+        }
         const uint64_t keep_free = kv_floor > 0 ? ((uint64_t) o.vram_reserve_mib << 20) : 0;
         if (!basalt::core::session_kv_privatize_from(u, pos, e, keep_free)) {
+            if (kv_floor > 0) regrow_due_ = true;
             kv_short = e.rfind(basalt::core::kKvNoVram, 0) == 0;
             return {kv_short ? Status::Refused : Status::Error, e};
         }
@@ -198,6 +202,13 @@ Result Engine::zero_slot(int b, int64_t keep_cells) {
     if (!slot_kv_usable_all(b, e)) return {Status::Error, e};
     // the windows' deferred commit lands before the slot is zeroed: a bound slot's, or the main session's without slot sessions
     if ((solo_b_ == b || solo()) && !ver.wait_commit(e)) return {Status::Error, e};
+    if (ver.fold_on()) {   // the fold's stash lands, and every stream stops writing the slot (a window that failed after its launch)
+        if (!commit_settle(e) || !ver.wait_commit(e) || !cards_idle("zeroing", e)) {
+            ver.fold_zeroed(b, false);
+            return {Status::Error, e};
+        }
+        if (!ver.fold_zero_check(b, e)) return {Status::Error, e};   // check mode: the outgoing state compared before it is erased
+    }
     bool had_shared = false;
     for (size_t k = 0; k <= stages.size(); ++k)
         if (basalt::core::session_kv_has_read_only(stage_state(k, b))) { had_shared = true; break; }
@@ -217,6 +228,7 @@ Result Engine::zero_slot(int b, int64_t keep_cells) {
         else basalt::core::slot_state_zero(u, g, k == 0 ? main_cs : (void*) stages[k - 1]->stream);
         if (cudaStreamSynchronize(k == 0 ? main_stream : stages[k - 1]->stream) != cudaSuccess) {
             e = std::string("zeroing slot ") + std::to_string(b) + "'s state: " + cudaGetErrorString(cudaGetLastError());
+            ver.fold_zeroed(b, false);
             return {Status::Error, e};
         }
     }
@@ -230,6 +242,7 @@ Result Engine::zero_slot(int b, int64_t keep_cells) {
             return {Status::Error, e};
         }
     }
+    ver.fold_zeroed(b, true);
     // A subsequent solo_leave() writes solo_bound_'s PLE window back to slot_state(solo_b_); clear it here so a
     // previous conversation's last tokens do not leak into the new conversation's prefill.
     if (solo_bound_ != nullptr && solo_bound_ != &ss && solo_b_ == b) {
@@ -421,7 +434,7 @@ void Engine::slot_kv_trim(int b, int64_t positions) {
     for (int k = 0; k <= (int) stages.size(); ++k) {
         e.clear();
         basalt::core::SessionState& u = stage_state((size_t) k, b);
-        const int64_t keep = positions <= 0 ? 0 : o.batch > 0 ? cells_needed(u, positions) : positions + kKvGrowCells;
+        const int64_t keep = trim_keep_cells(o.batch, b, positions, kv_floor, cells_needed(u, positions), kKvGrowCells);
         if (!kv_release_side(kv_side(k), u, keep, e, false, positions <= 0 && b > 0)) {
             // the string carries its own "elastic KV: " prefix when it has one; errors that never had it - an
             // "expert loan residency:" refusal, say - keep the wrapper's context
@@ -476,12 +489,12 @@ void Engine::room_take() {
         }
     }
     regrow_due_ = !stages.empty() && !all;   // a split side that failed stays due, so the next room_take retries it
-    // one card: a regrow that ran without error but left evicted experts out of the cache (no VRAM above the
-    // reserve at that moment, or a refill that failed after a successful map) is tried again by a later
-    // round, instead of waiting for the next trim (#1629)
+    // one card: a regrow that ran without error but left the cache short — backing incomplete or evicted
+    // experts out (no VRAM above the reserve at that moment, or a refill that failed after a successful map) —
+    // is tried again by a later round, instead of waiting for the next trim (#1629)
     const bool was_short = regrow_short_;
-    regrow_short_ = stages.empty() && all && xcache.segmented() && !vram_evicted.empty() &&
-                    (xcache.mapped_bytes() < xcache.full_bytes() || regrow_refill_due(vram_evicted, xcache.slots()));
+    regrow_short_ = stages.empty() && all && xcache.segmented() &&
+                    regrow_needed(xcache.mapped_bytes(), xcache.full_mapped_bytes(), vram_evicted, xcache.slots());
     if (regrow_short_ && (!was_short || regrow_wait_ <= 0)) regrow_wait_ = kRegrowRetryRounds;
     if (was_short && !regrow_short_)
         basalt::log::info("basalt serve", "elastic KV: the expert cache is whole again after a deferred regrow (%lld slots)",
@@ -505,8 +518,8 @@ uint64_t Engine::slot_room_wanted(int b, int64_t positions) {
                                        : (uint64_t) fresh);
         }
         const int64_t unmapped =
-            sd.cache->segmented() && sd.cache->mapped_bytes() < sd.cache->full_bytes() && !sd.evicted->empty()
-                ? (int64_t) (sd.cache->full_bytes() - sd.cache->mapped_bytes())
+            sd.cache->segmented() && sd.cache->mapped_bytes() < sd.cache->full_mapped_bytes()
+                ? (int64_t) (sd.cache->full_mapped_bytes() - sd.cache->mapped_bytes())
                 : 0;
         const int64_t need = add + unmapped;
         if (need <= 0) continue;
@@ -771,7 +784,7 @@ Result Engine::slot_running_restored(int b, int64_t pos, const uint8_t* head) {
             }
         }
     }
-    if (!cards_idle("running state", e)) return {Status::Error, e};
+    if (!cards_idle("running state", e) || !ver.fold_restored(b, e)) return {Status::Error, e};
     return {};
 }
 

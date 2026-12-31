@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <mutex>
 #include <utility>
 
 namespace basalt::core {
@@ -64,6 +65,24 @@ std::vector<KvReservoir*>& card_reservoirs() {
 }
 // --kv-block-share: whether open() reserves the CoW extension ranges (set before the sessions are made)
 bool g_cow_reserve = false;
+
+// the current card's stream for zeroing new pages (made at the first map, while nothing runs; kept for the process)
+cudaStream_t zero_stream() {
+    constexpr int kCards = 16;
+    static std::mutex mu;
+    static cudaStream_t streams[kCards] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kCards) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    const std::lock_guard<std::mutex> lk(mu);
+    if (streams[dev] == nullptr && cudaStreamCreateWithFlags(&streams[dev], cudaStreamNonBlocking) != cudaSuccess) {
+        (void) cudaGetLastError();
+        streams[dev] = nullptr;
+    }
+    return streams[dev];
+}
 }  // namespace
 
 // A shared granule's physical page, refcounted by every extent that maps it (the source and each sharer), so the
@@ -334,6 +353,14 @@ uint64_t KvArena::grow_bytes(int64_t cells) const {
 }
 
 bool KvArena::map(int64_t cells, std::string& err) {
+    if (!usable()) {
+        recount();
+        err = "the KV arena's backing is uncertain";
+        return false;
+    }
+    // new pages are zeroed on a stream of their own and only that is waited for: a wait for the whole device (or the
+    // legacy stream) would wait for the queued layers of a prompt read beside the windows too
+    const cudaStream_t zs = zero_stream();
     bool any = false;
     for (Array& a : arrays_) {
         const uint64_t want = need(a, cells);
@@ -422,7 +449,11 @@ bool KvArena::map(int64_t cells, std::string& err) {
                 host_bytes_ += end - at;
             } else if (budget_) budget_->device += end - at;
             const uint64_t have = at < a.contents.size() ? std::min<uint64_t>(end - at, a.contents.size() - at) : 0;
-            if (cudaMemset(a.base + at, 0, (size_t) (end - at)) != cudaSuccess ||
+            // the zeroing lands on the zero stream; a contents copy on the legacy stream waits for it first
+            const cudaError_t z = zs != nullptr ? cudaMemsetAsync(a.base + at, 0, (size_t) (end - at), zs)
+                                                : cudaMemset(a.base + at, 0, (size_t) (end - at));
+            if (z != cudaSuccess ||
+                (have > 0 && zs != nullptr && cudaStreamSynchronize(zs) != cudaSuccess) ||
                 (have > 0 && basalt::core::device_copy(a.base + at, a.contents.data() + at, (size_t) have, cudaMemcpyHostToDevice) != cudaSuccess)) {
                 recount();
                 err = std::string("zeroing new KV pages failed: ") + cudaGetErrorString(cudaGetLastError());
@@ -433,7 +464,7 @@ bool KvArena::map(int64_t cells, std::string& err) {
     }
     recount();
     // the zeroing is ordered before work on any stream that follows
-    if (any && cudaDeviceSynchronize() != cudaSuccess) {
+    if (any && (zs != nullptr ? cudaStreamSynchronize(zs) : cudaDeviceSynchronize()) != cudaSuccess) {
         err = std::string("zeroing new KV pages failed: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
@@ -696,7 +727,8 @@ bool KvArena::privatize_from(int64_t cells, std::string& err, uint64_t keep_free
                 return false;
             }
             if (keep_free > free_b || fresh > free_b - keep_free) {
-                err = "the VRAM reserve of " + std::to_string(keep_free >> 20) + " MiB stays free";
+                err = std::string(kKvNoVram) + " (" + std::to_string(free_b >> 20) + " MiB free; the VRAM reserve of "
+                      + std::to_string(keep_free >> 20) + " MiB stays free)";
                 return false;
             }
         }

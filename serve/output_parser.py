@@ -356,6 +356,7 @@ class OutputParser(CodeTracker):
         self.sshape = CallShape()
         self.spname = ""
         self.svstart = 0
+        self.pscan = [0, -1]         # _param_end_info's, for the value being read
         self._call_parts = []
         self._call_has_end = False
         self._call_check = False
@@ -433,6 +434,7 @@ class OutputParser(CodeTracker):
                     self.sp += b + 1
                     self.spname = pname
                     self.sshape.given.add(pname.strip())
+                    self.pscan = [0, -1]
                     after_hdr = stripped[b + 1:]
                     text, null = _text_kinds(self.sdeclared.get(pname))
                     if text and not null:
@@ -490,7 +492,8 @@ class OutputParser(CodeTracker):
                     self.svstart = self.sp
                 end, keep, wait_tags = (_param_end_info(buf[self.svstart:], final=final, name=self.spname,
                                                          shape=self.sshape, close=self.call_close,
-                                                         opener=self.call_open)
+                                                         opener=self.call_open,
+                                                         scan=None if final else self.pscan)
                                         if PARAM_END in rest else (-1, False, False))
                 end = end - (self.sp - self.svstart) if end >= 0 else end
                 if end >= 0:
@@ -504,8 +507,13 @@ class OutputParser(CodeTracker):
                     self._param_wait_tags = False
                     self._scan_tail = buf[self.sp:]
                     continue
-                # an undecided </parameter> is held from its start
-                safe = rest.find(PARAM_END) if end == -2 else len(rest) - self._hold(rest, (PARAM_END,))
+                # Keep the close for the boundary check above, but never emit a call end token as
+                # argument text if it arrived before </parameter>. The complete call excludes it too.
+                if final and self.by_id and rest.endswith(self.call_close):
+                    safe = len(rest) - len(self.call_close)
+                else:
+                    # an undecided </parameter> is held from its start
+                    safe = rest.find(PARAM_END) if end == -2 else len(rest) - self._hold(rest, (PARAM_END,))
                 if safe > 0 and rest[safe - 1] == "\n":   # maybe the newline before </parameter>
                     safe -= 1
                 if safe > 0:
@@ -526,7 +534,8 @@ class OutputParser(CodeTracker):
                 keep_reopen = _may_reopen(prop, rest)
                 end, keep, wait_tags = (_param_end_info(rest, final=final, name=self.spname if keep_reopen else None,
                                                          shape=self.sshape, close=self.call_close,
-                                                         opener=self.call_open)
+                                                         opener=self.call_open,
+                                                         scan=None if final else self.pscan)
                                         if PARAM_END in rest else (-1, False, False))
                 if end < 0:
                     if not final:
@@ -561,7 +570,12 @@ class OutputParser(CodeTracker):
         if self.ss == "str":
             tail += '"'
         elif self.ss == "raw":
-            tail += json.dumps(self.buf[self.sp:].strip("\n"))
+            rest = self.buf[self.sp:]
+            if self.by_id:
+                value = rest.removesuffix(self.call_close).rstrip().removeprefix("\n")
+                tail += json.dumps(_decode_param(value, self.sdeclared.get(self.spname)))
+            else:
+                tail += json.dumps(rest.strip("\n"))
         tail += "}"
         out.append(Event("tool_args", tail, call=self.scall))
         self.ss = "done"

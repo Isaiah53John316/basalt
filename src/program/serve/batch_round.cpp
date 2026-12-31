@@ -30,8 +30,6 @@ static bool draft_cost_on() {
     return on;
 }
 
-namespace {
-
 // One microbatch in flight across a 2-card split pipeline: card 0 has finished decode_batch_stage0, and the
 // background worker runs decode_batch_stage1 on card 1 concurrently with the other microbatch's card-0 work.
 struct SplitPipeJob {
@@ -40,6 +38,7 @@ struct SplitPipeJob {
     std::vector<basalt::model::ModelSession*> ss;
     std::vector<basalt::model::DecodeRequest> rq;
     Clock::time_point t0{};
+    int rows = 0;
     int spec_cap = 0;
     int per_slot_cap = 0;
     int n_act = 0;
@@ -48,7 +47,7 @@ struct SplitPipeJob {
     basalt::model::Result res{};
 };
 
-void rebind_win_ptrs(SlotWin& w) {
+static void rebind_win_ptrs(SlotWin& w) {
     w.d.tokens = w.win.data();
     if (w.reading) {
         w.d.row_tokens = nullptr;
@@ -62,8 +61,6 @@ void rebind_win_ptrs(SlotWin& w) {
     }
     w.d.history = w.history.empty() ? nullptr : w.history.data();
 }
-
-}  // namespace
 
 struct Runtime::SplitPipe {
     std::mutex mu;
@@ -294,11 +291,15 @@ bool Runtime::batch_round() {
             const int most = std::max(1, sess0.max_window());
             const float price = sess0.draft_row_price();
             std::vector<std::vector<double>> joint(slots_in.size());
+            bool any_sampled = false;
             for (int i = 0; i < n_local; ++i) {
-                const BSlot& sl = bs[(size_t) slots_in[(size_t) i]];
-                auto& model = slot_session(slots_in[(size_t) i]);
+                const int b = slots_in[(size_t) i];
+                const BSlot& sl = bs[(size_t) b];
+                const auto& sp = slot_sampling[(size_t) b];
+                if (!(sp.greedy || sp.temperature <= 0.0f)) any_sampled = true;
+                auto& model = slot_session(b);
                 const int lim = model.window_limit(sl.p);
-                const int64_t room = slot_context(slots_in[(size_t) i]) - sl.p;
+                const int64_t room = slot_context(b) - sl.p;
                 int feasible = feasible_drafts(sl.n_dr, most, lim, room);
                 if (cut_count_on_) note_feasible_cut(cut_counts_, sl.n_dr, feasible, most, lim, room);
                 // --exp width_policy: once the interval's full-width match rate falls under the bar, the rest of it
@@ -322,7 +323,7 @@ bool Runtime::batch_round() {
             const auto trim_rows = [&](int r) { return sess0.window_rows_class(r); };
             std::vector<int> share = draft_costs_[cost_bin(slots_in, total_act)].shares(
                 joint, most, cap, price, slot_session(slots_in.front()).full_draft_windows(total_act),
-                cut_count_on_ ? &cut_counts_ : nullptr, trim_rows);
+                cut_count_on_ ? &cut_counts_ : nullptr, trim_rows, any_sampled);
             extra_hot_row(share, kConfident);
             per_slot_cap = most;
             for (int i = 0; i < n_local; ++i) {
@@ -406,6 +407,7 @@ bool Runtime::batch_round() {
         for (size_t k = 0; k < job->wins.size(); ++k) {
             rebind_win_ptrs(job->wins[k]);
             job->rq.push_back(job->wins[k].d);
+            job->rows += job->wins[k].T;
         }
         return job;
     };
@@ -508,11 +510,16 @@ bool Runtime::batch_round() {
             int spec_cap = 0, per_slot_cap = 0;
             bool confident = false;
             const bool full = slot_session(avail[0]).full_draft_windows(total_act);
-            const int micro_cap = pipeline_job_cap(cap, (int) avail.size(), total_act, full);
-            const int share = pipeline_share_slots((int) avail.size(), total_act, full);
+            const int round_cap = std::max(cap, slot_session(avail[0]).round_rows(total_act));
+            const PipelineJobBudget budget = pipeline_continuation_budget(cap, round_cap, (int) avail.size(), total_act, full);
+            const int micro_cap = budget.micro_cap;
+            const int share = budget.share_slots;
             plan_windows(avail, total_act, micro_cap, wins, rows, spec_cap, per_slot_cap, confident, share, false);
+            int next_rows = 0;
+            for (int r : rows) next_rows += r;
+            const int combined_rows = split_pipe_->cur->rows + next_rows;
             const std::vector<std::vector<size_t>> groups = batch_groups(rows, cap);
-            if (groups.size() == 1) {
+            if (groups.size() == 1 && slot_session(avail[0]).split_pipeline_worthwhile(total_act, combined_rows)) {
                 auto next_job = make_job(avail, wins, groups[0], spec_cap, per_slot_cap, total_act, confident);
                 next_job->share = share;
                 // Run stage 0 of `avail` on card 0 concurrently with the in-flight stage 1 on card 1.
@@ -533,8 +540,9 @@ bool Runtime::batch_round() {
                 return draft_and_end_job(*prev, dp, /*card1_busy=*/true);
             }
         }
-        // Fallback / drain: finish the in-flight microbatch cleanly, then handle remaining slots normally below.
-        if (!drain_split_pipeline()) return false;
+        // Fallback / drain: finish the in-flight microbatch cleanly and end the round. The landed slots have moved past the
+        // positions backed for them: next_batch_window backs them before their next window.
+        return drain_split_pipeline();
     }
 
     std::vector<int> act;
@@ -659,10 +667,31 @@ bool Runtime::batch_round() {
     std::vector<int> rows;
     int spec_cap = 0, per_slot_cap = 0;
     bool confident = false;
-    plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, n_act, dcost_on);
+    const bool pipe_ready = n_act >= 2 && !any_reading && all_act_pipe_ok();
+    const auto& first = slot_session(act[0]);
+    const int pack_limit = spec && !any_reading && !dcost_on ? first.packed_draft_rows(n_act) : 0;
+    const bool packed = pack_limit > 0 && pack_limit <= cap / n_act &&
+                        std::none_of(act.begin(), act.end(), [&](int b) { return bs[(size_t) b].gate != nullptr; });
+    if (packed) {
+        per_slot_cap = pack_limit;
+        spec_cap = per_slot_cap * n_act;
+        wins.resize(act.size());
+        rows.resize(act.size());
+        const bool full = first.full_draft_windows(n_act);
+        for (size_t i = 0; i < act.size(); ++i) {
+            const BSlot& sl = bs[(size_t) act[i]];
+            if (!full) wins[i].packed_rows = packed_neural_rows(sl.dprob, sl.n_dr, pack_limit);
+            slot_window_begin(act[i], wins[i], per_slot_cap);
+            rows[i] = wins[i].T;
+        }
+    } else {
+        plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, n_act, dcost_on);
+    }
 
     // Prime the 2-card split pipeline when >= 2 decoding slots can split into two balanced microbatches.
-    if (n_act >= 2 && !any_reading && all_act_pipe_ok()) {
+    int total_rows = 0;
+    for (int r : rows) total_rows += r;
+    if (pipe_ready && slot_session(act[0]).split_pipeline_worthwhile(n_act, total_rows)) {
         const std::vector<std::vector<size_t>> pgroups = split_pipeline_groups(rows, batch_cap);
         if (pgroups.size() == 2) {
             if (!split_pipe_) split_pipe_.reset(new SplitPipe());
@@ -769,7 +798,7 @@ bool Runtime::batch_round() {
         dc_counts_.price = price;
     }
     int round_tokens = 0, round_fin = 0;
-    const bool full_windows = slot_session(act[0]).full_draft_windows(n_act);
+    const bool full_windows = packed || first.full_draft_windows(n_act);
     double round_win_ms = 0.0, round_draft_ms = 0.0;
     int round_win_rows = 0;
     const auto group_busy_reading = [&](const std::vector<size_t>& group) {
@@ -867,8 +896,8 @@ bool Runtime::batch_round() {
         // full draft windows: a slot that drafts asks for the drafts the next round's window can take, its share at the
         // slots that did not finish (a ceiling: admissions and the round's split can leave it less)
         const int n_next = std::max(1, n_act - round_fin);
-        const int next_most = std::min(full_window_rows(slot_session(act[0]).round_rows(n_next), n_next),
-                                       slot_session(act[0]).max_window()) - 1;
+        const int next_cap = packed && n_next == n_act ? spec_cap : first.round_rows(n_next);
+        const int next_most = std::min(full_window_rows(next_cap, n_next), first.max_window()) - 1;
         for (const size_t i : group) {
             // bound drafted tokens to what a slot's share of the batch window can verify next round; a confident round's
             // slots draft the most the rule may take, or, when every slot's least drafts pass the cap, the even share

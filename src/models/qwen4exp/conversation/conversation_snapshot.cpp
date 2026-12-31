@@ -112,8 +112,7 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
 // (kParkInt8Bit, conversation_snapshot.hpp); restore dequantizes and re-encodes into the live format's pools.
 
 bool park_int8_on() {
-    const auto it = basalt::core::diagnostics().exp.find("park_kv_int8");
-    return it != basalt::core::diagnostics().exp.end() && it->second >= 0.5;
+    return basalt::core::exp_flag("park_kv_int8", 0) >= 0.5;
 }
 
 // Only the fp16 formats compress: 0 plain, 16 rotated.  Every other live format is already compressed

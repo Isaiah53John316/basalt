@@ -88,7 +88,7 @@ def _closes_again(rest: str, final: bool, close: str = CALL_END, opener: str = C
 
 
 def _param_end_info(text: str, final: bool = False, name: str | None = None, shape: "CallShape | None" = None,
-                    close: str = CALL_END, opener: str = CALL_START) -> tuple[int, bool, bool]:
+                    close: str = CALL_END, opener: str = CALL_START, scan: list | None = None) -> tuple[int, bool, bool]:
     """Like param_end, also returning whether the found tag is the value's own last text (`keep`) and whether a -2
     result can only resolve on a future tag (<tool_call>, </tool_call>, or </parameter>; `opener` and `close` as the
     text spells the call's tags) or final=True.
@@ -97,9 +97,12 @@ def _param_end_info(text: str, final: bool = False, name: str | None = None, sha
     value's. A model then often leaves out the real one and writes the structure straight after it: there the value
     ends with the quoted tag (keep), when that tag does not start a line as a real one does. Where what follows a
     quoted parameter's tag is not the call's own structure, the quoted text goes on: a parameter the function does
-    not declare or has already (`shape`), a function end the call's end does not follow."""
-    at = text.find(PARAM_END)
-    fallback = -1
+    not declare or has already (`shape`), a function end the call's end does not follow.
+
+    `scan`: [start, fallback], kept by a caller whose `text` only grows: no later text changes what the tags before
+    `start` mean, so they are not read again. Not for a `final` call."""
+    start, fallback = scan or (0, -1)
+    at = text.find(PARAM_END, start)
     depth, counted = 0, 0       # quoted parameters open before `at`; how far the marks were counted
     while at >= 0:
         after = text[at + len(PARAM_END):].lstrip(_PARAM_GAP)
@@ -142,12 +145,20 @@ def _param_end_info(text: str, final: bool = False, name: str | None = None, sha
         if kind:
             if len(_QUOTED_OPEN.findall(text, 0, at)) > text.count(FUNC_END, 0, at):
                 fallback = at if fallback < 0 else fallback
+                if kind == "wait":
+                    scan = None         # still open: it is read again next time, and so are those behind it
+                elif scan is not None:
+                    scan[:] = at + 1, fallback
             elif kind == "wait":
                 return (at, False, wait_tags) if final else (-2, False, wait_tags)
             elif kind == "odd" and depth > 0:
                 fallback = at if fallback < 0 else fallback
+                if scan is not None:
+                    scan[:] = at + 1, fallback
             else:
                 return at, depth > 0 and at > 0 and text[at - 1] != "\n", wait_tags
+        elif scan is not None:
+            scan[:] = at + 1, fallback
         at = text.find(PARAM_END, at + 1)
     # An unclosed quoted function must not hide the enclosing call at end of output.
     if final:

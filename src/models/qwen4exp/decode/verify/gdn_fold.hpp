@@ -1,5 +1,6 @@
-// src/models/qwen4exp/decode/verify/gdn_fold.hpp - the verifier's GDN fold (--exp gdn_fold): its books (fold_book.hpp),
-// each slot's pending rows (P), the fold table staged beside the segment table, and check mode's shadow.
+// src/models/qwen4exp/decode/verify/gdn_fold.hpp - the verifier's GDN fold (--exp gdn_fold, Verifier::fold_rule): its
+// books (fold_book.hpp), each slot's pending rows (P), the fold table staged beside the segment table, and check
+// mode's shadow.
 //
 // Check mode (--exp gdn_fold=2) keeps up to kShadow sampled slots' GDN states a second time and advances them the
 // unfused way only.  Inside each window graph, right after a layer's fold recurrence, today's recurrence runs on the

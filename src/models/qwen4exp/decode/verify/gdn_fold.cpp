@@ -81,16 +81,31 @@ uint64_t Verifier::fold_bytes(const ModelGeometry& g, int slots, int max_t, int 
     return b.used;
 }
 
+bool Verifier::fold_rule(const ModelGeometry& g, bool serve, int batch, bool one_card, bool slot_windows, bool mtp_only,
+                         bool vision, int spec) {
+    return serve && batch >= 2 && one_card && slot_windows && mtp_only && !vision &&
+           spec >= 2 && spec <= basalt::kernels::kFoldMaxK && batch_gdn_in_place(g.n_embd);
+}
+
+bool Verifier::fold_fits(std::string& why) const {
+    const ModelGeometry& g = *g_;
+    why = slots_.empty() ? "no batch slots"
+        : tp_peer_ != nullptr || batch_seg_max_ > basalt::kernels::kFoldMaxK ? "unsupported batch layout"
+        : next_ != nullptr || lb_ != 0 || le_ != g.n_layers ? "a layer split"
+        : !batch_gdn_in_place(g.n_embd) ? "a width whose batch GDN does not run in place"
+        : !gs_layers_.empty() || ss_->gdn_ord0 != 0 ? "a GDN head split" : "";
+    return why.empty();
+}
+
 bool Verifier::fold_init(int mode, std::string& err) {
     if (mode < 1) return true;
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     const bool built = std::any_of(exec_bm_.begin(), exec_bm_.end(), [](const auto& e) { return e.second != nullptr; }) ||
                        std::any_of(commit_bm_.begin(), commit_bm_.end(), [](const auto& e) { return e.second != nullptr; });
-    if (slots_.empty() || next_ != nullptr || lb_ != 0 || le_ != g.n_layers || !batch_gdn_in_place(g.n_embd) ||
-        ss_->gdn_ord0 != 0 || !gs_layers_.empty() || fold_ != nullptr || built) {
-        err = "gdn fold: batch windows on one card with every layer, at a width whose batch GDN runs in place, no head "
-              "split, set before any batch graph";
+    std::string why;
+    if (!fold_fits(why) || fold_ != nullptr || built) {
+        err = "gdn fold: " + (why.empty() ? std::string("set before any batch graph, once") : "not with " + why);
         return false;
     }
     const FoldGeom q(g);
@@ -392,7 +407,7 @@ void Verifier::fold_commit_launched(const int* n_keep, bool ok) {
     sc.gb_stride = (size_t) GdnFold::kShadow * kVerifySegMaxT * q.HV;
     sc.C = q.C; sc.h_k = q.HK; sc.h_v = q.HV; sc.n_layers = f.n_gdn; sc.n_rows = GdnFold::kShadow;
     sc.single_in_place = 1;
-    gdn_commit_layers_seg(sc, cs_, kCommitBlocks);
+    gdn_commit_layers_seg(sc, cs_, kCommitBlocks, batch_seg_max_);
 }
 
 // ---- a window ----
@@ -537,7 +552,7 @@ void Verifier::fold_record_inputs(int T, cudaStream_t cs) {
 void Verifier::fold_record_layer(int64_t gi, const basalt::kernels::DecRecArgs& ra, int n, cudaStream_t cs) {
     using namespace basalt::kernels;
     GdnFold& f = *fold_;
-    const int max_n = std::min(n, kSegMaxT);   // the split kernels hold kSegMaxT rows a segment: a batch slot's window caps at it, the shadow's rows at kFoldMaxK
+    const int max_n = std::min(n, batch_seg_max_);   // the split kernels hold a segment's rows: a batch slot's window caps at batch_seg_max_, the shadow's rows at kFoldMaxK
     dec_gdn_rec_seg_split_fold(ra, segf_, (size_t) gi * f.gdn_floats, std::min(n, segf_cap_), max_n, n, cs, gab_, f.d_tab,
                                (size_t) gi * f.p_layer);
     if (f.mode < 2) return;
